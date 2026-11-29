@@ -348,87 +348,117 @@ enum PlaceCategory: Equatable, Sendable {
     case food, cafe, nightlife, shopping
     case landmark, museum, park, nature, entertainment, sports
     case transport, airport, hotel, health, other
+    /// 日常扩展类型（自动识别与手动选择共用同一套 rawValue）
+    case hairSalon, carService, express, wellness, supermarket, arcade
 
     static let chosenRawValues: Set<String> = ["home", "school", "work", "restaurant", "cafe", "mall", "hotel", "sight"]
 
     init(rawValue: String?) {
-        guard let rawValue else { self = .other; return }
-        switch rawValue {
-        case "home": self = .home
-        case "school": self = .school
-        case "work": self = .work
-        case "mall": self = .shopping
-        case "restaurant": self = .food
-        case "cafe": self = .cafe
-        case "hotel": self = .hotel
-        case "sight", "MKPOICategoryLandmark", "MKPOICategoryCastle", "MKPOICategoryFortress":
-            self = .landmark
-        default:
-            self = PlaceCategory(MKPointOfInterestCategory(rawValue: rawValue))
-        }
+        self = PlaceCategory.mapped(rawValue)
     }
 
     init(_ category: MKPointOfInterestCategory) {
-        let mapped: PlaceCategory
-        // 部分地标类型用 rawValue 判断，避免不同系统版本的 API 可用性差异
-        switch category.rawValue {
-        case "MKPOICategoryLandmark", "MKPOICategoryNationalMonument",
-             "MKPOICategoryCastle", "MKPOICategoryFortress", "MKPOICategoryScenicView":
-            mapped = .landmark
-        default:
-            switch category {
-            case .restaurant, .bakery, .foodMarket, .brewery, .winery, .distillery: mapped = .food
-            case .cafe: mapped = .cafe
-            case .nightlife: mapped = .nightlife
-            case .store: mapped = .shopping
-            case .museum, .library: mapped = .museum
-            case .park, .amusementPark, .zoo, .aquarium: mapped = .park
-            case .nationalPark, .beach, .campground: mapped = .nature
-            case .theater, .movieTheater, .stadium: mapped = .entertainment
-            case .fitnessCenter: mapped = .sports
-            case .publicTransport, .parking, .gasStation, .marina, .carRental, .evCharger: mapped = .transport
-            case .airport: mapped = .airport
-            case .hotel: mapped = .hotel
-            case .hospital, .pharmacy: mapped = .health
-            case .school, .university: mapped = .school
-            case .bank, .atm, .postOffice, .laundry, .restroom, .police, .fireStation: mapped = .other
-            default:
-                mapped = .other
-            }
-        }
-        self = mapped
+        // 统一走 rawValue 字符串映射：不依赖具体枚举成员，避免 iOS 17+ 新增类型在 iOS 16 上编译失败
+        self = PlaceCategory.mapped(category.rawValue)
     }
 
+    private static func mapped(_ rawValue: String?) -> PlaceCategory {
+        guard let rawValue, !rawValue.isEmpty else { return .other }
+        switch rawValue {
+        case "home": return .home
+        case "work": return .work
+        case "school", "MKPOICategorySchool", "MKPOICategoryUniversity": return .school
+        case "mall", "MKPOICategoryStore": return .shopping
+        case "restaurant", "MKPOICategoryRestaurant", "MKPOICategoryBakery", "MKPOICategoryFoodMarket",
+             "MKPOICategoryBrewery", "MKPOICategoryWinery", "MKPOICategoryDistillery":
+            return .food
+        case "cafe", "MKPOICategoryCafe": return .cafe
+        case "nightlife", "MKPOICategoryNightlife": return .nightlife
+        case "sight", "MKPOICategoryLandmark", "MKPOICategoryNationalMonument",
+             "MKPOICategoryCastle", "MKPOICategoryFortress", "MKPOICategoryScenicView":
+            return .landmark
+        case "MKPOICategoryMuseum", "MKPOICategoryLibrary": return .museum
+        case "MKPOICategoryPark", "MKPOICategoryAmusementPark", "MKPOICategoryZoo", "MKPOICategoryAquarium":
+            return .park
+        case "MKPOICategoryNationalPark", "MKPOICategoryBeach", "MKPOICategoryCampground": return .nature
+        case "MKPOICategoryTheater", "MKPOICategoryMovieTheater", "MKPOICategoryStadium": return .entertainment
+        case "MKPOICategoryFitnessCenter": return .sports
+        case "MKPOICategoryPublicTransport", "MKPOICategoryParking", "MKPOICategoryGasStation",
+             "MKPOICategoryMarina", "MKPOICategoryCarRental", "MKPOICategoryEVCharger":
+            return .transport
+        case "MKPOICategoryAirport": return .airport
+        case "MKPOICategoryHotel": return .hotel
+        case "MKPOICategoryHospital", "MKPOICategoryPharmacy": return .health
+        // 日常扩展类型
+        case "hair_salon": return .hairSalon
+        case "car_service": return .carService
+        case "express": return .express
+        case "wellness": return .wellness
+        case "supermarket": return .supermarket
+        case "entertainment": return .arcade
+        default: return .other
+        }
+    }
+
+    /// 商户名关键词兜底识别：仅在苹果原生类型缺失或只有通用「商店」时使用
+    static func keywordRawValue(forMerchantName name: String?) -> String? {
+        guard let name, !name.isEmpty else { return nil }
+        let text = name.lowercased()
+        func hit(_ words: [String]) -> Bool {
+            words.contains { text.contains($0.lowercased()) }
+        }
+
+        if hit(["理发", "美发", "剪发", "造型", "barber", "hair", "salon"]) { return "hair_salon" }
+        if hit(["洗车", "汽修", "修车", "保养", "轮胎", "4s", "汽车服务", "汽车美容"]) { return "car_service" }
+        if hit(["菜鸟", "驿站", "快递", "丰巢", "速递", "邮局代收"]) { return "express" }
+        if hit(["足浴", "足疗", "按摩", "推拿", "spa", "美容", "美甲", "养生", "采耳"]) { return "wellness" }
+        if hit(["超市", "便利店", "便利", "罗森", "全家", "7-11", "711", "盒马", "山姆", "永辉", "华润", "物美"]) {
+            return "supermarket"
+        }
+        if hit(["ktv", "棋牌", "麻将", "茶楼", "桌游", "电玩", "网吧", "台球"]) { return "entertainment" }
+        return nil
+    }
+
+    /// 地标类型（用 rawValue 构造，避免依赖不同系统版本才有的枚举成员）
     static let landmarkCategories: [MKPointOfInterestCategory] = [
-        .museum, .nationalPark, .park,
-        .amusementPark, .zoo, .aquarium, .beach, .stadium, .theater,
-    ]
+        "MKPOICategoryMuseum", "MKPOICategoryNationalPark", "MKPOICategoryPark",
+        "MKPOICategoryAmusementPark", "MKPOICategoryZoo", "MKPOICategoryAquarium",
+        "MKPOICategoryBeach", "MKPOICategoryStadium", "MKPOICategoryTheater",
+    ].compactMap { MKPointOfInterestCategory(rawValue: $0) }
 
     /// 干扰项：ATM、公厕、停车场、公交站、充电站、加油站等不适合作为"到访地点名称"的类型
-    static let utilityCategories: Set<MKPointOfInterestCategory> = [
-        .atm, .restroom, .parking, .publicTransport, .evCharger, .gasStation,
+    static let utilityCategories: Set<MKPointOfInterestCategory> = Set([
+        "MKPOICategoryATM", "MKPOICategoryRestroom", "MKPOICategoryParking",
+        "MKPOICategoryPublicTransport", "MKPOICategoryEVCharger", "MKPOICategoryGasStation",
+    ].compactMap { MKPointOfInterestCategory(rawValue: $0) })
+
+    private static let sightRawValues: Set<String> = [
+        "MKPOICategoryMuseum", "MKPOICategoryNationalPark", "MKPOICategoryPark",
+        "MKPOICategoryAmusementPark", "MKPOICategoryZoo", "MKPOICategoryAquarium",
+        "MKPOICategoryBeach", "MKPOICategoryStadium", "MKPOICategoryTheater",
+        "MKPOICategoryLandmark", "MKPOICategoryNationalMonument",
+        "MKPOICategoryScenicView", "MKPOICategoryCastle", "MKPOICategoryFortress",
     ]
 
     static func isSight(_ category: MKPointOfInterestCategory?) -> Bool {
         guard let category else { return false }
-        return landmarkCategories.contains(category)
-            || category.rawValue == "MKPOICategoryLandmark"
-            || category.rawValue == "MKPOICategoryNationalMonument"
-            || category.rawValue == "MKPOICategoryScenicView"
+        return sightRawValues.contains(category.rawValue)
     }
 
     static func rankingScore(_ category: MKPointOfInterestCategory?, distance: CLLocationDistance) -> Double {
         let handicap: Double
-        switch category {
-        case .museum, .nationalPark, .zoo, .aquarium, .stadium, .theater: handicap = 60
-        case .park, .beach: handicap = 90
-        case .amusementPark: handicap = 150
+        switch category?.rawValue {
+        case "MKPOICategoryMuseum", "MKPOICategoryNationalPark", "MKPOICategoryZoo",
+             "MKPOICategoryAquarium", "MKPOICategoryStadium", "MKPOICategoryTheater":
+            handicap = 60
+        case "MKPOICategoryPark", "MKPOICategoryBeach":
+            handicap = 90
+        case "MKPOICategoryAmusementPark":
+            handicap = 150
+        case "MKPOICategoryLandmark", "MKPOICategoryNationalMonument":
+            handicap = 0
         default:
-            if category?.rawValue == "MKPOICategoryLandmark" || category?.rawValue == "MKPOICategoryNationalMonument" {
-                handicap = 0
-            } else {
-                handicap = 120
-            }
+            handicap = 120
         }
         return distance + handicap
     }
@@ -452,6 +482,12 @@ enum PlaceCategory: Equatable, Sendable {
         case .airport: return "airplane"
         case .hotel: return "bed.double.fill"
         case .health: return "cross.case.fill"
+        case .hairSalon: return "scissors"
+        case .carService: return "car.fill"
+        case .express: return "shippingbox.fill"
+        case .wellness: return "leaf.fill"
+        case .supermarket: return "cart.fill"
+        case .arcade: return "gamecontroller.fill"
         case .other: return "mappin"
         }
     }
@@ -471,6 +507,12 @@ enum PlaceCategory: Equatable, Sendable {
         case .transport, .airport: return .teal
         case .hotel: return .cyan
         case .health: return .red
+        case .hairSalon: return .pink
+        case .carService: return .teal
+        case .express: return .orange
+        case .wellness: return .green
+        case .supermarket: return .mint
+        case .arcade: return .purple
         case .other: return .gray
         }
     }
@@ -494,6 +536,12 @@ enum PlaceCategory: Equatable, Sendable {
         case .airport: return "机场"
         case .hotel: return "酒店"
         case .health: return "医疗"
+        case .hairSalon: return "理发店"
+        case .carService: return "汽车服务"
+        case .express: return "快递驿站"
+        case .wellness: return "美容足浴"
+        case .supermarket: return "超市便利店"
+        case .arcade: return "棋牌KTV"
         case .other: return "地点"
         }
     }
@@ -568,6 +616,12 @@ enum PlaceCategoryGroup: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .personalLife:
             return [
+                PlaceCategoryOption(id: "hair_salon", title: "理发店", symbol: "scissors"),
+                PlaceCategoryOption(id: "car_service", title: "汽车服务", symbol: "car.fill"),
+                PlaceCategoryOption(id: "express", title: "快递驿站", symbol: "shippingbox.fill"),
+                PlaceCategoryOption(id: "wellness", title: "美容足浴", symbol: "leaf.fill"),
+                PlaceCategoryOption(id: "supermarket", title: "超市便利店", symbol: "cart.fill"),
+                PlaceCategoryOption(id: "entertainment", title: "棋牌KTV", symbol: "gamecontroller.fill"),
                 PlaceCategoryOption(id: "MKPOICategoryBank", title: "银行", symbol: "building.columns.fill"),
                 PlaceCategoryOption(id: "MKPOICategoryATM", title: "取款机", symbol: "banknote.fill"),
                 PlaceCategoryOption(id: "MKPOICategoryPostOffice", title: "邮局", symbol: "envelope.fill"),

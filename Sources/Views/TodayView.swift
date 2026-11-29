@@ -34,6 +34,8 @@ struct TodayView: View {
     @State private var showFullScreenMap = false
     @State private var dayShareCardURL: URL?
     @State private var daySteps: Int?
+    @State private var dayGPXShareItem: GPXShareItem?
+    @State private var showNoTrackAlert = false
 
     private var isToday: Bool { Calendar.current.isDateInToday(selectedDate) }
     private var todayKey: String { LocationDiagnostics.currentDayKey() }
@@ -168,6 +170,14 @@ struct TodayView: View {
                     MoveDetailSheet(chunks: chunks)
                 }
             }
+            .sheet(item: $dayGPXShareItem) { item in
+                GPXActivityShareSheet(items: [item.url])
+            }
+            .alert("当天暂无可导出的地面实测轨迹", isPresented: $showNoTrackAlert) {
+                Button("好的", role: .cancel) {}
+            } message: {
+                Text("地铁段与断档补出来的直线段已自动排除，只导出真实贴地的轨迹与飞行轨迹。")
+            }
             .fullScreenCover(isPresented: $showFullScreenMap) {
                 FullScreenDayMapView(
                     date: selectedDate,
@@ -181,6 +191,7 @@ struct TodayView: View {
             }
             .onChange(of: selectedDate) { _ in
                 dayShareCardURL = nil
+                dayGPXShareItem = nil
                 if case .move = activeSheet { activeSheet = nil }
                 if case .stay = activeSheet { activeSheet = nil }
             }
@@ -721,7 +732,7 @@ struct TodayView: View {
     }
 
     private var shareDaySection: some View {
-        Group {
+        VStack(spacing: 8) {
             if let url = dayShareCardURL {
                 ShareLink(item: url) {
                     Label("分享今日足迹卡片", systemImage: "square.and.arrow.up")
@@ -746,8 +757,35 @@ struct TodayView: View {
                 }
                 .buttonStyle(.bordered)
             }
+
+            Button {
+                Haptics.selection()
+                exportDayGPX()
+            } label: {
+                Label("导出当天 GPX", systemImage: "square.and.arrow.up")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .disabled(dayChunks.isEmpty)
         }
         .padding(.top, 4)
+    }
+
+    /// 导出当天 GPX：自动跳过地铁段与断档补线，只保留真实地面轨迹（飞行轨迹照常导出）
+    private func exportDayGPX() {
+        let groundChunks = GPXExporter.exportableChunks(dayChunks)
+        guard !groundChunks.isEmpty else {
+            showNoTrackAlert = true
+            return
+        }
+        guard let url = GPXExporter.exportGPX(
+            chunks: groundChunks,
+            fileName: GPXExporter.dayFileName(selectedDate, prefix: "Waytrace")
+        ) else {
+            showNoTrackAlert = true
+            return
+        }
+        dayGPXShareItem = GPXShareItem(url: url)
     }
 }
 

@@ -1046,6 +1046,8 @@ struct DayDetailPage: View {
     @AppStorage("wt16.timeline.newestFirst") private var newestFirst = true
     @State private var showFullMap = false
     @State private var selectedStay: Stay?
+    @State private var gpxShareItem: GPXShareItem?
+    @State private var showNoTrackAlert = false
 
     private var dayStays: [Stay] { store.stays(on: date) }
     private var dayChunks: [TrackChunk] { store.chunks(on: date) }
@@ -1182,6 +1184,17 @@ struct DayDetailPage: View {
                         }
                     }
                 }
+
+                Button {
+                    Haptics.selection()
+                    exportDayGPX()
+                } label: {
+                    Label("导出当天 GPX", systemImage: "square.and.arrow.up")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(dayChunks.isEmpty)
+                .padding(.top, 4)
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 28)
@@ -1210,6 +1223,28 @@ struct DayDetailPage: View {
             )
             .environmentObject(store)
         }
+        .sheet(item: $gpxShareItem) { item in
+            GPXActivityShareSheet(items: [item.url])
+        }
+        .alert("当天暂无可导出的地面实测轨迹", isPresented: $showNoTrackAlert) {
+            Button("好的", role: .cancel) {}
+        } message: {
+            Text("地铁段与断档补出来的直线段已自动排除，只导出真实贴地的轨迹与飞行轨迹。")
+        }
+    }
+
+    /// 导出当天 GPX：自动跳过地铁段与断档补线，只保留真实地面轨迹（飞行轨迹照常导出）
+    private func exportDayGPX() {
+        let groundChunks = GPXExporter.exportableChunks(dayChunks)
+        guard !groundChunks.isEmpty,
+              let url = GPXExporter.exportGPX(
+                chunks: groundChunks,
+                fileName: GPXExporter.dayFileName(date, prefix: "Waytrace")
+              ) else {
+            showNoTrackAlert = true
+            return
+        }
+        gpxShareItem = GPXShareItem(url: url)
     }
 
     private func dayMetric(value: String, label: String, symbol: String, tint: Color) -> some View {

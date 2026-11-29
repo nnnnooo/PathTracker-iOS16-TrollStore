@@ -1028,3 +1028,22 @@ private struct BorderStampEditForm: View {
         }
     }
 }
+
+// MARK: - 单日 GPX 导出分享
+
+/// 待分享的 GPX 文件
+struct GPXShareItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+/// 系统分享面板（用于把导出的 .gpx 存到「文件」或发给其他 App）
+struct GPXActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}

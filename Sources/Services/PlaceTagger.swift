@@ -262,10 +262,18 @@ final class PlaceTagger: ObservableObject {
             } else if let poi = await nearestNearbyPOI(around: location) {
                 stay.placeName = poi.name
                 // 用户手动锁定过类型（家 / 公司 / 学校 / 餐厅 / 咖啡厅 / 商场 / 酒店 / 景点）时不覆盖，
-                // 只有自动识别出来的类型（或尚无类型）才按苹果原生类型刷新
-                if let raw = poi.pointOfInterestCategory?.rawValue,
-                   !PlaceCategory.chosenRawValues.contains(stay.categoryRaw ?? "") {
-                    stay.categoryRaw = raw
+                // 只有自动识别出来的类型（或尚无类型）才刷新
+                if !PlaceCategory.chosenRawValues.contains(stay.categoryRaw ?? "") {
+                    let nativeRaw = poi.pointOfInterestCategory?.rawValue
+                    if let nativeRaw, nativeRaw != "MKPOICategoryStore" {
+                        // 苹果原生类型足够具体，直接采用
+                        stay.categoryRaw = nativeRaw
+                    } else if let keywordRaw = PlaceCategory.keywordRawValue(forMerchantName: poi.name) {
+                        // 原生类型缺失或只是通用「商店」时，用商户名关键词补全理发 / 汽修 / 快递 / 足浴 / 超市等日常类型
+                        stay.categoryRaw = keywordRaw
+                    } else if let nativeRaw {
+                        stay.categoryRaw = nativeRaw
+                    }
                 }
             }
         }
