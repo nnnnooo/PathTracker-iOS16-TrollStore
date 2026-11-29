@@ -36,6 +36,7 @@ struct StayDetailSheet: View {
     @State private var confirmingDelete = false
     @State private var photos: [PhotoPreviewItem] = []
     @State private var calendarExportMessage: String?
+    @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
 
     enum PlaceKind: String, CaseIterable, Identifiable {
         case none, home, work, school, restaurant, cafe, mall, hotel, sight
@@ -199,7 +200,7 @@ struct StayDetailSheet: View {
                     }
                 }
             }
-            .sheet(item: $activeSheet) { sheet in
+            .sheet(item: $activeSheet, onDismiss: { activeSheet = nil }) { sheet in
                 switch sheet {
                 case .noteComposer:
                     StayNoteComposerSheet(stay: current) { savedNote, savedMood in
@@ -220,10 +221,11 @@ struct StayDetailSheet: View {
                                 updated.street = street
                             }
                             updated.placeName = candidate.name
-                            if let catRaw = candidate.categoryRaw {
-                                updated.categoryRaw = catRaw
-                                updated.isLandmark = (catRaw == "sight")
-                            }
+                            // 换到新地点后必须整体替换类型：即使新地点没有类型也要清掉旧值，
+                            // 否则上一个地点的「餐厅」会残留在新选的理发店上
+                            updated.categoryRaw = candidate.categoryRaw
+                            updated.isLandmark = (candidate.categoryRaw == "sight"
+                                                  || candidate.categoryRaw == "MKPOICategoryLandmark")
                         }
                         store.upsertStay(updated)
                         Haptics.success()
@@ -332,20 +334,28 @@ struct StayDetailSheet: View {
         return VStack(spacing: 0) {
             // Row 1: Category (Direct inline Menu picker with clear/remove option)
             Menu {
-                ForEach(PlaceKind.allCases.filter { $0 != .none }) { item in
+                // 第一层：用户在「设置 → 常用地点类型」里自定义的常用项
+                ForEach(categoryPrefs.pinnedEntries) { entry in
                     Button {
-                        applyCategoryChange(item, for: current)
+                        applyPinnedEntry(entry, for: current)
                     } label: {
                         HStack {
-                            Label(item.title, systemImage: item.symbol)
-                            if item == currentKind {
+                            Label(entry.title, systemImage: entry.symbol)
+                            if current.categoryRaw == entry.id {
                                 Image(systemName: "checkmark")
                             }
                         }
                     }
                 }
-                PlaceCategoryMoreMenu(currentRaw: current.categoryRaw) { rawValue in
-                    applyCategoryRawChange(rawValue, for: current)
+                PlaceCategoryMoreMenu(currentRaw: current.categoryRaw) { selection in
+                    switch selection {
+                    case .kind(let rawValue):
+                        if let kind = PlaceKind(rawValue: rawValue) {
+                            applyCategoryChange(kind, for: current)
+                        }
+                    case .raw(let rawValue):
+                        applyCategoryRawChange(rawValue, for: current)
+                    }
                 }
                 Divider()
                 Button(role: hasExplicitCategory ? .destructive : nil) {
@@ -659,6 +669,15 @@ struct StayDetailSheet: View {
         Haptics.selection()
     }
 
+    /// 应用第一层菜单里的常用类型（内置类型走改名逻辑，原生类型只改类型）
+    private func applyPinnedEntry(_ entry: PlaceTypeEntry, for current: Stay) {
+        if let kindRaw = entry.kindRawValue, let kind = PlaceKind(rawValue: kindRaw) {
+            applyCategoryChange(kind, for: current)
+        } else {
+            applyCategoryRawChange(entry.id, for: current)
+        }
+    }
+
     private func togglePrivacyZone(for current: Stay) {
         if let existing = store.privacyZone(containing: current.coordinate) {
             store.deletePrivacyZone(id: existing.id)
@@ -740,7 +759,6 @@ private struct StayChangePlaceSheet: View {
     @State private var searchResults: [PlaceCandidate] = []
     @State private var isSearching = false
     @State private var searchTask: Task<Void, Never>?
-    @State private var showMapPicker = false
     @State private var cachedAllPlaces: [PlaceCandidate] = []
     @State private var isLoadingPlaces = true
 
@@ -933,8 +951,10 @@ private struct StayChangePlaceSheet: View {
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("完成") {
-                            onCommit(selected)
+                            let candidate = selected
                             dismiss()
+                            // 先关掉弹窗，下一帧再写库，避免 dismiss 与 upsertStay 同帧竞争导致状态锁死
+                            DispatchQueue.main.async { onCommit(candidate) }
                         }
                         .fontWeight(.semibold)
                     }
@@ -952,12 +972,6 @@ private struct StayChangePlaceSheet: View {
                     try? await Task.sleep(nanoseconds: 320_000_000)
                     guard !Task.isCancelled else { return }
                     await performPOISearch(query: q)
-                }
-            }
-            .sheet(isPresented: $showMapPicker) {
-                MapPOIPickerSheet(stay: stay, currentRadius: store.placeRule(for: stay)?.radius ?? 150) { picked in
-                    selected = picked
-                    Haptics.selection()
                 }
             }
             .task {
@@ -1011,15 +1025,25 @@ private struct StayChangePlaceSheet: View {
 
                     Divider().padding(.leading, 64)
 
-                    Button {
-                        Haptics.selection()
-                        showMapPicker = true
+                    // 用 NavigationLink push，避免「sheet 里再套 sheet」三层嵌套导致的按钮卡死
+                    NavigationLink {
+                        MapPOIPickerSheet(
+                            stay: stay,
+                            currentRadius: store.placeRule(for: stay)?.radius ?? 150,
+                            isPushed: true
+                        ) { picked in
+                            selected = picked
+                            Haptics.selection()
+                        }
                     } label: {
                         HStack {
                             Text("在地图上选择")
                                 .font(.body)
                                 .foregroundColor(.accentColor)
                             Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(Color(.tertiaryLabel))
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 13)
@@ -1139,8 +1163,8 @@ private struct StayChangePlaceSheet: View {
                         isActiveRule: false,
                         replacesLocation: false
                     )
-                    onCommit(renamed)
                     dismiss()
+                    DispatchQueue.main.async { onCommit(renamed) }
                 } label: {
                     HStack(spacing: 12) {
                         Image(systemName: "pencil")
@@ -1182,8 +1206,8 @@ private struct StayChangePlaceSheet: View {
                     VStack(spacing: 0) {
                         ForEach(Array(searchResults.enumerated()), id: \.element.id) { idx, item in
                             Button {
-                                onCommit(item)
                                 dismiss()
+                                DispatchQueue.main.async { onCommit(item) }
                             } label: {
                                 HStack(spacing: 12) {
                                     placeBadgeIcon(category: item.category, hasCategory: item.categoryRaw != nil)
@@ -1256,13 +1280,16 @@ private struct StayChangePlaceSheet: View {
                 .joined()
                 .nilIfEmpty ?? item.placemark.title
             let sub = [street, Self.formatDistance(dist)].compactMap { $0?.nilIfEmpty }.joined(separator: " · ")
+            // iOS 16 对理发店等生活服务常返回 nil 类型，用商户名关键词兜底
+            let rawCategory = item.pointOfInterestCategory?.rawValue
+                ?? PlaceCategory.keywordRawValue(forMerchantName: name)
             return PlaceCandidate(
                 id: "poi_\(name)_\(Int(mapCoord.latitude * 100000))_\(Int(mapCoord.longitude * 100000))",
                 name: name,
                 subtitle: sub,
                 street: street,
                 coordinate: mapCoord.asGPS,
-                categoryRaw: item.pointOfInterestCategory?.rawValue,
+                categoryRaw: rawCategory,
                 distanceMeters: dist,
                 visitCount: nil,
                 isActiveRule: false,
@@ -1287,15 +1314,28 @@ private struct MapPOIPickerSheet: View {
     @Environment(\.dismiss) private var dismiss
     let stay: Stay
     let currentRadius: Double
+    /// true 表示由 NavigationLink push 展示（不再自带 NavigationStack）
+    var isPushed: Bool = false
     let onPick: (PlaceCandidate) -> Void
 
     @State private var picked: PlaceCandidate?
     @State private var isLookingUp = false
 
     var body: some View {
-        NavigationStack {
-            ZStack(alignment: .bottom) {
-                RondPOIPickerMKMapView(
+        Group {
+            if isPushed {
+                // 被 NavigationLink push 进来时不再套 NavigationStack，直接用父级导航栏
+                pickerContent
+            } else {
+                NavigationStack { pickerContent }
+                    .presentationDetents([.large])
+            }
+        }
+    }
+
+    private var pickerContent: some View {
+        ZStack(alignment: .bottom) {
+            RondPOIPickerMKMapView(
                     originCoordinate: stay.coordinate,
                     originTitle: stay.displayName,
                     originSubtitle: [stay.city, stay.region].compactMap { $0?.nilIfEmpty }.removingDuplicates().joined(separator: " "),
@@ -1354,7 +1394,9 @@ private struct MapPOIPickerSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    if !isPushed {
+                        Button("取消") { dismiss() }
+                    }
                 }
                 ToolbarItem(placement: .principal) {
                     VStack(spacing: 1) {
@@ -1376,8 +1418,6 @@ private struct MapPOIPickerSheet: View {
                     .disabled(picked == nil)
                 }
             }
-        }
-        .presentationDetents([.large])
     }
 }
 
@@ -1539,13 +1579,16 @@ private struct RondPOIPickerMKMapView: UIViewRepresentable {
                 .distance(from: CLLocation(latitude: originCoordinate.latitude, longitude: originCoordinate.longitude))
             let name = feature.title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "所选地点"
             let sub = [feature.subtitle?.nilIfEmpty, "\(Int(dist.rounded())) 米"].compactMap { $0 }.joined(separator: " · ")
+            // 原生类型为空时按商户名推断（理发 / 汽修 / 快递 / 足浴 / 超市 / 棋牌等）
+            let rawCategory = feature.pointOfInterestCategory?.rawValue
+                ?? PlaceCategory.keywordRawValue(forMerchantName: name)
             let candidate = PlaceCandidate(
                 id: "feature_\(name)_\(Int(gpsCoord.latitude * 100000))_\(Int(gpsCoord.longitude * 100000))",
                 name: name,
                 subtitle: sub,
                 street: feature.subtitle?.nilIfEmpty,
                 coordinate: gpsCoord,
-                categoryRaw: feature.pointOfInterestCategory?.rawValue,
+                categoryRaw: rawCategory,
                 distanceMeters: dist,
                 visitCount: nil,
                 isActiveRule: false,
@@ -1697,8 +1740,10 @@ private struct StayTimeAdjustSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("调整") {
                         let finalDep: Date? = isStillHere ? nil : max(departure, arrival)
-                        onSave(arrival, finalDep)
+                        let newArrival = arrival
                         dismiss()
+                        // 先关弹窗，下一帧再写库，避免 dismiss 与 upsertStay 同帧竞争
+                        DispatchQueue.main.async { onSave(newArrival, finalDep) }
                     }
                     .fontWeight(.semibold)
                 }
@@ -1710,29 +1755,58 @@ private struct StayTimeAdjustSheet: View {
 
 // MARK: - Rond-style Place Rule Adjustment Sheet (Active / Radius / Min Dwell / Drift Scatter)
 
-/// 「更多类型」二级菜单：完整覆盖苹果原生地图类型，按类别分组
+/// 「更多类型」二级菜单：完整覆盖苹果原生地图类型，按类别分组；
+/// 已经置顶到第一层的类型会自动从这里的子菜单中移除
 struct PlaceCategoryMoreMenu: View {
     let currentRaw: String?
-    let onSelect: (String) -> Void
+    let onSelect: (PlaceTypeSelection) -> Void
+
+    @ObservedObject private var prefs = PlaceCategoryPreferences.shared
 
     var body: some View {
         Menu {
-            ForEach(PlaceCategoryGroup.allCases) { group in
+            if !prefs.remainingKindEntries.isEmpty {
                 Menu {
-                    ForEach(group.options) { option in
+                    ForEach(prefs.remainingKindEntries) { entry in
                         Button {
-                            onSelect(option.id)
+                            if let kindRaw = entry.kindRawValue {
+                                onSelect(.kind(kindRaw))
+                            } else {
+                                onSelect(.raw(entry.id))
+                            }
                         } label: {
                             HStack {
-                                Label(option.title, systemImage: option.symbol)
-                                if currentRaw == option.id {
+                                Label(entry.title, systemImage: entry.symbol)
+                                if currentRaw == entry.id {
                                     Image(systemName: "checkmark")
                                 }
                             }
                         }
                     }
                 } label: {
-                    Label(group.title, systemImage: group.symbol)
+                    Label("个人与常用", systemImage: "person.crop.circle")
+                }
+            }
+
+            ForEach(PlaceCategoryGroup.allCases) { group in
+                let options = prefs.remainingOptions(in: group)
+                if !options.isEmpty {
+                    Menu {
+                        ForEach(options) { option in
+                            Button {
+                                onSelect(.raw(option.id))
+                            } label: {
+                                HStack {
+                                    Label(option.title, systemImage: option.symbol)
+                                    if currentRaw == option.id {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(group.title, systemImage: group.symbol)
+                    }
                 }
             }
         } label: {
@@ -1752,6 +1826,7 @@ struct PlaceRuleEditorSheet: View {
     @State private var placeName: String = ""
     @State private var selectedKind: StayDetailSheet.PlaceKind = .none
     @State private var selectedRawOverride: String? = nil
+    @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
     @State private var initialCategoryRaw: String? = nil
     @State private var categoryModified: Bool = false
     @State private var centerCoord: CLLocationCoordinate2D = CLLocationCoordinate2D(latitude: 0, longitude: 0)
@@ -2149,24 +2224,35 @@ struct PlaceRuleEditorSheet: View {
         }()
 
         return Menu {
-            ForEach(StayDetailSheet.PlaceKind.allCases.filter { $0 != .none }) { item in
+            // 第一层：用户自定义的常用类型
+            ForEach(categoryPrefs.pinnedEntries) { entry in
                 Button {
-                    selectedKind = item
-                    selectedRawOverride = nil
+                    if let kindRaw = entry.kindRawValue, let kind = StayDetailSheet.PlaceKind(rawValue: kindRaw) {
+                        selectedKind = kind
+                    } else {
+                        selectedKind = .none
+                        selectedRawOverride = entry.id
+                    }
                     categoryModified = true
                     Haptics.selection()
                 } label: {
                     HStack {
-                        Label(item.title, systemImage: item.symbol)
-                        if item == selectedKind && selectedRawOverride == nil {
+                        Label(entry.title, systemImage: entry.symbol)
+                        if currentCategoryRaw == entry.id {
                             Image(systemName: "checkmark")
                         }
                     }
                 }
             }
-            PlaceCategoryMoreMenu(currentRaw: currentCategoryRaw) { rawValue in
-                selectedRawOverride = rawValue
-                selectedKind = .none
+            PlaceCategoryMoreMenu(currentRaw: currentCategoryRaw) { selection in
+                switch selection {
+                case .kind(let rawValue):
+                    selectedKind = StayDetailSheet.PlaceKind(rawValue: rawValue) ?? .none
+                    selectedRawOverride = nil
+                case .raw(let rawValue):
+                    selectedKind = .none
+                    selectedRawOverride = rawValue
+                }
                 categoryModified = true
                 Haptics.selection()
             }
@@ -2863,8 +2949,11 @@ private struct StayNoteComposerSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        onSave(text, selectedMood)
+                        let savedText = text
+                        let savedMood = selectedMood
                         dismiss()
+                        // 先关弹窗，下一帧再写库，避免 dismiss 与 upsertStay 同帧竞争
+                        DispatchQueue.main.async { onSave(savedText, savedMood) }
                     }
                     .fontWeight(.semibold)
                 }

@@ -149,6 +149,8 @@ struct MetricTile: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        // 整块都可点：格子内任意空白、数字、文字、图标都能响应外层 NavigationLink
+        .contentShape(Rectangle())
     }
 }
 
