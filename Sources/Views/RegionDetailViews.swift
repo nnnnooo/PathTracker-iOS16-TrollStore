@@ -1200,18 +1200,15 @@ struct DayDetailPage: View {
             StayDetailSheet(stay: stay)
         }
         .fullScreenCover(isPresented: $showFullMap) {
-            ZStack(alignment: .topTrailing) {
-                DayRouteMapView(chunks: dayChunks, pendingPoints: [], stays: dayStays, currentLocation: nil)
-                    .ignoresSafeArea()
-                Button { showFullMap = false } label: {
-                    Image(systemName: "xmark")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundColor(.primary)
-                        .frame(width: 38, height: 38)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .padding()
-                }
-            }
+            FullScreenDayMapView(
+                date: date,
+                chunks: dayChunks,
+                stays: dayStays,
+                pendingPoints: [],
+                currentLocation: nil,
+                onClose: { showFullMap = false }
+            )
+            .environmentObject(store)
         }
     }
 

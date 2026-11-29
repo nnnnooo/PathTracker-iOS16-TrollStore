@@ -1,0 +1,1281 @@
+import SwiftUI
+import MapKit
+import UIKit
+
+// MARK: - 展平后的点位
+
+/// 展平后的单个轨迹点：保留所属切片与切片内下标，便于回写数据库。
+struct EditablePointItem: Identifiable {
+    let chunkID: UUID
+    let pointIndex: Int
+    let globalIndex: Int
+    let point: TrackPoint
+    let mode: MovementMode
+
+    var id: Int { globalIndex }
+
+    /// 中国区渲染用 GCJ-02
+    var coordinateOnMap: CLLocationCoordinate2D { point.coordinate.onMap }
+}
+
+// MARK: - 取消区偏好
+
+private struct CancelZoneKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
+}
+
+// MARK: - 全屏每日地图（浏览 + 编辑）
+
+struct FullScreenDayMapView: View {
+    let date: Date
+    let chunks: [TrackChunk]
+    let stays: [Stay]
+    let pendingPoints: [TrackPoint]
+    let currentLocation: CLLocation?
+    var onClose: () -> Void
+
+    @EnvironmentObject private var store: DataStore
+
+    /// 展平后的点位（构造时算一次，避免 body 里反复解码压缩包）
+    private let items: [EditablePointItem]
+    private let maxSpeedKmh: Double
+
+    @State private var isEditing = false
+    @State private var selectedIndex: Int?
+    @State private var focusToken = 0
+    @State private var resetToken = 0
+    @State private var dragMode = false
+    @State private var isDragging = false
+    @State private var isOverCancel = false
+    @State private var cancelZone: CGRect = .zero
+    @State private var undoStack: [[TrackChunk]] = []
+    @State private var multiSelect = false
+    @State private var markedForDeletion = Set<Int>()
+    @State private var listExpanded = true
+
+    init(
+        date: Date,
+        chunks: [TrackChunk],
+        stays: [Stay],
+        pendingPoints: [TrackPoint],
+        currentLocation: CLLocation?,
+        onClose: @escaping () -> Void
+    ) {
+        self.date = date
+        self.chunks = chunks
+        self.stays = stays
+        self.pendingPoints = pendingPoints
+        self.currentLocation = currentLocation
+        self.onClose = onClose
+
+        var flat: [EditablePointItem] = []
+        var global = 0
+        var fastest = 0.0
+        for chunk in chunks {
+            let points = chunk.points
+            let mode = chunk.mode
+            for (idx, point) in points.enumerated() {
+                flat.append(EditablePointItem(chunkID: chunk.id, pointIndex: idx, globalIndex: global, point: point, mode: mode))
+                global += 1
+                if point.speed.isFinite, point.speed >= 0, point.speed < 90 {
+                    fastest = max(fastest, point.speed)
+                }
+            }
+        }
+        for point in pendingPoints where point.speed.isFinite && point.speed >= 0 && point.speed < 90 {
+            fastest = max(fastest, point.speed)
+        }
+        self.items = flat
+        self.maxSpeedKmh = fastest * 3.6
+    }
+
+    // MARK: 统计
+
+    private var isToday: Bool { Calendar.current.isDateInToday(date) }
+
+    private var totalPoints: Int {
+        chunks.reduce(0) { $0 + $1.pointCount } + pendingPoints.count
+    }
+
+    private var totalDistance: Double {
+        var sum = chunks.reduce(0) { $0 + $1.distance }
+        if pendingPoints.count >= 2 {
+            sum += TrackPoint.distance(of: pendingPoints)
+        }
+        return sum
+    }
+
+    private var movingDuration: TimeInterval {
+        var sum = chunks.reduce(0) { $0 + $1.duration }
+        if pendingPoints.count >= 2,
+           let first = pendingPoints.first,
+           let last = pendingPoints.last {
+            sum += max(0, last.timestamp.timeIntervalSince(first.timestamp))
+        }
+        return sum
+    }
+
+    private var averageKmh: Double {
+        guard movingDuration > 0 else { return 0 }
+        return totalDistance / movingDuration * 3.6
+    }
+
+    private var distanceText: String {
+        if totalDistance >= 1000 {
+            return String(format: "%.2f", totalDistance / 1000) + " 千米"
+        }
+        return String(format: "%.0f", totalDistance) + " 米"
+    }
+
+    private var currentItem: EditablePointItem? {
+        guard let selectedIndex else { return nil }
+        return items.first { $0.globalIndex == selectedIndex }
+    }
+
+    private var currentPosition: Int {
+        guard let selectedIndex,
+              let idx = items.firstIndex(where: { $0.globalIndex == selectedIndex }) else { return 0 }
+        return idx + 1
+    }
+
+    // MARK: Body
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .topTrailing) {
+                mapLayer
+                rightButtons
+                    .padding(.top, 10)
+                    .padding(.trailing, 14)
+            }
+            .overlay(alignment: .bottomLeading) {
+                if !isEditing {
+                    hud
+                        .padding(.leading, 14)
+                        .padding(.bottom, 16)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if isEditing {
+                    editingBottom(geo: geo)
+                }
+            }
+        }
+    }
+
+    private var mapLayer: some View {
+        EditableDayTrackMapView(
+            items: items,
+            chunks: chunks,
+            stays: stays,
+            pendingPoints: pendingPoints,
+            selectedIndex: isEditing ? selectedIndex : nil,
+            focusToken: focusToken,
+            resetToken: resetToken,
+            dragModeEnabled: isEditing && dragMode,
+            cancelZone: cancelZone,
+            showsUserLocation: currentLocation != nil,
+            onSelect: { index in
+                guard isEditing else { return }
+                selectedIndex = index
+                Haptics.selection()
+            },
+            onDragBegan: { index in
+                selectedIndex = index
+                isDragging = true
+                isOverCancel = false
+                Haptics.medium()
+            },
+            onDragMoved: { _, overCancel in
+                if isOverCancel != overCancel { isOverCancel = overCancel }
+            },
+            onDragEnded: { index, coordinate, cancelled in
+                isDragging = false
+                isOverCancel = false
+                guard !cancelled else {
+                    Haptics.light()
+                    return
+                }
+                commitDrag(globalIndex: index, mapCoordinate: coordinate)
+            }
+        )
+        .ignoresSafeArea()
+    }
+
+    // MARK: 右上按钮
+
+    private var rightButtons: some View {
+        VStack(alignment: .trailing, spacing: 9) {
+            if isEditing {
+                if !undoStack.isEmpty {
+                    circleButton("arrow.uturn.backward", label: "撤销") { undo() }
+                }
+                circleButton("checkmark", label: "完成", tint: .accentColor) { finishEditing() }
+            } else {
+                if !items.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "pencil")
+                            .font(.caption.weight(.bold))
+                        Text("编辑")
+                            .font(.footnote.weight(.semibold))
+                    }
+                    .foregroundColor(.primary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .contentShape(Capsule())
+                    .onTapGesture {
+                        Haptics.selection()
+                        startEditing()
+                    }
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel("编辑轨迹点")
+                }
+                circleButton("viewfinder", label: "复位全景") { resetToken += 1 }
+                circleButton("xmark", label: "关闭") { onClose() }
+            }
+        }
+    }
+
+    private func circleButton(_ symbol: String, label: String, tint: Color = .primary, action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.selection()
+            action()
+        } label: {
+            Image(systemName: symbol)
+                .font(.subheadline.weight(.bold))
+                .foregroundColor(tint)
+                .frame(width: 38, height: 38)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .accessibilityLabel(label)
+    }
+
+    // MARK: 左下角 HUD
+
+    private var hud: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: "mappin.circle.fill")
+                    .font(.caption)
+                    .foregroundColor(.red)
+                Text("停留点 \(stays.count) 个")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.primary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.ultraThinMaterial, in: Capsule())
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(isToday ? "今日已记录" : "当日已记录")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Text("\(totalPoints)")
+                        .font(.system(.title3, design: .rounded).weight(.heavy))
+                        .foregroundColor(.red)
+                        .monospacedDigit()
+                    Text("个轨迹点")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text("总距离")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Text(distanceText)
+                        .font(.system(.subheadline, design: .rounded).weight(.heavy))
+                        .foregroundColor(.red)
+                        .monospacedDigit()
+                }
+                Text("平均速度 \(String(format: "%.1f", averageKmh)) km/h，最高速度 \(String(format: "%.1f", maxSpeedKmh)) km/h")
+                    .font(.caption2)
+                    .monospacedDigit()
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 3)
+    }
+
+    // MARK: 编辑面板
+
+    private func editingBottom(geo: GeometryProxy) -> some View {
+        VStack(spacing: 10) {
+            ZStack {
+                if isDragging {
+                    dragCancelCard
+                } else {
+                    pointNavCard
+                }
+            }
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(key: CancelZoneKey.self, value: proxy.frame(in: .global))
+                }
+            )
+
+            if listExpanded {
+                pointListPanel(height: max(190, geo.size.height * 0.34))
+            } else {
+                collapsedBar
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
+        .onPreferenceChange(CancelZoneKey.self) { newValue in
+            if newValue != cancelZone { cancelZone = newValue }
+        }
+    }
+
+    private var pointNavCard: some View {
+        VStack(spacing: 9) {
+            HStack(spacing: 10) {
+                navArrow("chevron.left") { step(-1) }
+
+                VStack(spacing: 2) {
+                    if let item = currentItem {
+                        Text("\(Self.stamp(item.point.timestamp))   \(currentPosition)/\(items.count)")
+                            .font(.footnote.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundColor(.primary)
+                        Text("\(String(format: "%.1f", item.point.speed * 3.6)) km/h · 海拔 \(String(format: "%.1f", item.point.altitude)) 米 · ±\(Int(item.point.accuracy.rounded())) 米")
+                            .font(.caption2)
+                            .monospacedDigit()
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    } else {
+                        Text("轻点地图上的轨迹点开始编辑")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+
+                navArrow("chevron.right") { step(1) }
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    Haptics.selection()
+                    dragMode.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: dragMode ? "hand.draw.fill" : "hand.draw")
+                        Text(dragMode ? "拖动已开启" : "长按拖动点位")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(dragMode ? Color.white : Color.primary)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(dragMode ? Color.orange : Color(UIColor.tertiarySystemFill), in: Capsule())
+                }
+                .disabled(selectedIndex == nil)
+                .opacity(selectedIndex == nil ? 0.45 : 1)
+
+                Spacer(minLength: 0)
+
+                miniButton("trash", tint: .red, label: "删除该点") { deleteCurrent() }
+                miniButton("scope", tint: .accentColor, label: "聚焦到该点") { focusToken += 1 }
+                miniButton("xmark", tint: .secondary, label: "取消选中") {
+                    selectedIndex = nil
+                    multiSelect = false
+                    markedForDeletion.removeAll()
+                }
+            }
+        }
+        .padding(12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 3)
+    }
+
+    private var dragCancelCard: some View {
+        VStack(spacing: 5) {
+            Image(systemName: isOverCancel ? "arrow.uturn.backward.circle.fill" : "hand.point.up.left.fill")
+                .font(.title3)
+            Text(isOverCancel ? "松手取消本次挪动" : "松手后将保存新位置")
+                .font(.subheadline.weight(.bold))
+            Text(isOverCancel ? "松手后将恢复到原始位置" : "把手指拖到这张卡片上松手即可取消")
+                .font(.caption2)
+                .opacity(0.9)
+        }
+        .foregroundColor(.white)
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 14)
+        .background(
+            (isOverCancel ? Color.red : Color.orange),
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+        )
+        .shadow(color: Color.black.opacity(0.18), radius: 10, x: 0, y: 4)
+    }
+
+    private var collapsedBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "list.bullet")
+                .font(.caption)
+            Text("轨迹点列表")
+                .font(.caption.weight(.semibold))
+            Spacer(minLength: 0)
+            Text("\(items.count) 个点")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            Image(systemName: "chevron.up")
+                .font(.caption2.weight(.bold))
+                .foregroundColor(.secondary)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            Haptics.selection()
+            withAnimation(.easeInOut(duration: 0.2)) { listExpanded = true }
+        }
+    }
+
+    private func pointListPanel(height: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button {
+                    Haptics.selection()
+                    multiSelect.toggle()
+                    if !multiSelect { markedForDeletion.removeAll() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: multiSelect ? "checkmark.circle.fill" : "checklist")
+                        Text(multiSelect ? "取消多选" : "多选")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(multiSelect ? Color.accentColor : Color.primary)
+                }
+
+                if multiSelect {
+                    Button {
+                        deleteMarked()
+                    } label: {
+                        Text("删除所选(\(markedForDeletion.count))")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(markedForDeletion.isEmpty ? Color.secondary : Color.red)
+                    }
+                    .disabled(markedForDeletion.isEmpty)
+                }
+
+                Spacer(minLength: 0)
+
+                Text("\(items.count) 个点")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+
+                Button {
+                    Haptics.selection()
+                    withAnimation(.easeInOut(duration: 0.2)) { listExpanded = false }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+
+            Divider()
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(items) { item in
+                            pointRow(item)
+                            Divider().padding(.leading, 14)
+                        }
+                    }
+                    .padding(.bottom, 6)
+                }
+                .onChange(of: selectedIndex) { newValue in
+                    guard let newValue else { return }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo(newValue, anchor: .center)
+                    }
+                }
+            }
+        }
+        .frame(height: height)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .shadow(color: Color.black.opacity(0.14), radius: 10, x: 0, y: 4)
+    }
+
+    private func pointRow(_ item: EditablePointItem) -> some View {
+        let isSelected = (selectedIndex == item.globalIndex)
+        let isMarked = markedForDeletion.contains(item.globalIndex)
+
+        return Button {
+            if multiSelect {
+                if isMarked {
+                    markedForDeletion.remove(item.globalIndex)
+                } else {
+                    markedForDeletion.insert(item.globalIndex)
+                }
+                Haptics.selection()
+            } else {
+                selectedIndex = item.globalIndex
+                focusToken += 1
+                Haptics.selection()
+            }
+        } label: {
+            HStack(spacing: 8) {
+                if multiSelect {
+                    Image(systemName: isMarked ? "checkmark.circle.fill" : "circle")
+                        .font(.footnote)
+                        .foregroundColor(isMarked ? Color.red : Color.secondary)
+                }
+                Circle()
+                    .fill(item.mode.color)
+                    .frame(width: 7, height: 7)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(Self.clock(item.point.timestamp))  (\(String(format: "%.5f", item.point.latitude))°, \(String(format: "%.5f", item.point.longitude))°)")
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Text("\(String(format: "%.1f", item.point.speed * 3.6)) km/h · 海拔 \(String(format: "%.1f", item.point.altitude)) 米 · ±\(Int(item.point.accuracy.rounded())) 米")
+                        .font(.caption2)
+                        .monospacedDigit()
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .id(item.globalIndex)
+    }
+
+    private func navArrow(_ symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.subheadline.weight(.bold))
+                .foregroundColor(.primary)
+                .frame(width: 34, height: 34)
+                .background(Color(UIColor.tertiarySystemFill), in: Circle())
+        }
+        .disabled(items.isEmpty)
+    }
+
+    private func miniButton(_ symbol: String, tint: Color, label: String, action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+        } label: {
+            Image(systemName: symbol)
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(tint)
+                .frame(width: 34, height: 34)
+                .background(Color(UIColor.tertiarySystemFill), in: Circle())
+        }
+        .disabled(selectedIndex == nil)
+        .opacity(selectedIndex == nil ? 0.45 : 1)
+        .accessibilityLabel(label)
+    }
+
+    // MARK: 编辑动作
+
+    private func startEditing() {
+        isEditing = true
+        dragMode = false
+        multiSelect = false
+        markedForDeletion.removeAll()
+        selectedIndex = nil
+        listExpanded = true
+    }
+
+    private func finishEditing() {
+        isEditing = false
+        dragMode = false
+        multiSelect = false
+        markedForDeletion.removeAll()
+        selectedIndex = nil
+        undoStack.removeAll()
+        isDragging = false
+        isOverCancel = false
+    }
+
+    private func pushUndo() {
+        undoStack.append(chunks)
+        if undoStack.count > 40 { undoStack.removeFirst() }
+    }
+
+    private func undo() {
+        guard let snapshot = undoStack.popLast() else { return }
+        let currentIDs = Set(chunks.map { $0.id })
+        let snapshotIDs = Set(snapshot.map { $0.id })
+        for id in currentIDs.subtracting(snapshotIDs) {
+            store.deleteChunk(id: id)
+        }
+        store.insertChunksBatch(snapshot)
+        selectedIndex = nil
+        markedForDeletion.removeAll()
+        Haptics.light()
+    }
+
+    private func commitDrag(globalIndex: Int, mapCoordinate: CLLocationCoordinate2D) {
+        guard let item = items.first(where: { $0.globalIndex == globalIndex }) else { return }
+        pushUndo()
+        // 地图坐标是 GCJ-02，必须转回 WGS-84 再入库
+        store.updateTrackPoint(chunkID: item.chunkID, pointIndex: item.pointIndex, newCoordinate: mapCoordinate.asGPS)
+        Haptics.success()
+    }
+
+    private func step(_ delta: Int) {
+        guard !items.isEmpty else { return }
+        let nextIndex: Int
+        if let current = items.firstIndex(where: { $0.globalIndex == selectedIndex }) {
+            nextIndex = min(max(0, current + delta), items.count - 1)
+        } else {
+            nextIndex = delta < 0 ? items.count - 1 : 0
+        }
+        selectedIndex = items[nextIndex].globalIndex
+        focusToken += 1
+        Haptics.selection()
+    }
+
+    private func deleteCurrent() {
+        guard let selectedIndex,
+              let item = items.first(where: { $0.globalIndex == selectedIndex }) else { return }
+        pushUndo()
+        store.deleteTrackPoints([item.chunkID: Set([item.pointIndex])])
+        self.selectedIndex = nil
+        Haptics.medium()
+    }
+
+    private func deleteMarked() {
+        guard !markedForDeletion.isEmpty else { return }
+        var grouped: [UUID: Set<Int>] = [:]
+        for globalIndex in markedForDeletion {
+            guard let item = items.first(where: { $0.globalIndex == globalIndex }) else { continue }
+            grouped[item.chunkID, default: []].insert(item.pointIndex)
+        }
+        guard !grouped.isEmpty else { return }
+        pushUndo()
+        store.deleteTrackPoints(grouped)
+        markedForDeletion.removeAll()
+        multiSelect = false
+        selectedIndex = nil
+        Haptics.medium()
+    }
+
+    // MARK: 时间格式
+
+    private static let clockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    private static let stampFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
+    private static func clock(_ date: Date) -> String { clockFormatter.string(from: date) }
+    private static func stamp(_ date: Date) -> String { stampFormatter.string(from: date) }
+}
+
+// MARK: - 单 overlay 高性能绘制
+
+final class DayTrackOverlay: NSObject, MKOverlay {
+    struct Line {
+        let coords: [CLLocationCoordinate2D]
+        let color: UIColor
+        let dashed: Bool
+        let width: CGFloat
+    }
+
+    let lines: [Line]
+    let dots: [CLLocationCoordinate2D]
+    let dotColors: [UIColor]
+    let coordinate: CLLocationCoordinate2D
+    let boundingMapRect: MKMapRect
+
+    init(lines: [Line], dots: [CLLocationCoordinate2D], dotColors: [UIColor]) {
+        self.lines = lines
+        self.dots = dots
+        self.dotColors = dotColors
+
+        var rect = MKMapRect.null
+        var anchor = CLLocationCoordinate2D(latitude: 0, longitude: 0)
+        for line in lines {
+            for coord in line.coords {
+                let mapPoint = MKMapPoint(coord)
+                rect = rect.union(MKMapRect(x: mapPoint.x, y: mapPoint.y, width: 0, height: 0))
+                anchor = coord
+            }
+        }
+        for coord in dots {
+            let mapPoint = MKMapPoint(coord)
+            rect = rect.union(MKMapRect(x: mapPoint.x, y: mapPoint.y, width: 1, height: 1))
+            anchor = coord
+        }
+        if rect.isNull {
+            rect = MKMapRect(x: 0, y: 0, width: 1, height: 1)
+        } else if rect.isEmpty {
+            rect = rect.insetBy(dx: -1, dy: -1)
+        }
+        self.boundingMapRect = rect
+        self.coordinate = anchor
+        super.init()
+    }
+}
+
+final class DayTrackOverlayRenderer: MKOverlayRenderer {
+    override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
+        guard let track = overlay as? DayTrackOverlay else { return }
+
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+
+        for line in track.lines where line.coords.count >= 2 {
+            let path = CGMutablePath()
+            var started = false
+            for coord in line.coords {
+                let point = self.point(for: MKMapPoint(coord))
+                if started {
+                    path.addLine(to: point)
+                } else {
+                    path.move(to: point)
+                    started = true
+                }
+            }
+            context.addPath(path)
+            context.setStrokeColor(line.color.cgColor)
+            context.setLineWidth(max(0.4, line.width / zoomScale))
+            if line.dashed {
+                context.setLineDash(phase: 0, lengths: [6 / zoomScale, 6 / zoomScale])
+            } else {
+                context.setLineDash(phase: 0, lengths: [])
+            }
+            context.strokePath()
+        }
+
+        let radius = max(0.5, 2.4 / zoomScale)
+        let cullRect = mapRect.insetBy(dx: -radius * 2, dy: -radius * 2)
+        for (index, coord) in track.dots.enumerated() {
+            let mapPoint = MKMapPoint(coord)
+            guard cullRect.contains(mapPoint) else { continue }
+            let point = self.point(for: mapPoint)
+            let color = index < track.dotColors.count ? track.dotColors[index] : UIColor.systemGray
+            let rect = CGRect(x: point.x - radius, y: point.y - radius, width: radius * 2, height: radius * 2)
+            context.setFillColor(UIColor.white.cgColor)
+            context.fillEllipse(in: rect)
+            context.setStrokeColor(color.withAlphaComponent(0.95).cgColor)
+            context.setLineWidth(max(0.3, 1.0 / zoomScale))
+            context.strokeEllipse(in: rect)
+        }
+    }
+}
+
+// MARK: - 选中点标注
+
+final class SelectedPointAnnotation: NSObject, MKAnnotation {
+    @objc dynamic var coordinate: CLLocationCoordinate2D
+    var label: String
+
+    init(coordinate: CLLocationCoordinate2D, label: String) {
+        self.coordinate = coordinate
+        self.label = label
+        super.init()
+    }
+}
+
+final class SelectedPointAnnotationView: MKAnnotationView {
+    private let bubble = UILabel()
+    private let dot = UIView()
+
+    override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
+        super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
+        frame = CGRect(x: 0, y: 0, width: 96, height: 46)
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        canShowCallout = false
+
+        bubble.frame = CGRect(x: 8, y: 0, width: 80, height: 20)
+        bubble.textAlignment = .center
+        bubble.font = UIFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold)
+        bubble.textColor = .white
+        bubble.backgroundColor = UIColor.black.withAlphaComponent(0.78)
+        bubble.layer.cornerRadius = 6
+        bubble.layer.masksToBounds = true
+        addSubview(bubble)
+
+        dot.frame = CGRect(x: 41, y: 32, width: 14, height: 14)
+        dot.backgroundColor = .white
+        dot.layer.cornerRadius = 7
+        dot.layer.borderWidth = 2.5
+        dot.layer.borderColor = UIColor.black.cgColor
+        addSubview(dot)
+
+        // 圆点中心对齐坐标点
+        centerOffset = CGPoint(x: 0, y: -16)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let width = max(bounds.width, 96)
+        let height = max(bounds.height, 46)
+        bubble.frame = CGRect(x: (width - 80) / 2, y: 0, width: 80, height: 20)
+        dot.frame = CGRect(x: (width - 14) / 2, y: height - 14, width: 14, height: 14)
+        centerOffset = CGPoint(x: 0, y: 7 - height / 2)
+    }
+
+    func apply(text: String) {
+        bubble.text = text
+    }
+}
+
+// MARK: - 可编辑地图
+
+struct EditableDayTrackMapView: UIViewRepresentable {
+    let items: [EditablePointItem]
+    let chunks: [TrackChunk]
+    let stays: [Stay]
+    let pendingPoints: [TrackPoint]
+    let selectedIndex: Int?
+    let focusToken: Int
+    let resetToken: Int
+    let dragModeEnabled: Bool
+    let cancelZone: CGRect
+    let showsUserLocation: Bool
+    let onSelect: (Int) -> Void
+    let onDragBegan: (Int) -> Void
+    let onDragMoved: (CLLocationCoordinate2D, Bool) -> Void
+    let onDragEnded: (Int, CLLocationCoordinate2D, Bool) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeUIView(context: Context) -> MKMapView {
+        let map = MKMapView()
+        let config = MKStandardMapConfiguration(elevationStyle: .realistic)
+        config.pointOfInterestFilter = .excludingAll
+        map.preferredConfiguration = config
+        map.delegate = context.coordinator
+        map.showsCompass = true
+        map.showsScale = false
+        map.isZoomEnabled = true
+        map.isScrollEnabled = true
+        map.isRotateEnabled = false
+        map.isPitchEnabled = false
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tap.delegate = context.coordinator
+        map.addGestureRecognizer(tap)
+
+        let press = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
+        press.minimumPressDuration = 0.28
+        press.allowableMovement = .greatestFiniteMagnitude
+        press.delegate = context.coordinator
+        map.addGestureRecognizer(press)
+
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+        map.addGestureRecognizer(pan)
+
+        context.coordinator.mapView = map
+        return map
+    }
+
+    func updateUIView(_ map: MKMapView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.parent = self
+        coordinator.mapView = map
+
+        if map.showsUserLocation != showsUserLocation {
+            map.showsUserLocation = showsUserLocation
+        }
+
+        if coordinator.draggingIndex == nil {
+            let shouldScroll = !dragModeEnabled
+            if map.isScrollEnabled != shouldScroll {
+                map.isScrollEnabled = shouldScroll
+            }
+        }
+
+        let signature = currentSignature()
+        if coordinator.lastBuildSignature != signature {
+            coordinator.lastBuildSignature = signature
+            coordinator.rebuildBase(map: map, chunks: chunks, stays: stays, pendingPoints: pendingPoints)
+        }
+
+        if !coordinator.didFitInitialRegion {
+            coordinator.didFitInitialRegion = true
+            coordinator.fitAll(map: map, items: items, stays: stays, animated: false)
+            coordinator.lastResetToken = resetToken
+        } else if resetToken != coordinator.lastResetToken {
+            coordinator.lastResetToken = resetToken
+            coordinator.fitAll(map: map, items: items, stays: stays, animated: true)
+        }
+
+        coordinator.syncSelection(map: map, selectedIndex: selectedIndex, items: items)
+
+        if focusToken != coordinator.lastFocusToken {
+            coordinator.lastFocusToken = focusToken
+            if let selectedIndex,
+               let item = items.first(where: { $0.globalIndex == selectedIndex }) {
+                map.setCenter(item.coordinateOnMap, animated: true)
+            }
+        }
+    }
+
+    private func currentSignature() -> String {
+        var hasher = Hasher()
+        hasher.combine(items.count)
+        hasher.combine(stays.count)
+        hasher.combine(pendingPoints.count)
+        for item in items {
+            hasher.combine(item.point.latitude)
+            hasher.combine(item.point.longitude)
+        }
+        return String(hasher.finalize())
+    }
+
+    final class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
+        var parent: EditableDayTrackMapView
+        weak var mapView: MKMapView?
+
+        var lastBuildSignature = ""
+        var didFitInitialRegion = false
+        var lastFocusToken = -1
+        var lastResetToken = -1
+        private(set) var draggingIndex: Int?
+
+        private var draggingCoordinate: CLLocationCoordinate2D?
+        private var lastCancelState = false
+        private var selectionAnnotation: SelectedPointAnnotation?
+        private var tempOverlays: [MKPolyline] = []
+
+        init(parent: EditableDayTrackMapView) {
+            self.parent = parent
+            super.init()
+        }
+
+        // MARK: 手势
+
+        @objc func handleTap(_ gesture: UITapGestureRecognizer) {
+            guard let map = mapView, draggingIndex == nil else { return }
+            let point = gesture.location(in: map)
+            guard let index = nearestIndex(to: point, map: map, maxDistance: 36) else { return }
+            parent.onSelect(index)
+        }
+
+        @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+            guard let map = mapView else { return }
+            switch gesture.state {
+            case .began:
+                guard draggingIndex == nil else { return }
+                let point = gesture.location(in: map)
+                guard let index = nearestIndex(to: point, map: map, maxDistance: 48) else { return }
+                beginDrag(index: index, coordinate: coordinate(at: point, map: map), map: map)
+            case .changed:
+                guard draggingIndex != nil else { return }
+                let point = gesture.location(in: map)
+                updateDrag(coordinate: coordinate(at: point, map: map), gesture: gesture)
+            case .ended, .cancelled, .failed:
+                guard draggingIndex != nil else { return }
+                endDrag(cancelled: gesture.state == .cancelled, map: map)
+            default:
+                break
+            }
+        }
+
+        @objc func handlePan(_ gesture: UIPanGestureRecognizer) {
+            guard let map = mapView else { return }
+            switch gesture.state {
+            case .began:
+                guard parent.dragModeEnabled, draggingIndex == nil else { return }
+                let point = gesture.location(in: map)
+                guard let index = nearestIndex(to: point, map: map, maxDistance: 54) else { return }
+                beginDrag(index: index, coordinate: coordinate(at: point, map: map), map: map)
+            case .changed:
+                guard draggingIndex != nil else { return }
+                let point = gesture.location(in: map)
+                updateDrag(coordinate: coordinate(at: point, map: map), gesture: gesture)
+            case .ended, .cancelled, .failed:
+                guard draggingIndex != nil else { return }
+                endDrag(cancelled: gesture.state == .cancelled, map: map)
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let map = mapView else {
+                return true
+            }
+            guard parent.dragModeEnabled, parent.selectedIndex != nil else { return false }
+            let point = pan.location(in: map)
+            return nearestIndex(to: point, map: map, maxDistance: 54) != nil
+        }
+
+        // MARK: 拖动
+
+        private func beginDrag(index: Int, coordinate: CLLocationCoordinate2D, map: MKMapView) {
+            draggingIndex = index
+            draggingCoordinate = coordinate
+            lastCancelState = false
+            map.isScrollEnabled = false
+            let label = parent.items.first(where: { $0.globalIndex == index }).map { Self.clockText(for: $0) } ?? ""
+            setSelectionAnnotation(coordinate: coordinate, label: label)
+            rebuildTempOverlays(map: map)
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            parent.onDragBegan(index)
+        }
+
+        private func updateDrag(coordinate: CLLocationCoordinate2D, gesture: UIGestureRecognizer) {
+            guard draggingIndex != nil else { return }
+            draggingCoordinate = coordinate
+            selectionAnnotation?.coordinate = coordinate
+            if let map = mapView { rebuildTempOverlays(map: map) }
+
+            let windowPoint = gesture.location(in: nil)
+            let overCancel = parent.cancelZone.contains(windowPoint)
+            if overCancel != lastCancelState {
+                lastCancelState = overCancel
+                UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+            }
+            parent.onDragMoved(coordinate, overCancel)
+        }
+
+        private func endDrag(cancelled: Bool, map: MKMapView) {
+            guard let index = draggingIndex else { return }
+            let coordinate = draggingCoordinate
+            let shouldCancel = cancelled || lastCancelState
+
+            clearTempOverlays(map: map)
+            draggingIndex = nil
+            draggingCoordinate = nil
+            lastCancelState = false
+            map.isScrollEnabled = !parent.dragModeEnabled
+
+            let original = parent.items.first(where: { $0.globalIndex == index })?.coordinateOnMap
+            selectionAnnotation?.coordinate = original ?? coordinate ?? map.centerCoordinate
+
+            if shouldCancel {
+                parent.onDragEnded(index, original ?? coordinate ?? map.centerCoordinate, true)
+            } else if let coordinate {
+                parent.onDragEnded(index, coordinate, false)
+            } else {
+                parent.onDragEnded(index, original ?? map.centerCoordinate, true)
+            }
+        }
+
+        private func rebuildTempOverlays(map: MKMapView) {
+            clearTempOverlays(map: map)
+            guard let index = draggingIndex,
+                  let coordinate = draggingCoordinate,
+                  let position = parent.items.firstIndex(where: { $0.globalIndex == index }) else { return }
+
+            var coords: [CLLocationCoordinate2D] = []
+            if position > 0 { coords.append(parent.items[position - 1].coordinateOnMap) }
+            coords.append(coordinate)
+            if position + 1 < parent.items.count { coords.append(parent.items[position + 1].coordinateOnMap) }
+            guard coords.count >= 2 else { return }
+
+            var line = coords
+            let polyline = StyledPolyline(coordinates: &line, count: line.count)
+            polyline.color = UIColor.systemOrange
+            polyline.isDashed = true
+            polyline.lineWidth = 3
+            map.addOverlay(polyline, level: .aboveLabels)
+            tempOverlays.append(polyline)
+        }
+
+        private func clearTempOverlays(map: MKMapView) {
+            guard !tempOverlays.isEmpty else { return }
+            map.removeOverlays(tempOverlays)
+            tempOverlays.removeAll()
+        }
+
+        // MARK: 绘制
+
+        func rebuildBase(map: MKMapView, chunks: [TrackChunk], stays: [Stay], pendingPoints: [TrackPoint]) {
+            map.removeOverlays(map.overlays)
+            tempOverlays.removeAll()
+            map.removeAnnotations(map.annotations.filter { !($0 is MKUserLocation) && !($0 is SelectedPointAnnotation) })
+
+            var lines: [DayTrackOverlay.Line] = []
+            var dots: [CLLocationCoordinate2D] = []
+            var dotColors: [UIColor] = []
+
+            for chunk in chunks {
+                let points = chunk.points
+                guard !points.isEmpty else { continue }
+                let coords = points.map { $0.coordinate.onMap }
+                let color = chunk.mode.uiColor
+                lines.append(DayTrackOverlay.Line(
+                    coords: coords,
+                    color: color,
+                    dashed: chunk.mode == .subway || chunk.mode == .flying,
+                    width: 4.5
+                ))
+                dots.append(contentsOf: coords)
+                for _ in coords { dotColors.append(color) }
+            }
+
+            if pendingPoints.count >= 2 {
+                let coords = pendingPoints.map { $0.coordinate.onMap }
+                lines.append(DayTrackOverlay.Line(coords: coords, color: .systemBlue, dashed: false, width: 4.5))
+                dots.append(contentsOf: coords)
+                for _ in coords { dotColors.append(UIColor.systemBlue) }
+            }
+
+            if !dots.isEmpty {
+                let overlay = DayTrackOverlay(lines: lines, dots: dots, dotColors: dotColors)
+                map.addOverlay(overlay, level: .aboveRoads)
+            }
+
+            for stay in stays {
+                map.addAnnotation(StayAnnotation(stay: stay))
+            }
+        }
+
+        func fitAll(map: MKMapView, items: [EditablePointItem], stays: [Stay], animated: Bool) {
+            var coords = items.map { $0.coordinateOnMap }
+            coords.append(contentsOf: stays.map { $0.coordinate.onMap })
+            guard !coords.isEmpty else { return }
+
+            let lats = coords.map { $0.latitude }
+            let lons = coords.map { $0.longitude }
+            guard let minLat = lats.min(), let maxLat = lats.max(),
+                  let minLon = lons.min(), let maxLon = lons.max() else { return }
+
+            let latitudeDelta = max(0.006, (maxLat - minLat) * 1.6)
+            let longitudeDelta = max(0.006, (maxLon - minLon) * 1.6)
+            let region = MKCoordinateRegion(
+                center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2),
+                span: MKCoordinateSpan(latitudeDelta: latitudeDelta, longitudeDelta: longitudeDelta)
+            )
+            map.setRegion(region, animated: animated)
+        }
+
+        func syncSelection(map: MKMapView, selectedIndex: Int?, items: [EditablePointItem]) {
+            guard draggingIndex == nil else { return }
+
+            guard let selectedIndex,
+                  let item = items.first(where: { $0.globalIndex == selectedIndex }) else {
+                if let annotation = selectionAnnotation {
+                    map.removeAnnotation(annotation)
+                    selectionAnnotation = nil
+                }
+                return
+            }
+
+            if let annotation = selectionAnnotation {
+                annotation.coordinate = item.coordinateOnMap
+                annotation.label = Self.clockText(for: item)
+                if let view = map.view(for: annotation) as? SelectedPointAnnotationView {
+                    view.apply(text: annotation.label)
+                }
+            } else {
+                let annotation = SelectedPointAnnotation(coordinate: item.coordinateOnMap, label: Self.clockText(for: item))
+                selectionAnnotation = annotation
+                map.addAnnotation(annotation)
+            }
+        }
+
+        private func setSelectionAnnotation(coordinate: CLLocationCoordinate2D, label: String) {
+            if let annotation = selectionAnnotation {
+                annotation.coordinate = coordinate
+                annotation.label = label
+            } else {
+                let annotation = SelectedPointAnnotation(coordinate: coordinate, label: label)
+                selectionAnnotation = annotation
+                mapView?.addAnnotation(annotation)
+            }
+        }
+
+        // MARK: 工具
+
+        private func nearestIndex(to point: CGPoint, map: MKMapView, maxDistance: CGFloat) -> Int? {
+            var bestIndex: Int?
+            var bestDistance = maxDistance
+            for item in parent.items {
+                let projected = map.convert(item.coordinateOnMap, toPointTo: map)
+                let distance = hypot(projected.x - point.x, projected.y - point.y)
+                if distance <= bestDistance {
+                    bestDistance = distance
+                    bestIndex = item.globalIndex
+                }
+            }
+            return bestIndex
+        }
+
+        private func coordinate(at point: CGPoint, map: MKMapView) -> CLLocationCoordinate2D {
+            map.convert(point, toCoordinateFrom: map)
+        }
+
+        private static let clockFormatter: DateFormatter = {
+            let f = DateFormatter()
+            f.dateFormat = "HH:mm:ss"
+            return f
+        }()
+
+        private static func clockText(for item: EditablePointItem) -> String {
+            clockFormatter.string(from: item.point.timestamp)
+        }
+
+        // MARK: MKMapViewDelegate
+
+        func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            if let track = overlay as? DayTrackOverlay {
+                return DayTrackOverlayRenderer(overlay: track)
+            }
+            if let polyline = overlay as? StyledPolyline {
+                let renderer = MKPolylineRenderer(polyline: polyline)
+                renderer.strokeColor = polyline.color
+                renderer.lineWidth = polyline.lineWidth
+                renderer.lineCap = .round
+                renderer.lineJoin = .round
+                if polyline.isDashed { renderer.lineDashPattern = [6, 6] }
+                return renderer
+            }
+            return MKOverlayRenderer(overlay: overlay)
+        }
+
+        func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            if let selected = annotation as? SelectedPointAnnotation {
+                let identifier = "selectedPoint"
+                let view = (mapView.dequeueReusableAnnotationView(withIdentifier: identifier) as? SelectedPointAnnotationView)
+                    ?? SelectedPointAnnotationView(annotation: selected, reuseIdentifier: identifier)
+                view.annotation = selected
+                view.apply(text: selected.label)
+                return view
+            }
+            if let stayAnnotation = annotation as? StayAnnotation {
+                let identifier = "stayPin"
+                let view = (mapView.dequeueReusableAnnotationView(withIdentifier: identifier) as? MKMarkerAnnotationView)
+                    ?? MKMarkerAnnotationView(annotation: stayAnnotation, reuseIdentifier: identifier)
+                view.annotation = stayAnnotation
+                view.markerTintColor = UIColor(stayAnnotation.stay.category.tint)
+                view.glyphImage = UIImage(systemName: stayAnnotation.stay.category.symbol)
+                view.canShowCallout = true
+                view.displayPriority = .defaultHigh
+                return view
+            }
+            return nil
+        }
+    }
+}

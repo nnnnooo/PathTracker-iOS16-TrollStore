@@ -32,7 +32,6 @@ struct TodayView: View {
     @State private var selectedDate = Date()
     @State private var activeSheet: ActiveSheet?
     @State private var showFullScreenMap = false
-    @State private var fullMapResetToken = 0
     @State private var dayShareCardURL: URL?
     @State private var daySteps: Int?
 
@@ -170,38 +169,15 @@ struct TodayView: View {
                 }
             }
             .fullScreenCover(isPresented: $showFullScreenMap) {
-                ZStack(alignment: .topTrailing) {
-                    DayRouteMapView(
-                        chunks: dayChunks,
-                        pendingPoints: isToday ? engine.pendingPoints : [],
-                        stays: dayStays,
-                        currentLocation: isToday ? engine.currentLocation : nil
-                    )
-                    .id(fullMapResetToken)
-                    .ignoresSafeArea()
-                    VStack(alignment: .trailing, spacing: 8) {
-                        Button {
-                            showFullScreenMap = false
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.subheadline.weight(.bold))
-                                .foregroundColor(.primary)
-                                .frame(width: 38, height: 38)
-                                .background(.ultraThinMaterial, in: Circle())
-                        }
-                        Button {
-                            fullMapResetToken += 1
-                        } label: {
-                            Image(systemName: "arrow.counterclockwise")
-                                .font(.subheadline.weight(.bold))
-                                .foregroundColor(.primary)
-                                .frame(width: 38, height: 38)
-                                .background(.ultraThinMaterial, in: Circle())
-                        }
-                        .accessibilityLabel("复位全景")
-                    }
-                    .padding()
-                }
+                FullScreenDayMapView(
+                    date: selectedDate,
+                    chunks: dayChunks,
+                    stays: dayStays,
+                    pendingPoints: isToday ? engine.pendingPoints : [],
+                    currentLocation: isToday ? engine.currentLocation : nil,
+                    onClose: { showFullScreenMap = false }
+                )
+                .environmentObject(store)
             }
             .onChange(of: selectedDate) { _ in
                 dayShareCardURL = nil
