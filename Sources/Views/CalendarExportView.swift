@@ -564,6 +564,16 @@ struct CalendarExportDateRangeSheet: View {
             }
             .navigationTitle("按时间范围导出")
             .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: from) { newStart in
+                // 开始时间晚于结束时间时，把结束时间顺延到当天 23:59（今天则不超过此刻）
+                guard newStart > to else { return }
+                to = Self.fallbackEnd(for: newStart)
+            }
+            .onChange(of: to) { newEnd in
+                // 结束时间早于开始时间时，把开始时间回退到当天 00:00
+                guard newEnd < from else { return }
+                from = Calendar.current.startOfDay(for: newEnd)
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
@@ -593,6 +603,15 @@ struct CalendarExportDateRangeSheet: View {
                 Text(alertMessage ?? "")
             }
         }
+    }
+
+    /// 开始时间超界时给结束时间用的兜底值：当天 23:59；若开始时间就是今天且已过，则用此刻
+    private static func fallbackEnd(for start: Date) -> Date {
+        let calendar = Calendar.current
+        let now = Date()
+        if calendar.isDateInToday(start), now > start { return now }
+        let dayEnd = calendar.date(bySettingHour: 23, minute: 59, second: 0, of: start) ?? start.addingTimeInterval(60)
+        return max(dayEnd, start)
     }
 
     private func goNext() {
