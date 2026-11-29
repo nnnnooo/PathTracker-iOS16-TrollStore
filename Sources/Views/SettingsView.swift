@@ -609,6 +609,18 @@ struct SettingsView: View {
                 }
             }
 
+            NavigationLink {
+                PlaceCategoryPreferencesView()
+            } label: {
+                Label {
+                    Text("常用地点类型")
+                } icon: {
+                    Image(systemName: "square.grid.2x2")
+                        .foregroundColor(.indigo)
+                        .frame(width: 24)
+                }
+            }
+
             Button {
                 activePicker = .gpx
             } label: {
@@ -1269,6 +1281,118 @@ private struct LocationDiagnosticsView: View {
         case "进入休眠", "恢复休眠", "系统暂停", "巡航省电", "省电监听": return .green
         case "启动 GPS", "离开围栏", "手动记录": return .orange
         default: return .blue
+        }
+    }
+}
+
+// MARK: - 常用地点类型配置页
+
+private struct PlaceCategoryPrefsSection: Identifiable {
+    let title: String
+    let entries: [PlaceTypeEntry]
+    var id: String { title }
+}
+
+/// 自定义「地点类型」菜单第一层显示哪些类型，并支持拖动排序
+struct PlaceCategoryPreferencesView: View {
+    @ObservedObject private var prefs = PlaceCategoryPreferences.shared
+    @State private var showResetConfirm = false
+
+    private var allSections: [PlaceCategoryPrefsSection] {
+        var sections: [PlaceCategoryPrefsSection] = [
+            PlaceCategoryPrefsSection(title: "个人与常用", entries: PlaceCategoryPreferences.kindEntries),
+        ]
+        for group in PlaceCategoryGroup.allCases {
+            let entries = group.options.map { option in
+                PlaceTypeEntry(id: option.id, title: option.title, symbol: option.symbol, kindRawValue: nil)
+            }
+            sections.append(PlaceCategoryPrefsSection(title: group.title, entries: entries))
+        }
+        return sections
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(prefs.pinnedEntries) { entry in
+                    HStack(spacing: 12) {
+                        Image(systemName: entry.symbol)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(entry.tint)
+                            .frame(width: 24)
+                        Text(entry.title)
+                            .foregroundColor(.primary)
+                        Spacer(minLength: 0)
+                        Image(systemName: "line.3.horizontal")
+                            .font(.caption)
+                            .foregroundColor(Color(.tertiaryLabel))
+                    }
+                }
+                .onMove { source, destination in
+                    prefs.move(from: source, to: destination)
+                }
+                .onDelete { offsets in
+                    prefs.remove(at: offsets)
+                }
+            } header: {
+                Text("主菜单常用类型（\(prefs.pinned.count)）")
+            } footer: {
+                Text("开启「编辑」后可拖动排序，向左滑动可取消置顶。第一层菜单直接显示这些类型，建议保留 4–10 项。")
+            }
+
+            ForEach(allSections) { section in
+                Section {
+                    ForEach(section.entries) { entry in
+                        Button {
+                            Haptics.selection()
+                            prefs.togglePin(entry.id)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: entry.symbol)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(entry.tint)
+                                    .frame(width: 24)
+                                Text(entry.title)
+                                    .foregroundColor(.primary)
+                                Spacer(minLength: 0)
+                                Image(systemName: prefs.isPinned(entry.id) ? "checkmark.circle.fill" : "circle")
+                                    .foregroundColor(prefs.isPinned(entry.id) ? .accentColor : Color(.tertiaryLabel))
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } header: {
+                    Text(section.title)
+                }
+            }
+
+            Section {
+            } footer: {
+                Text("点一下即可勾选 / 取消置顶，至少保留 1 项。置顶后该类型会从「更多类型」子菜单中移除，避免重复。")
+            }
+        }
+        .navigationTitle("常用地点类型")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                EditButton()
+            }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button("恢复默认") {
+                    Haptics.selection()
+                    showResetConfirm = true
+                }
+            }
+        }
+        .confirmationDialog("恢复默认的常用类型？", isPresented: $showResetConfirm, titleVisibility: .visible) {
+            Button("恢复默认", role: .destructive) {
+                prefs.resetToDefault()
+                Haptics.success()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将主菜单恢复为：家、公司、学校、餐厅、咖啡厅、商场、酒店、景点。")
         }
     }
 }
