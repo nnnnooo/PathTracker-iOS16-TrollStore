@@ -65,3 +65,6 @@ fastlane/test_output
 .history/
 .DS_Store
 build/
+
+# WorkBuddy 本地工作记录与记忆文件（仅本机，绝不提交）
+.workbuddy/
