@@ -71,8 +71,8 @@ enum GPXImporter {
         let existingRanges: [(start: TimeInterval, end: TimeInterval)] = store.chunks.map {
             ($0.startDate.timeIntervalSince1970, $0.endDate.timeIntervalSince1970)
         }
-        let existingStays: [(time: TimeInterval, lat: Double, lon: Double)] = store.stays.map {
-            ($0.arrival.timeIntervalSince1970, $0.latitude, $0.longitude)
+        let existingStays: [(start: TimeInterval, end: TimeInterval, lat: Double, lon: Double)] = store.stays.map {
+            ($0.arrival.timeIntervalSince1970, ($0.departure ?? $0.arrival.addingTimeInterval(300)).timeIntervalSince1970, $0.latitude, $0.longitude)
         }
 
         let work = await Task.detached(priority: .userInitiated) { () -> (chunks: [TrackChunk], stays: [Stay], summary: Summary) in
@@ -81,6 +81,15 @@ enum GPXImporter {
             var newChunks: [TrackChunk] = []
             var newStays: [Stay] = []
             var knownRanges = existingRanges
+            var knownStays = existingStays
+
+            func isDuplicateStay(start: TimeInterval, end: TimeInterval, lat: Double, lon: Double) -> Bool {
+                knownStays.contains { existing in
+                    let timeNearOrOverlap = (existing.start - 300 <= end) && (existing.end + 300 >= start)
+                    guard timeNearOrOverlap else { return false }
+                    return fastDistanceMeters(lat1: existing.lat, lon1: existing.lon, lat2: lat, lon2: lon) < 150
+                }
+            }
 
             for url in urls {
                 let parsed = parseFile(at: url) { count in
@@ -125,11 +134,8 @@ enum GPXImporter {
 
                 for wpt in parsed.waypoints {
                     let ts = wpt.time.timeIntervalSince1970
-                    let dup = existingStays.contains { existing in
-                        abs(existing.time - ts) < 300
-                            && fastDistanceMeters(lat1: existing.lat, lon1: existing.lon, lat2: wpt.lat, lon2: wpt.lon) < 100
-                    }
-                    if dup {
+                    let endTs = ts + 300
+                    if isDuplicateStay(start: ts, end: endTs, lat: wpt.lat, lon: wpt.lon) {
                         summary.skippedDuplicates += 1
                         continue
                     }
@@ -140,7 +146,26 @@ enum GPXImporter {
                     )
                     stay.customName = wpt.name
                     newStays.append(stay)
+                    knownStays.append((ts, endTs, wpt.lat, wpt.lon))
                     summary.addedStays += 1
+                }
+
+                // 自动从纯 <trkpt> 轨迹中聚簇识别停留点（支持同段原地停留与段间静止休眠间隙）
+                if !parsed.segments.isEmpty {
+                    if let onStatus {
+                        Task { @MainActor in onStatus("正在从轨迹识别停留地点…") }
+                    }
+                    let extracted = extractStays(from: parsed.segments)
+                    for stay in extracted {
+                        let startTs = stay.arrival.timeIntervalSince1970
+                        let endTs = (stay.departure ?? stay.arrival.addingTimeInterval(300)).timeIntervalSince1970
+                        if isDuplicateStay(start: startTs, end: endTs, lat: stay.latitude, lon: stay.longitude) {
+                            continue
+                        }
+                        newStays.append(stay)
+                        knownStays.append((startTs, endTs, stay.latitude, stay.longitude))
+                        summary.addedStays += 1
+                    }
                 }
             }
 
@@ -155,10 +180,101 @@ enum GPXImporter {
             store.insertChunksBatch(work.chunks)
         }
         if !work.stays.isEmpty {
-            store.insertStaysBatch(work.stays)
+            onStatus?("正在写入 \(work.stays.count) 个识别到的地点…")
+            var namedStays = work.stays
+            for idx in namedStays.indices where namedStays[idx].customName == nil {
+                store.applyKnownName(to: &namedStays[idx])
+            }
+            store.insertStaysBatch(namedStays)
         }
 
         return work.summary
+    }
+
+    /// Extracts stationary stays from pure `<trkpt>` segments:
+    /// 1) Within-segment stationary clusters (`<= 100m`, dwell `>= 5 min`), and
+    /// 2) Inter-segment stationary gaps where recording paused and resumed at the same place (`<= 120m`, `5 min .. 24h`).
+    private nonisolated static func extractStays(from segments: [[TrackPoint]]) -> [Stay] {
+        let clusterRadius: Double = 100.0
+        let gapStayRadius: Double = 120.0
+        let minStayDuration: TimeInterval = 5 * 60
+        let maxGapStayDuration: TimeInterval = 24 * 3600
+        let mergeGap: TimeInterval = 15 * 60
+        let mergeRadius: Double = 100.0
+
+        let sortedSegments = segments
+            .filter { !$0.isEmpty }
+            .sorted { $0[0].timestamp < $1[0].timestamp }
+        guard !sortedSegments.isEmpty else { return [] }
+
+        struct Candidate {
+            var arrival: Date
+            var departure: Date
+            var latSum: Double
+            var lonSum: Double
+            var count: Int
+
+            var lat: Double { latSum / Double(max(1, count)) }
+            var lon: Double { lonSum / Double(max(1, count)) }
+        }
+
+        var rawCandidates: [Candidate] = []
+        var active: Candidate?
+
+        func flushActive() {
+            guard let c = active else { return }
+            if c.departure.timeIntervalSince(c.arrival) >= minStayDuration {
+                rawCandidates.append(c)
+            }
+            active = nil
+        }
+
+        for segment in sortedSegments {
+            for pt in segment {
+                if var c = active {
+                    let dt = pt.timestamp.timeIntervalSince(c.departure)
+                    let dist = fastDistanceMeters(lat1: c.lat, lon1: c.lon, lat2: pt.latitude, lon2: pt.longitude)
+                    if dt >= 0 && dt <= maxGapStayDuration && (dist <= clusterRadius || (dt >= minStayDuration && dist <= gapStayRadius)) {
+                        c.departure = pt.timestamp
+                        c.latSum += pt.latitude
+                        c.lonSum += pt.longitude
+                        c.count += 1
+                        active = c
+                    } else {
+                        flushActive()
+                        active = Candidate(arrival: pt.timestamp, departure: pt.timestamp, latSum: pt.latitude, lonSum: pt.longitude, count: 1)
+                    }
+                } else {
+                    active = Candidate(arrival: pt.timestamp, departure: pt.timestamp, latSum: pt.latitude, lonSum: pt.longitude, count: 1)
+                }
+            }
+        }
+        flushActive()
+
+        // Merge consecutive candidates at the same spot separated by < 15 minutes
+        var merged: [Candidate] = []
+        for cand in rawCandidates {
+            if var last = merged.last,
+               cand.arrival.timeIntervalSince(last.departure) <= mergeGap,
+               fastDistanceMeters(lat1: last.lat, lon1: last.lon, lat2: cand.lat, lon2: cand.lon) <= mergeRadius {
+                last.departure = max(last.departure, cand.departure)
+                last.latSum += cand.latSum
+                last.lonSum += cand.lonSum
+                last.count += cand.count
+                merged[merged.count - 1] = last
+            } else {
+                merged.append(cand)
+            }
+        }
+
+        return merged.map { c in
+            Stay(
+                arrival: c.arrival,
+                departure: c.departure,
+                coordinate: CLLocationCoordinate2D(latitude: c.lat, longitude: c.lon),
+                sampleCount: c.count
+            )
+        }
     }
 }
 

@@ -133,7 +133,7 @@ private struct GPSSignalPopoverContent: View {
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
                 }
-                .frame(minWidth: 44)
+                .frame(width: 44)
 
                 Divider()
                     .frame(height: 54)
@@ -237,10 +237,8 @@ private struct AlwaysPopoverAnchor<PopoverContent: View>: UIViewRepresentable {
                 let host = UIHostingController(rootView: content())
                 host.modalPresentationStyle = .popover
                 host.view.backgroundColor = .clear
-                if #available(iOS 16.0, *) {
-                    host.sizingOptions = .preferredContentSize
-                }
                 host.preferredContentSize = fitSize(for: host)
+                context.coordinator.lastLayoutTrigger = layoutTrigger
 
                 if let pop = host.popoverPresentationController {
                     pop.sourceView = uiView
@@ -252,7 +250,10 @@ private struct AlwaysPopoverAnchor<PopoverContent: View>: UIViewRepresentable {
                 presenter.present(host, animated: true)
             } else if let host = context.coordinator.presentedVC {
                 host.rootView = content()
-                host.preferredContentSize = fitSize(for: host)
+                if context.coordinator.lastLayoutTrigger != layoutTrigger {
+                    host.preferredContentSize = fitSize(for: host)
+                    context.coordinator.lastLayoutTrigger = layoutTrigger
+                }
             }
         } else if let host = context.coordinator.presentedVC {
             context.coordinator.presentedVC = nil
@@ -262,6 +263,7 @@ private struct AlwaysPopoverAnchor<PopoverContent: View>: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIPopoverPresentationControllerDelegate {
         var parent: AlwaysPopoverAnchor
+        var lastLayoutTrigger: Bool = false
         weak var presentedVC: UIHostingController<PopoverContent>?
 
         init(_ parent: AlwaysPopoverAnchor) {
@@ -414,6 +416,7 @@ struct PassportDataEditorSheet: View {
     @State private var tab: Tab = .borders
     @State private var searchText = ""
     @State private var borderStamps: [PassportStamp] = []
+    @State private var hiddenAutoStamps: [PassportStamp] = []
     @State private var countryGroups: [CountryGroup] = []
     @State private var cityGroups: [CityGroup] = []
     @State private var isLoading = true
@@ -696,6 +699,63 @@ struct PassportDataEditorSheet: View {
                 }
             }
         }
+
+        if !hiddenAutoStamps.isEmpty {
+            Section {
+                ForEach(hiddenAutoStamps) { stamp in
+                    let code = stamp.countryCode ?? ""
+                    let isEntry = stamp.kind == .entry
+                    HStack(spacing: 12) {
+                        Text(CountryText.flag(for: code))
+                            .font(.title2)
+                            .opacity(0.65)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(CountryText.localizedName(code: code))
+                                    .font(.body.weight(.medium))
+                                    .foregroundColor(.secondary)
+                                Text(isEntry ? "入境" : "出境")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundColor(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color(.tertiarySystemFill), in: Capsule())
+                            }
+                            HStack(spacing: 6) {
+                                Text(Self.dateFmt.string(from: stamp.date))
+                                if let port = stamp.port, !port.isEmpty {
+                                    Text("· \(port)")
+                                }
+                                Text(stamp.byAir ? "✈️" : "🚗")
+                                if !isEntry && stamp.days > 0 {
+                                    Text("· \(stamp.days)天")
+                                }
+                            }
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Button {
+                            Haptics.success()
+                            borderOverrides.restoreHiddenStamp(id: stamp.id)
+                        } label: {
+                            Text("恢复")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.accentColor)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            } header: {
+                Text("已删除的自动识别记录（\(hiddenAutoStamps.count)）")
+            } footer: {
+                Text("误删的出入境章可以点击右侧「恢复」单独找回，不会影响其他已修改的记录。")
+            }
+        }
     }
 
     // MARK: - Section 2: 国家和地区
@@ -823,9 +883,11 @@ struct PassportDataEditorSheet: View {
 
     private func reloadData() async {
         let staysSnap = store.stays
-        let result = await Task.detached(priority: .userInitiated) { () -> ([PassportStamp], [CountryGroup], [CityGroup]) in
+        let hiddenIDs = borderOverrides.payload.hiddenAutoIDs
+        let result = await Task.detached(priority: .userInitiated) { () -> ([PassportStamp], [PassportStamp], [CountryGroup], [CityGroup]) in
             let summary = PassportEngine.build(stays: staysSnap, chunks: [])
             let stamps = summary.passportStamps.reversed().map { $0 }
+            let hidden = summary.rawAutoBorderStamps.filter { hiddenIDs.contains($0.id) }.reversed().map { $0 }
 
             let byCountry = Dictionary(grouping: staysSnap.filter { $0.countryCode != nil }) { $0.countryCode! }
             let countries = byCountry.map { code, list in
@@ -852,12 +914,13 @@ struct PassportDataEditorSheet: View {
                 )
             }.sorted { $0.stayCount > $1.stayCount }
 
-            return (stamps, countries, cities)
+            return (stamps, hidden, countries, cities)
         }.value
 
         borderStamps = result.0
-        countryGroups = result.1
-        cityGroups = result.2
+        hiddenAutoStamps = result.1
+        countryGroups = result.2
+        cityGroups = result.3
         isLoading = false
     }
 }

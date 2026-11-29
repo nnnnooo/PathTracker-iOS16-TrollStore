@@ -92,8 +92,21 @@ enum ChinaCoordinates {
         Box(west: 119.90, south: 25.92, east: 120.55, north: 26.30),
         Box(west: 120.45, south: 26.30, east: 120.53, north: 26.40),
     ]
+    static func gpsCoordinate(for mapCoord: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
+        guard isInMainland(mapCoord) else { return mapCoord }
+        var wgs = mapCoord
+        for _ in 0..<4 {
+            let gcj = gcj02(from: wgs)
+            wgs = CLLocationCoordinate2D(
+                latitude: wgs.latitude + (mapCoord.latitude - gcj.latitude),
+                longitude: wgs.longitude + (mapCoord.longitude - gcj.longitude)
+            )
+        }
+        return wgs
+    }
 }
 
 extension CLLocationCoordinate2D {
     var onMap: CLLocationCoordinate2D { ChinaCoordinates.mapCoordinate(for: self) }
+    var asGPS: CLLocationCoordinate2D { ChinaCoordinates.gpsCoordinate(for: self) }
 }

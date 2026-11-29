@@ -164,6 +164,12 @@ final class BorderStampOverrideStore: ObservableObject {
         saveStamp(record)
     }
 
+    func restoreHiddenStamp(id: String) {
+        var next = BorderStampOverrides.load()
+        next.hiddenAutoIDs.remove(id)
+        BorderStampOverrides.save(next)
+    }
+
     func resetAutoOverrides() {
         var next = BorderStampOverrides.load()
         next.hiddenAutoIDs.removeAll()

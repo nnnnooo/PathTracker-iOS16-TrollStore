@@ -93,6 +93,7 @@ struct Stay: Identifiable, Hashable, Sendable {
 
     var customName: String?
     var note: String?
+    var moodRaw: String?
     var sourceRaw: String?
     var timeZoneID: String?
 
@@ -247,6 +248,53 @@ struct PrivacyZone: Identifiable, Hashable, Sendable {
     }
 
     var location: CLLocation { CLLocation(latitude: latitude, longitude: longitude) }
+
+    func contains(_ coord: CLLocationCoordinate2D) -> Bool {
+        location.distance(from: CLLocation(latitude: coord.latitude, longitude: coord.longitude)) <= radius
+    }
+}
+
+struct PlaceRule: Identifiable, Hashable, Codable, Sendable {
+    var id: UUID
+    var name: String
+    var categoryRaw: String?
+    var latitude: Double
+    var longitude: Double
+    var isActive: Bool
+    var radius: Double
+    var minDwellMinutes: Int
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        categoryRaw: String? = nil,
+        latitude: Double,
+        longitude: Double,
+        isActive: Bool = true,
+        radius: Double = 150,
+        minDwellMinutes: Int = 10
+    ) {
+        self.id = id
+        self.name = name
+        self.categoryRaw = categoryRaw
+        self.latitude = latitude
+        self.longitude = longitude
+        self.isActive = isActive
+        self.radius = min(500, max(10, radius))
+        self.minDwellMinutes = min(60, max(3, minDwellMinutes))
+    }
+
+    var coordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+
+    var location: CLLocation {
+        CLLocation(latitude: latitude, longitude: longitude)
+    }
+
+    var minDwellSeconds: TimeInterval {
+        TimeInterval(minDwellMinutes) * 60
+    }
 
     func contains(_ coord: CLLocationCoordinate2D) -> Bool {
         location.distance(from: CLLocation(latitude: coord.latitude, longitude: coord.longitude)) <= radius

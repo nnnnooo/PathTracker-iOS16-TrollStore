@@ -1930,7 +1930,8 @@ enum WayLifeFirstsEngine {
                 ))
                 wentAbroad = true
             }
-            if let city = s.city, !city.isEmpty {
+            if let city = s.city?.trimmingCharacters(in: .whitespacesAndNewlines), !city.isEmpty,
+               !city.hasSuffix("省"), !city.hasSuffix("自治区"), city != "未知地点" {
                 let key = "\(s.countryCode ?? "")|\(city)"
                 if seenCities.insert(key).inserted {
                     list.append(WayLifeFirst(
@@ -2222,7 +2223,19 @@ private struct WayFirstTimelineRow: View {
             .padding(.bottom, 10)
         }
         .task(id: first.id) {
-            thumb = await StintPhotoFetcher.shared.dayThumbnail(around: first.date)
+            let maxDist: CLLocationDistance = {
+                switch first.kind {
+                case .mustSee: return 15_000
+                case .country, .abroad: return 200_000
+                case .city, .beginning: return 50_000
+                }
+            }()
+            thumb = await StintPhotoFetcher.shared.firstThumbnail(
+                around: first.date,
+                latitude: first.latitude,
+                longitude: first.longitude,
+                maxDistanceMeters: maxDist
+            )
         }
     }
 }

@@ -120,6 +120,14 @@ enum ChinaGeoLoader {
         }
     }
 
+    static func releaseMemoryCaches() {
+        lock.lock()
+        provinceCache = nil
+        cityCache = nil
+        districtCache = nil
+        lock.unlock()
+    }
+
     static func loadProvinces() -> [ChinaGeoFeature] {
         lock.lock()
         if let cached = provinceCache {
@@ -784,6 +792,16 @@ final class ChinaRegionsStore: ObservableObject {
     func restoreFromBackup(payload: VisitedAreasPayload, removed: [String]) {
         apply(payload)
         manuallyRemoved = Set(removed)
+        hasUnsyncedChanges = false
+        persistLocal()
+    }
+
+    func mergeFromBackup(payload: VisitedAreasPayload, removed: [String]) {
+        visitedDistricts.formUnion(payload.district)
+        visitedCities.formUnion(payload.city)
+        visitedProvinces.formUnion(payload.province)
+        visitedMunicipalities.formUnion(payload.municipalities)
+        manuallyRemoved.formUnion(removed)
         hasUnsyncedChanges = false
         persistLocal()
     }

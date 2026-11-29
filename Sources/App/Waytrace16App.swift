@@ -1,4 +1,8 @@
 import SwiftUI
+import Combine
+import Photos
+import UserNotifications
+import UIKit
 
 @main
 struct Waytrace16App: App {
@@ -25,9 +29,14 @@ struct Waytrace16App: App {
                 .environmentObject(tagger)
                 .environmentObject(engine)
                 .environmentObject(chinaStore)
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                    ChinaGeoLoader.releaseMemoryCaches()
+                    Task { await StintPhotoFetcher.shared.invalidateCaches() }
+                }
                 .onAppear {
                     tagger.enqueue()
                     Task {
+                        await requestInitialPermissionsIfNeeded()
                         await PhotoFootprints.importNewPhotosIfEnabled(into: store, tagger: tagger)
                     }
                 }
@@ -42,9 +51,33 @@ struct Waytrace16App: App {
                 }
             case .background:
                 engine.persistNow()
+                ChinaGeoLoader.releaseMemoryCaches()
+                Task { await StintPhotoFetcher.shared.invalidateCaches() }
             default:
                 break
             }
+        }
+    }
+
+    @MainActor
+    private func requestInitialPermissionsIfNeeded() async {
+        let key = "wt16.didRequestStartupPermissions"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        UserDefaults.standard.set(true, forKey: key)
+
+        // 稍微延迟等待首屏稳定，避免与系统的运动与健身弹窗抢焦点
+        try? await Task.sleep(nanoseconds: 600_000_000)
+
+        // 1. 申请通知权限
+        let center = UNUserNotificationCenter.current()
+        let notifSettings = await center.notificationSettings()
+        if notifSettings.authorizationStatus == .notDetermined {
+            _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+        }
+
+        // 2. 申请照片权限
+        if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
+            _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         }
     }
 }

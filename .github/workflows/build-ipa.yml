@@ -1,19 +1,19 @@
-name: Build iOS 16 TrollStore IPA
+name: Build Waytrace16 IPA
 
 on:
   push:
     branches: [ main ]
-    paths:
-      - 'Sources/**'
-      - 'Resources/**'
-      - 'project.yml'
-      - 'build_local_ipa.sh'
-      - '.github/workflows/build-ipa.yml'
   workflow_dispatch:
-
-concurrency:
-  group: build-ios16-trollstore-ipa
-  cancel-in-progress: true
+    inputs:
+      build_target:
+        description: '构建类型 (test / release / both)'
+        required: true
+        default: 'test'
+        type: choice
+        options:
+          - test
+          - release
+          - both
 
 jobs:
   build:
@@ -22,41 +22,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode
+      - name: Build Test IPA (漫迹16测试)
+        if: github.event_name == 'push' || inputs.build_target == 'test' || inputs.build_target == 'both'
         run: |
-          xcodebuild -version
-          xcodebuild -showsdks
+          BUNDLE_ID="com.waytrace.ios16.test" \
+          APP_NAME="漫迹16测试" \
+          IPA_NAME="Waytrace-iOS16-Test.ipa" \
+          bash build_local_ipa.sh
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Generate Xcode Project
-        run: xcodegen generate
-
-      - name: Build Unsigned Release App (iOS 16.0+)
+      - name: Build Release IPA (漫迹16)
+        if: inputs.build_target == 'release' || inputs.build_target == 'both'
         run: |
-          xcodebuild \
-            -project Waytrace16.xcodeproj \
-            -scheme Waytrace16 \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build \
-            IPHONEOS_DEPLOYMENT_TARGET=16.0 \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            build
+          bash build_local_ipa.sh
 
-      - name: Package IPA for TrollStore
-        run: |
-          mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/Waytrace16.app Payload/
-          zip -qr Waytrace-iOS16-TrollStore.ipa Payload
-          ls -lh Waytrace-iOS16-TrollStore.ipa
-
-      - name: Upload IPA Artifact
+      - name: Upload IPA Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Waytrace-iOS16-TrollStore
-          path: Waytrace-iOS16-TrollStore.ipa
-          retention-days: 30
+          name: Waytrace16-IPA-${{ github.run_number }}
+          path: "*.ipa"
+          retention-days: 14

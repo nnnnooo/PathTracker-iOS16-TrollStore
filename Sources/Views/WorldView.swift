@@ -5,6 +5,7 @@ private struct WorldSummaryCache: Codable {
     var countryCount: Int = 0
     var cityCount: Int = 0
     var landmarkCount: Int = 0
+    var placeCount: Int? = nil
     var entryCount: Int = 0
     var provinceCount: Int = 0
     var passportCityCount: Int = 0
@@ -49,6 +50,7 @@ struct WorldView: View {
     @State private var frequentPlaces: [FrequentPlace] = []
     @State private var cityCount: Int = WorldSummaryCache.load().cityCount
     @State private var landmarkStays: [Stay] = []
+    @State private var uniquePlaceCount: Int = WorldSummaryCache.load().placeCount ?? 0
 
     private struct PassportPreviewData: Sendable {
         let entryCount: Int
@@ -162,7 +164,7 @@ struct WorldView: View {
                 let staysSnapshot = store.stays
                 let manual = mustSeeUserStore.manualVisits
                 let excluded = mustSeeUserStore.excludedAutoIDs
-                let computed = await Task.detached(priority: .utility) { () -> (PassportPreviewData, [RegionStat], Int, [Stay], [FrequentPlace]) in
+                let computed = await Task.detached(priority: .utility) { () -> (PassportPreviewData, [RegionStat], Int, [Stay], [FrequentPlace], Int) in
                     let cal = Calendar.current
                     let p = PassportEngine.build(stays: staysSnapshot, chunks: [])
                     let validCodes = p.visitedCountries
@@ -195,6 +197,7 @@ struct WorldView: View {
 
                     // Frequent places grouped by displayName (min 2 visits)
                     let byPlace = Dictionary(grouping: staysSnapshot.filter { $0.displayName != "未知地点" }) { $0.displayName }
+                    let uniquePlaces = byPlace.count
                     let freq: [FrequentPlace] = byPlace.compactMap { name, list in
                         guard list.count >= 2, let latest = list.max(by: { $0.arrival < $1.arrival }) else { return nil }
                         let totalDur = list.reduce(0.0) { $0 + $1.duration }
@@ -226,7 +229,7 @@ struct WorldView: View {
                         chinaLit: chinaVisited,
                         worldLit: worldVisited
                     )
-                    return (preview, countries, cities, landmarks, freq)
+                    return (preview, countries, cities, landmarks, freq, uniquePlaces)
                 }.value
 
                 passportPreview = computed.0
@@ -234,12 +237,14 @@ struct WorldView: View {
                 cityCount = computed.2
                 landmarkStays = computed.3
                 frequentPlaces = computed.4
+                uniquePlaceCount = computed.5
                 hasComputedOnce = true
 
                 let updatedCache = WorldSummaryCache(
                     countryCount: computed.1.count,
                     cityCount: computed.2,
                     landmarkCount: computed.3.count,
+                    placeCount: computed.5,
                     entryCount: computed.0.entryCount,
                     provinceCount: computed.0.provinceCount,
                     passportCityCount: computed.0.cityCount,
@@ -265,7 +270,12 @@ struct WorldView: View {
             }
             .buttonStyle(.plain)
         } bottomLeft: {
-            MetricTile(title: "景点", value: "\(hasComputedOnce ? landmarkStays.count : cachedSummary.landmarkCount)", symbol: "star.fill", tint: .yellow)
+            NavigationLink {
+                PlacesManagementView()
+            } label: {
+                MetricTile(title: "地点", value: "\(hasComputedOnce ? uniquePlaceCount : (cachedSummary.placeCount ?? cachedSummary.landmarkCount))", symbol: "mappin.and.ellipse", tint: .orange, showsChevron: true)
+            }
+            .buttonStyle(.plain)
         } bottomRight: {
             MetricTile(title: "记录天数", value: "\(store.recordedDaysCount)", symbol: "calendar", tint: .teal)
         }

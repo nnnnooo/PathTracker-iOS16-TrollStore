@@ -38,6 +38,8 @@ struct SettingsView: View {
     }
     @State private var shareFileItem: ShareFileItem?
     @State private var activePicker: ImportKind?
+    @State private var pendingBackupURL: URL?
+    @State private var showRestoreModeDialog = false
     @State private var isImportingGPX = false
     @State private var importProgressText: String?
     @State private var alertMessage: String?
@@ -103,16 +105,18 @@ struct SettingsView: View {
                             }
                         } else {
                             if let first = urls.first {
-                                let res = store.restoreBackup(from: first)
-                                if res.success {
-                                    let base = "数据库已恢复：共载入 \(store.chunks.count) 段轨迹、\(store.stays.count) 个地点、\(store.trips.count) 段旅程"
-                                    if let extras = res.errorMessage, !extras.isEmpty {
-                                        alertMessage = "\(base)，并同步恢复了 \(extras)。"
+                                if !store.chunks.isEmpty || !store.stays.isEmpty {
+                                    let tempCopy = FileManager.default.temporaryDirectory.appendingPathComponent("wt16-pending-restore-\(UUID().uuidString).sqlite")
+                                    try? FileManager.default.removeItem(at: tempCopy)
+                                    if (try? FileManager.default.copyItem(at: first, to: tempCopy)) != nil {
+                                        pendingBackupURL = tempCopy
+                                        showRestoreModeDialog = true
                                     } else {
-                                        alertMessage = "\(base)。"
+                                        pendingBackupURL = first
+                                        showRestoreModeDialog = true
                                     }
                                 } else {
-                                    alertMessage = res.errorMessage ?? "恢复失败，请确认选择的是有效的 Waytrace16-Backup.sqlite 文件。"
+                                    runOverwriteRestore(from: first)
                                 }
                             } else {
                                 alertMessage = "未选择任何备份文件。"
@@ -128,6 +132,30 @@ struct SettingsView: View {
             }
             .sheet(item: $shareFileItem) { item in
                 NativeActivityShareSheet(items: [item.url])
+            }
+            .confirmationDialog("选择备份恢复方式", isPresented: $showRestoreModeDialog, titleVisibility: .visible) {
+                Button("合并恢复（保留本机今日与已有记录）") {
+                    if let url = pendingBackupURL {
+                        let res = store.mergeBackup(from: url)
+                        if res.success {
+                            engine.reloadAfterRestore()
+                            tagger.enqueue()
+                        }
+                        alertMessage = res.summary
+                        pendingBackupURL = nil
+                    }
+                }
+                Button("完全覆盖恢复（清空本机并替换）", role: .destructive) {
+                    if let url = pendingBackupURL {
+                        runOverwriteRestore(from: url)
+                        pendingBackupURL = nil
+                    }
+                }
+                Button("取消", role: .cancel) {
+                    pendingBackupURL = nil
+                }
+            } message: {
+                Text("当前设备已有轨迹或地点记录。推荐使用「合并恢复」，避免覆盖今天刚记录的轨迹。")
             }
             .confirmationDialog("删除所有数据？", isPresented: $showClearConfirm, titleVisibility: .visible) {
                 Button("删除所有数据", role: .destructive) {
@@ -352,6 +380,21 @@ struct SettingsView: View {
             if engine.activeTrip != nil {
                 Label("手动记录进行中，使用高精度定位", systemImage: "record.circle")
                     .foregroundColor(.orange)
+            }
+
+            NavigationLink {
+                LocationDiagnosticsView()
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "bolt.batteryblock.fill")
+                        .foregroundColor(.green)
+                        .frame(width: 24)
+                    Text("定位与耗电诊断")
+                    Spacer()
+                    Text(engine.isUpdatingGPS ? "GPS 运行中" : (engine.isSettled ? "围栏休眠中" : "低功耗"))
+                        .font(.caption)
+                        .foregroundColor(engine.isUpdatingGPS ? .orange : .secondary)
+                }
             }
         } header: {
             Text("记录")
@@ -778,6 +821,22 @@ struct SettingsView: View {
         return "\(ver) (\(build))"
     }
 
+    private func runOverwriteRestore(from url: URL) {
+        let res = store.restoreBackup(from: url)
+        if res.success {
+            engine.reloadAfterRestore()
+            tagger.enqueue()
+            let base = "数据库已覆盖恢复：共载入 \(store.chunks.count) 段轨迹、\(store.stays.count) 个地点、\(store.trips.count) 段旅程"
+            if let extras = res.errorMessage, !extras.isEmpty {
+                alertMessage = "\(base)，并同步恢复了 \(extras)。"
+            } else {
+                alertMessage = "\(base)。"
+            }
+        } else {
+            alertMessage = res.errorMessage ?? "恢复失败，请确认选择的是有效的 Waytrace16-Backup.sqlite 文件。"
+        }
+    }
+
     private func openSystemSettings() {
         if let url = URL(string: UIApplication.openSettingsURLString) {
             UIApplication.shared.open(url)
@@ -1004,4 +1063,200 @@ private struct NativeActivityShareSheet: UIViewControllerRepresentable {
         UIActivityViewController(activityItems: items, applicationActivities: nil)
     }
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+// MARK: - Location & Battery Diagnostics Panel
+
+private struct LocationDiagnosticsView: View {
+    @EnvironmentObject private var engine: LocationEngine
+    @EnvironmentObject private var tagger: PlaceTagger
+    @State private var snapshot: LocationDiagnostics = LocationDiagnostics.empty()
+    @State private var showResetConfirm = false
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    var body: some View {
+        Form {
+            liveStatusSection
+            todaySummarySection
+            modeBreakdownSection
+            eventLogSection
+        }
+        .navigationTitle("定位与耗电诊断")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Button {
+                    Haptics.selection()
+                    refresh()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                Button {
+                    Haptics.selection()
+                    showResetConfirm = true
+                } label: {
+                    Image(systemName: "trash")
+                }
+            }
+        }
+        .confirmationDialog("重置今日诊断统计？", isPresented: $showResetConfirm, titleVisibility: .visible) {
+            Button("重置统计", role: .destructive) {
+                engine.resetDiagnostics()
+                refresh()
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .onAppear { refresh() }
+    }
+
+    private var liveStatusSection: some View {
+        Section {
+            LabeledContent("GPS 芯片状态") {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(engine.isUpdatingGPS ? Color.orange : (engine.isSettled ? Color.green : Color.secondary))
+                        .frame(width: 8, height: 8)
+                    Text(engine.isUpdatingGPS ? "连续定位中" : (engine.isSettled ? "已关闭（围栏休眠）" : "已关闭"))
+                        .foregroundColor(engine.isUpdatingGPS ? .orange : .primary)
+                }
+            }
+            LabeledContent("当前期望精度", value: engine.currentAccuracyLabel)
+            LabeledContent("距离过滤阈值", value: engine.currentDistanceFilterLabel)
+            LabeledContent("系统自动暂停", value: engine.pausesAutomaticallyEnabled ? "已开启" : "已关闭")
+            LabeledContent("后台监听源") {
+                Text("围栏 \(engine.activeFenceCount) · 显著位置\(engine.isMonitoringSignificant ? "开" : "关") · 到访\(engine.isMonitoringVisits ? "开" : "关")")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            LabeledContent("待解析停留点") {
+                Text("\(tagger.pendingCount) 条\(tagger.isTagging ? "（解析中）" : "")")
+                    .monospacedDigit()
+                    .foregroundColor(tagger.pendingCount > 0 ? .orange : .secondary)
+            }
+            if engine.isRecording {
+                Button {
+                    Haptics.medium()
+                    engine.checkOutOfFenceNow()
+                    refresh()
+                } label: {
+                    Label("立即检测当前位置 / 唤醒定位", systemImage: "location.magnifyingglass")
+                }
+            }
+        } header: {
+            Text("实时定位引擎")
+        } footer: {
+            Text("静止 4 分钟（均衡）或系统判定静止后，GPS 芯片状态应自动变为“已关闭（围栏休眠）”。后台状态下已屏蔽相册批量反地理编码，防止额外唤醒耗电。")
+        }
+    }
+
+    private var todaySummarySection: some View {
+        Section {
+            LabeledContent("连续 GPS 累计开启", value: formatDuration(snapshot.gpsActiveSeconds))
+            LabeledContent("围栏休眠累计时长", value: formatDuration(snapshot.settledSeconds))
+            LabeledContent("定位回调 / 落盘点数") {
+                Text("\(snapshot.totalLocationCallbacks) 次 / \(snapshot.totalSavedPoints) 点")
+                    .monospacedDigit()
+                    .foregroundColor(.secondary)
+            }
+            LabeledContent("休眠与唤醒计数") {
+                Text("系统暂停 \(snapshot.systemPauseCount) · 出围栏 \(snapshot.fenceExitCount) · 到访 \(snapshot.visitCallbackCount)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundColor(.secondary)
+            }
+        } header: {
+            Text("今日耗电代理指标（\(snapshot.dayKey)）")
+        } footer: {
+            Text("连续 GPS 开启时长与定位回调次数是决定后台耗电的核心指标。切换省电/均衡/精细各测一天，即可对比真实差异。")
+        }
+    }
+
+    private var modeBreakdownSection: some View {
+        let rows: [(key: String, title: String)] = [
+            ("battery", "省电模式"),
+            ("balanced", "均衡模式"),
+            ("precise", "精细模式"),
+            ("manual", "手动记录")
+        ]
+        return Section("按模式对比（今日）") {
+            ForEach(rows, id: \.key) { row in
+                let usage = snapshot.modeStats[row.key] ?? LocationModeUsage()
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(row.title)
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Text("GPS \(formatDuration(usage.gpsSeconds))")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundColor(usage.gpsSeconds > 0 ? .orange : .secondary)
+                    }
+                    Text("唤醒 \(usage.wakeEvents) 次 · 回调 \(usage.locationCallbacks) 次 · 存点 \(usage.savedPoints) 个")
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    private var eventLogSection: some View {
+        Section {
+            if snapshot.recentEvents.isEmpty {
+                Text("今日暂无定位状态流转记录")
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(snapshot.recentEvents) { event in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(event.kind)
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(eventColor(for: event.kind))
+                            Spacer()
+                            if let pct = event.batteryPercent {
+                                Text("\(pct)%")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundColor(.secondary)
+                            }
+                            Text(Self.timeFormatter.string(from: event.timestamp))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+                        Text(event.detail)
+                            .font(.caption)
+                            .foregroundColor(.primary.opacity(0.85))
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        } header: {
+            Text("最近状态流转（最多 40 条）")
+        }
+    }
+
+    private func refresh() {
+        snapshot = engine.diagnosticsSnapshot()
+    }
+
+    private func formatDuration(_ seconds: TimeInterval) -> String {
+        let total = Int(seconds.rounded())
+        if total < 60 { return "\(total) 秒" }
+        let mins = total / 60
+        let secs = total % 60
+        if mins < 60 { return secs == 0 ? "\(mins) 分钟" : "\(mins) 分 \(secs) 秒" }
+        let hrs = mins / 60
+        let remMins = mins % 60
+        return "\(hrs) 小时 \(remMins) 分"
+    }
+
+    private func eventColor(for kind: String) -> Color {
+        switch kind {
+        case "进入休眠", "恢复休眠", "系统暂停", "巡航省电", "省电监听": return .green
+        case "启动 GPS", "离开围栏", "手动记录": return .orange
+        default: return .blue
+        }
+    }
 }

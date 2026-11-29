@@ -308,27 +308,27 @@ enum VisaCatalog {
     static func usageStats(for visa: VisaRecord, stays: [Stay]) -> (entries: Int, days: Int) {
         let cal = Calendar.current
         let start = visa.issuedDate ?? .distantPast
-        let matching = stays.filter { stay in
-            guard let code = stay.countryCode else { return false }
+        let stamps = PassportEngine.build(stays: stays, chunks: []).passportStamps.filter { stamp in
+            guard let code = stamp.countryCode else { return false }
             let countryMatch = visa.isSchengen ? schengenCodes.contains(code) : (code == visa.countryCode)
-            return countryMatch && stay.arrival >= start && stay.arrival <= visa.expiryDate
-        }.sorted { $0.arrival < $1.arrival }
-
-        guard !matching.isEmpty else { return (0, 0) }
-        var days = Set<Date>()
-        var entries = 0
-        var lastEnd: Date?
-        for stay in matching {
-            if let prev = lastEnd, stay.arrival.timeIntervalSince(prev) > 2 * 86_400 {
-                entries += 1
-            } else if lastEnd == nil {
-                entries = 1
-            }
-            let dep = stay.departure ?? stay.arrival
-            lastEnd = max(lastEnd ?? dep, dep)
-            days.insert(cal.startOfDay(for: stay.arrival))
+            return countryMatch && stamp.date >= start && stamp.date <= visa.expiryDate
         }
-        return (entries, days.count)
+
+        let entryStamps = stamps.filter { $0.kind == .entry }.sorted { $0.date < $1.date }
+        let exitStamps = stamps.filter { $0.kind == .exit }.sorted { $0.date < $1.date }
+        let entries = max(entryStamps.count, exitStamps.count)
+        guard entries > 0 else { return (0, 0) }
+
+        var totalDays = exitStamps.reduce(0) { $0 + max(1, $1.days) }
+        // 若存在尚未出境的入境章（当前仍在境外），补算从该次入境至今的天数
+        if entryStamps.count > exitStamps.count, let openEntry = entryStamps.last {
+            let endRef = min(Date(), visa.expiryDate)
+            if endRef >= openEntry.date {
+                let d = (cal.dateComponents([.day], from: cal.startOfDay(for: openEntry.date), to: cal.startOfDay(for: endRef)).day ?? 0) + 1
+                totalDays += max(1, d)
+            }
+        }
+        return (entries, max(1, totalDays))
     }
 }
 

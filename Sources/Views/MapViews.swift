@@ -33,13 +33,17 @@ struct DayRouteMapView: UIViewRepresentable {
         config.pointOfInterestFilter = .excludingAll
         map.preferredConfiguration = config
         map.delegate = context.coordinator
-        map.showsUserLocation = true
+        map.showsUserLocation = (currentLocation != nil)
         map.showsCompass = true
         return map
     }
 
     func updateUIView(_ map: MKMapView, context: Context) {
-        let signature = "\(chunks.map(\.id.uuidString).joined())|\(pendingPoints.count)|\(stays.map(\.id.uuidString).joined())"
+        let showLive = (currentLocation != nil)
+        if map.showsUserLocation != showLive {
+            map.showsUserLocation = showLive
+        }
+        let signature = "\(chunks.map(\.id.uuidString).joined())|\(pendingPoints.count)|\(stays.map(\.id.uuidString).joined())|\(showLive)"
         guard context.coordinator.lastSignature != signature else { return }
         context.coordinator.lastSignature = signature
 

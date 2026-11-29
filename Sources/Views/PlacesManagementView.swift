@@ -1,0 +1,471 @@
+import SwiftUI
+import CoreLocation
+
+/// Rond-inspired Places Management Page (accessible from 足迹 -> 地点):
+/// - Clean focus on place management: Unlabeled summary + Filter pills + Search + Recent/All places list.
+/// - Tapping any place opens `PlaceRuleEditorSheet` ("调整地点选项") directly.
+struct PlacesManagementView: View {
+    @EnvironmentObject private var store: DataStore
+    @State private var searchText = ""
+    @State private var selectedFilter: Filter = .all
+    @State private var items: [ManagedPlaceItem] = []
+    @State private var isLoading = true
+    @State private var editingStay: Stay?
+    @State private var reloadTick = 0
+
+    enum Filter: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case labeled = "已标记"
+        case unlabeled = "未标记"
+        case active = "活跃"
+        case inactive = "不活跃"
+        var id: String { rawValue }
+    }
+
+    struct ManagedPlaceItem: Identifiable, Sendable {
+        let id: String
+        let name: String
+        let categoryRaw: String?
+        let isLandmark: Bool
+        let visitCount: Int
+        let latestDate: Date
+        let latestStay: Stay
+        let rule: PlaceRule?
+
+        var category: PlaceCategory { PlaceCategory(rawValue: categoryRaw) }
+        var hasExplicitCategory: Bool { categoryRaw != nil || isLandmark }
+        var isActiveRule: Bool { rule?.isActive ?? false }
+        var isInactiveRule: Bool {
+            if let rule { return !rule.isActive }
+            return false
+        }
+    }
+
+    private var unlabeledCount: Int {
+        items.filter { !$0.hasExplicitCategory }.count
+    }
+
+    private var activeRuleCount: Int {
+        items.filter { $0.isActiveRule }.count
+    }
+
+    private var filteredItems: [ManagedPlaceItem] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return items.filter { item in
+            switch selectedFilter {
+            case .all: break
+            case .labeled: if !item.hasExplicitCategory { return false }
+            case .unlabeled: if item.hasExplicitCategory { return false }
+            case .active: if !item.isActiveRule { return false }
+            case .inactive: if !item.isInactiveRule { return false }
+            }
+            if !q.isEmpty {
+                let matchesName = item.name.localizedCaseInsensitiveContains(q)
+                let matchesCity = item.latestStay.city?.localizedCaseInsensitiveContains(q) ?? false
+                let matchesStreet = item.latestStay.street?.localizedCaseInsensitiveContains(q) ?? false
+                return matchesName || matchesCity || matchesStreet
+            }
+            return true
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                summaryStrip
+                filterBar
+                placesListSection
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 28)
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle("地点")
+        .navigationBarTitleDisplayMode(.large)
+        .searchable(text: $searchText, prompt: "搜索地点名称或街道")
+        .sheet(item: $editingStay, onDismiss: {
+            reloadTick += 1
+        }) { stay in
+            PlaceRuleEditorSheet(stay: stay)
+        }
+        .task(id: "\(reloadTick)-\(store.stays.count)-\(store.placeRules.count)") {
+            let staysSnap = store.stays
+            let rulesSnap = store.placeRules
+            let built = await Task.detached(priority: .userInitiated) {
+                Self.buildPlaceItems(stays: staysSnap, rules: rulesSnap)
+            }.value
+            items = built
+            isLoading = false
+        }
+    }
+
+    // MARK: - Top Summary Strip (Unlabeled + Active Rules)
+
+    private var summaryStrip: some View {
+        HStack(spacing: 12) {
+            Button {
+                Haptics.selection()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    selectedFilter = (selectedFilter == .unlabeled) ? .all : .unlabeled
+                }
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(unlabeledCount)")
+                            .font(.system(size: 26, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundColor(.primary)
+                        HStack(spacing: 3) {
+                            Text("未标记")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(Color(.tertiaryLabel))
+                        }
+                    }
+                    Spacer()
+                    ZStack {
+                        Circle()
+                            .fill(Color(.tertiarySystemFill))
+                            .frame(width: 40, height: 40)
+                        Image(systemName: "questionmark")
+                            .font(.body.weight(.bold))
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .padding(14)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(selectedFilter == .unlabeled ? Color.accentColor : Color.clear, lineWidth: 1.5)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .clipped()
+
+            Button {
+                Haptics.selection()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    selectedFilter = (selectedFilter == .active) ? .all : .active
+                }
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(activeRuleCount)")
+                            .font(.system(size: 26, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundColor(.primary)
+                        HStack(spacing: 3) {
+                            Text("活跃地点")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(Color(.tertiaryLabel))
+                        }
+                    }
+                    Spacer()
+                    ZStack {
+                        Circle()
+                            .fill(Color.green.opacity(0.15))
+                            .frame(width: 40, height: 40)
+                        Image(systemName: "scope")
+                            .font(.body.weight(.semibold))
+                            .foregroundColor(.green)
+                    }
+                }
+                .padding(14)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(selectedFilter == .active ? Color.accentColor : Color.clear, lineWidth: 1.5)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .clipped()
+        }
+    }
+
+    // MARK: - Filter Pills
+
+    private var filterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Filter.allCases) { f in
+                    let isSel = selectedFilter == f
+                    Button {
+                        Haptics.selection()
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            selectedFilter = f
+                        }
+                    } label: {
+                        Text(f.rawValue)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(isSel ? .white : .primary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(isSel ? Color.accentColor : Color(.secondarySystemGroupedBackground), in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+        .zIndex(1)
+    }
+
+    // MARK: - Places List (Rond "最近项目" Style)
+
+    private var placesListSection: some View {
+        let shown = filteredItems
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(selectedFilter == .all ? "最近项目" : selectedFilter.rawValue)
+                    .font(.title3.bold())
+                Spacer()
+                Text("\(shown.count) 个")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 4)
+
+            if isLoading {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在整理历史地点…")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 32)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            } else if shown.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "mappin.slash")
+                        .font(.title2)
+                        .foregroundColor(.secondary)
+                    Text("没有符合条件的地点")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 32)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            } else {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(shown.enumerated()), id: \.element.id) { idx, item in
+                        Button {
+                            Haptics.selection()
+                            editingStay = item.latestStay
+                        } label: {
+                            placeRow(item)
+                        }
+                        .buttonStyle(.plain)
+
+                        if idx < shown.count - 1 {
+                            Divider().padding(.leading, 16)
+                        }
+                    }
+                }
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            }
+        }
+    }
+
+    private func placeRow(_ item: ManagedPlaceItem) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    if !item.hasExplicitCategory {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 7, height: 7)
+                    }
+                    Text(item.name)
+                        .font(.headline)
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    if item.isInactiveRule {
+                        Text("不活跃")
+                            .font(.caption2.weight(.medium))
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                    } else if let rule = item.rule, rule.isActive {
+                        Text("\(Int(rule.radius))m")
+                            .font(.caption2.weight(.medium).monospacedDigit())
+                            .foregroundColor(.green)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.14), in: Capsule())
+                    }
+                }
+
+                Text("最近活跃：\(Self.relativeActiveText(item.latestDate)) · \(item.visitCount) 次到访")
+                    .font(.caption.monospacedDigit())
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            ZStack {
+                if item.hasExplicitCategory {
+                    let tint = item.isLandmark ? PlaceCategory.landmark.tint : item.category.tint
+                    Circle()
+                        .fill(tint.opacity(0.16))
+                        .frame(width: 36, height: 36)
+                    Image(systemName: item.isLandmark ? "star.fill" : item.category.symbol)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(tint)
+                } else {
+                    Circle()
+                        .fill(Color(.tertiarySystemFill))
+                        .frame(width: 36, height: 36)
+                    Image(systemName: "questionmark")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundColor(Color(.tertiaryLabel))
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .contentShape(Rectangle())
+    }
+
+    // MARK: - Fast Off-Main-Thread Clustering
+
+    private nonisolated static func fastMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double) -> Double {
+        let rad = Double.pi / 180.0
+        let dLat = (lat2 - lat1) * rad
+        let dLon = (lon2 - lon1) * rad
+        let a = sin(dLat * 0.5)
+        let b = sin(dLon * 0.5)
+        let h = a * a + cos(lat1 * rad) * cos(lat2 * rad) * b * b
+        return 12_742_000.0 * asin(min(1.0, sqrt(h)))
+    }
+
+    private nonisolated static func buildPlaceItems(stays: [Stay], rules: [PlaceRule]) -> [ManagedPlaceItem] {
+        struct Bucket {
+            var id: String
+            var name: String
+            var lat: Double
+            var lon: Double
+            var categoryRaw: String?
+            var isLandmark: Bool
+            var visitCount: Int
+            var latestStay: Stay
+            var rule: PlaceRule?
+        }
+
+        var buckets: [Bucket] = []
+
+        // 1. Seed with all saved PlaceRules first
+        for rule in rules {
+            let matching = stays.filter {
+                fastMeters(lat1: rule.latitude, lon1: rule.longitude, lat2: $0.latitude, lon2: $0.longitude) <= rule.radius
+            }
+            let latest = matching.max(by: { $0.arrival < $1.arrival }) ?? Stay(
+                arrival: Date.distantPast,
+                departure: Date.distantPast,
+                coordinate: rule.coordinate
+            )
+            var displayStay = latest
+            if displayStay.customName == nil { displayStay.customName = rule.name }
+            if displayStay.categoryRaw == nil { displayStay.categoryRaw = rule.categoryRaw }
+            buckets.append(Bucket(
+                id: "rule_\(rule.id.uuidString)",
+                name: rule.name,
+                lat: rule.latitude,
+                lon: rule.longitude,
+                categoryRaw: rule.categoryRaw ?? latest.categoryRaw,
+                isLandmark: rule.categoryRaw == "sight" || latest.isLandmark,
+                visitCount: max(matching.count, 1),
+                latestStay: displayStay,
+                rule: rule
+            ))
+        }
+
+        // 2. Group remaining stays (newest first) into place buckets
+        let sortedStays = stays.sorted { $0.arrival > $1.arrival }
+        for stay in sortedStays {
+            let name = stay.displayName
+            guard name != "未知地点" else { continue }
+            // Skip stays already covered by a PlaceRule bucket
+            if buckets.contains(where: { b in
+                guard let rule = b.rule else { return false }
+                return fastMeters(lat1: rule.latitude, lon1: rule.longitude, lat2: stay.latitude, lon2: stay.longitude) <= rule.radius
+            }) {
+                continue
+            }
+
+            if let idx = buckets.firstIndex(where: { b in
+                b.rule == nil &&
+                abs(b.lat - stay.latitude) < 0.002 &&
+                abs(b.lon - stay.longitude) < 0.002 &&
+                (fastMeters(lat1: b.lat, lon1: b.lon, lat2: stay.latitude, lon2: stay.longitude) <= 75 ||
+                 (b.name == name && fastMeters(lat1: b.lat, lon1: b.lon, lat2: stay.latitude, lon2: stay.longitude) <= 200))
+            }) {
+                buckets[idx].visitCount += 1
+                if buckets[idx].categoryRaw == nil, let cat = stay.categoryRaw {
+                    buckets[idx].categoryRaw = cat
+                }
+                if stay.isLandmark { buckets[idx].isLandmark = true }
+            } else {
+                buckets.append(Bucket(
+                    id: "stay_\(stay.id.uuidString)",
+                    name: name,
+                    lat: stay.latitude,
+                    lon: stay.longitude,
+                    categoryRaw: stay.categoryRaw,
+                    isLandmark: stay.isLandmark,
+                    visitCount: 1,
+                    latestStay: stay,
+                    rule: nil
+                ))
+            }
+        }
+
+        return buckets
+            .sorted { $0.latestStay.arrival > $1.latestStay.arrival }
+            .map { b in
+                ManagedPlaceItem(
+                    id: b.id,
+                    name: b.name,
+                    categoryRaw: b.categoryRaw,
+                    isLandmark: b.isLandmark,
+                    visitCount: b.visitCount,
+                    latestDate: b.latestStay.arrival,
+                    latestStay: b.latestStay,
+                    rule: b.rule
+                )
+            }
+    }
+
+    private static func relativeActiveText(_ date: Date) -> String {
+        if date == .distantPast { return "暂无记录" }
+        let cal = Calendar.current
+        if cal.isDateInToday(date) {
+            return "今天 \(Formatters.timeHM(date))"
+        } else if cal.isDateInYesterday(date) {
+            return "昨天 \(Formatters.timeHM(date))"
+        } else if let twoDaysAgo = cal.date(byAdding: .day, value: -2, to: Date()),
+                  cal.isDate(date, inSameDayAs: twoDaysAgo) {
+            return "前天"
+        }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = cal.component(.year, from: date) == cal.component(.year, from: Date()) ? "M月d日" : "yyyy年M月d日"
+        return f.string(from: date)
+    }
+}
