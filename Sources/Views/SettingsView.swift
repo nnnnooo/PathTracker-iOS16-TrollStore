@@ -597,6 +597,18 @@ struct SettingsView: View {
             }
             .disabled(store.chunks.isEmpty && store.stays.isEmpty)
 
+            NavigationLink {
+                CalendarExportView()
+            } label: {
+                Label {
+                    Text("导出至日历")
+                } icon: {
+                    Image(systemName: "calendar")
+                        .foregroundColor(.red)
+                        .frame(width: 24)
+                }
+            }
+
             Button {
                 activePicker = .gpx
             } label: {

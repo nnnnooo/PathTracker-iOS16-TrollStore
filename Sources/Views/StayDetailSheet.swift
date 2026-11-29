@@ -35,6 +35,7 @@ struct StayDetailSheet: View {
     @State private var activeSheet: ActiveSheet?
     @State private var confirmingDelete = false
     @State private var photos: [PhotoPreviewItem] = []
+    @State private var calendarExportMessage: String?
 
     enum PlaceKind: String, CaseIterable, Identifiable {
         case none, home, work, school, restaurant, cafe, mall, hotel, sight
@@ -161,6 +162,19 @@ struct StayDetailSheet: View {
                             }
                         }
 
+                        if CalendarExportService.shared.showActionInStayDetail, current.departure != nil {
+                            Button {
+                                Haptics.selection()
+                                Task { @MainActor in
+                                    let result = await CalendarExportService.shared.exportSingleStay(current)
+                                    if result.success { Haptics.success() }
+                                    calendarExportMessage = result.message
+                                }
+                            } label: {
+                                Label("导出至日历", systemImage: "calendar.badge.plus")
+                            }
+                        }
+
                         Divider()
 
                         Button {
@@ -235,6 +249,14 @@ struct StayDetailSheet: View {
                 Button("取消", role: .cancel) {}
             } message: {
                 Text("轨迹会保留，只删除这个地点的停留记录。")
+            }
+            .alert("导出至日历", isPresented: Binding(
+                get: { calendarExportMessage != nil },
+                set: { if !$0 { calendarExportMessage = nil } }
+            )) {
+                Button("好的", role: .cancel) { calendarExportMessage = nil }
+            } message: {
+                Text(calendarExportMessage ?? "")
             }
             .task(id: current.id) {
                 photos = await StintPhotoFetcher.shared.stayPhotoItems(for: current)

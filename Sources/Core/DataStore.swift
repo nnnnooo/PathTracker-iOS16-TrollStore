@@ -223,6 +223,10 @@ final class DataStore: ObservableObject {
         if let exportedAtData = try? encoder.encode(Date().timeIntervalSince1970) {
             writeBackupStateBlob(key: "backup_exported_at", data: exportedAtData)
         }
+        // 日历导出标记：换机恢复后避免把同一批记录重复写入系统日历
+        if let calendarData = try? encoder.encode(CalendarExportService.shared.exportBackupSnapshot()) {
+            writeBackupStateBlob(key: "calendar_exported_ids", data: calendarData)
+        }
         execute("COMMIT;")
     }
 
@@ -342,6 +346,11 @@ final class DataStore: ObservableObject {
         if let data = readBackupStateBlob(key: "blind_box", from: targetDB),
            let passes = try? decoder.decode([BoardingPass].self, from: data) {
             BlindBoxStore.shared.replaceAll(passes)
+        }
+        if let data = readBackupStateBlob(key: "calendar_exported_ids", from: targetDB),
+           let calendarIDs = try? decoder.decode([String].self, from: data) {
+            CalendarExportService.shared.restoreFromBackup(calendarIDs, merge: merge)
+            if !calendarIDs.isEmpty { summary.append("日历导出标记（\(calendarIDs.count) 条）") }
         }
         if let data = readBackupStateBlob(key: "user_prefs", from: targetDB),
            let prefs = try? decoder.decode(UserPrefsBackupPayload.self, from: data) {
