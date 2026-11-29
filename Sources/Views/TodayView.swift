@@ -32,6 +32,7 @@ struct TodayView: View {
     @State private var selectedDate = Date()
     @State private var activeSheet: ActiveSheet?
     @State private var showFullScreenMap = false
+    @State private var fullMapResetToken = 0
     @State private var dayShareCardURL: URL?
     @State private var daySteps: Int?
 
@@ -176,17 +177,30 @@ struct TodayView: View {
                         stays: dayStays,
                         currentLocation: isToday ? engine.currentLocation : nil
                     )
+                    .id(fullMapResetToken)
                     .ignoresSafeArea()
-                    Button {
-                        showFullScreenMap = false
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundColor(.primary)
-                            .frame(width: 38, height: 38)
-                            .background(.ultraThinMaterial, in: Circle())
-                            .padding()
+                    VStack(alignment: .trailing, spacing: 8) {
+                        Button {
+                            showFullScreenMap = false
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundColor(.primary)
+                                .frame(width: 38, height: 38)
+                                .background(.ultraThinMaterial, in: Circle())
+                        }
+                        Button {
+                            fullMapResetToken += 1
+                        } label: {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundColor(.primary)
+                                .frame(width: 38, height: 38)
+                                .background(.ultraThinMaterial, in: Circle())
+                        }
+                        .accessibilityLabel("复位全景")
                     }
+                    .padding()
                 }
             }
             .onChange(of: selectedDate) { _ in
@@ -424,25 +438,31 @@ struct TodayView: View {
     // MARK: - Map Card
 
     private var mapCard: some View {
-        Button {
-            showFullScreenMap = true
-        } label: {
-            ZStack(alignment: .bottomLeading) {
-                DayRouteMapView(
-                    chunks: dayChunks,
-                    pendingPoints: isToday ? engine.pendingPoints : [],
-                    stays: dayStays,
-                    currentLocation: isToday ? engine.currentLocation : nil
-                )
-                .allowsHitTesting(false)
+        ZStack(alignment: .bottomLeading) {
+            DayRouteMapView(
+                chunks: dayChunks,
+                pendingPoints: isToday ? engine.pendingPoints : [],
+                stays: dayStays,
+                currentLocation: isToday ? engine.currentLocation : nil
+            )
+            .id(Calendar.current.startOfDay(for: selectedDate))
 
-                if dayChunks.isEmpty && dayStays.isEmpty && (!isToday || engine.pendingPoints.isEmpty) {
-                    Rectangle().fill(.ultraThinMaterial)
-                    Label("这一天还没有轨迹", systemImage: "map")
-                        .font(.headline)
-                        .foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
+            if dayChunks.isEmpty && dayStays.isEmpty && (!isToday || engine.pendingPoints.isEmpty) {
+                Button {
+                    showFullScreenMap = true
+                } label: {
+                    ZStack {
+                        Rectangle().fill(.ultraThinMaterial)
+                        Label("这一天还没有轨迹", systemImage: "map")
+                            .font(.headline)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    showFullScreenMap = true
+                } label: {
                     Label("查看地图", systemImage: "arrow.up.left.and.arrow.down.right")
                         .font(.footnote.weight(.semibold))
                         .foregroundColor(.primary)
@@ -451,11 +471,11 @@ struct TodayView: View {
                         .background(.ultraThinMaterial, in: Capsule())
                         .padding(12)
                 }
+                .buttonStyle(.plain)
             }
-            .frame(height: 250)
-            .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
         }
-        .buttonStyle(PressableStyle())
+        .frame(height: 250)
+        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
     }
 
     // MARK: - 3-Column Metrics Bar

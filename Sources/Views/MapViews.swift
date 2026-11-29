@@ -39,78 +39,90 @@ struct DayRouteMapView: UIViewRepresentable {
     }
 
     func updateUIView(_ map: MKMapView, context: Context) {
+        // 保持双指缩放与单指拖动始终可用
+        map.isZoomEnabled = true
+        map.isScrollEnabled = true
+
         let showLive = (currentLocation != nil)
         if map.showsUserLocation != showLive {
             map.showsUserLocation = showLive
         }
+
         let signature = "\(chunks.map(\.id.uuidString).joined())|\(pendingPoints.count)|\(stays.map(\.id.uuidString).joined())|\(showLive)"
-        guard context.coordinator.lastSignature != signature else { return }
-        context.coordinator.lastSignature = signature
-
-        map.removeOverlays(map.overlays)
-        map.removeAnnotations(map.annotations.filter { !($0 is MKUserLocation) })
-
         var allCoords: [CLLocationCoordinate2D] = []
-        var lastTrackCoord: CLLocationCoordinate2D?
 
-        for chunk in chunks {
-            let pts = chunk.points
-            guard pts.count >= 2 else { continue }
-            var coords = pts.map { $0.coordinate.onMap }
-            let poly = StyledPolyline(coordinates: &coords, count: coords.count)
-            poly.color = chunk.mode.uiColor
-            poly.isDashed = (chunk.mode == .subway || chunk.mode == .flying)
-            poly.lineWidth = chunk.mode == .flying ? 2.5 : 4.5
-            map.addOverlay(poly)
-            allCoords.append(contentsOf: coords)
-            lastTrackCoord = coords.last
-        }
+        // 轨迹/停留点/实时点有变化时，只刷新绘制内容，不动视角
+        if context.coordinator.lastSignature != signature {
+            context.coordinator.lastSignature = signature
 
-        if pendingPoints.count >= 2 {
-            var coords = pendingPoints.map { $0.coordinate.onMap }
-            let poly = StyledPolyline(coordinates: &coords, count: coords.count)
-            poly.color = .systemBlue
-            poly.lineWidth = 4.5
-            map.addOverlay(poly)
-            allCoords.append(contentsOf: coords)
-            lastTrackCoord = coords.last
-        } else if let pending = pendingPoints.last {
-            let pt = pending.coordinate.onMap
-            allCoords.append(pt)
-            if let prev = lastTrackCoord {
-                var bridge = [prev, pt]
-                let poly = StyledPolyline(coordinates: &bridge, count: 2)
-                poly.color = UIColor.systemBlue.withAlphaComponent(0.6)
-                poly.isDashed = true
-                poly.lineWidth = 3.0
+            map.removeOverlays(map.overlays)
+            map.removeAnnotations(map.annotations.filter { !($0 is MKUserLocation) })
+
+            var lastTrackCoord: CLLocationCoordinate2D?
+
+            for chunk in chunks {
+                let pts = chunk.points
+                guard pts.count >= 2 else { continue }
+                var coords = pts.map { $0.coordinate.onMap }
+                let poly = StyledPolyline(coordinates: &coords, count: coords.count)
+                poly.color = chunk.mode.uiColor
+                poly.isDashed = (chunk.mode == .subway || chunk.mode == .flying)
+                poly.lineWidth = chunk.mode == .flying ? 2.5 : 4.5
                 map.addOverlay(poly)
+                allCoords.append(contentsOf: coords)
+                lastTrackCoord = coords.last
             }
-            lastTrackCoord = pt
-        }
 
-        // Visually bridge small live GPS gap (<= 2.5 km) to user's current blue dot
-        if let loc = currentLocation {
-            let liveCoord = loc.coordinate.onMap
-            allCoords.append(liveCoord)
-            if let last = lastTrackCoord {
-                let d = CLLocation(latitude: last.latitude, longitude: last.longitude)
-                    .distance(from: CLLocation(latitude: liveCoord.latitude, longitude: liveCoord.longitude))
-                if d > 30 && d < 2_500 {
-                    var bridge = [last, liveCoord]
+            if pendingPoints.count >= 2 {
+                var coords = pendingPoints.map { $0.coordinate.onMap }
+                let poly = StyledPolyline(coordinates: &coords, count: coords.count)
+                poly.color = .systemBlue
+                poly.lineWidth = 4.5
+                map.addOverlay(poly)
+                allCoords.append(contentsOf: coords)
+                lastTrackCoord = coords.last
+            } else if let pending = pendingPoints.last {
+                let pt = pending.coordinate.onMap
+                allCoords.append(pt)
+                if let prev = lastTrackCoord {
+                    var bridge = [prev, pt]
                     let poly = StyledPolyline(coordinates: &bridge, count: 2)
-                    poly.color = UIColor.systemBlue.withAlphaComponent(0.55)
+                    poly.color = UIColor.systemBlue.withAlphaComponent(0.6)
                     poly.isDashed = true
                     poly.lineWidth = 3.0
                     map.addOverlay(poly)
                 }
+                lastTrackCoord = pt
+            }
+
+            // Visually bridge small live GPS gap (<= 2.5 km) to user's current blue dot
+            if let loc = currentLocation {
+                let liveCoord = loc.coordinate.onMap
+                allCoords.append(liveCoord)
+                if let last = lastTrackCoord {
+                    let d = CLLocation(latitude: last.latitude, longitude: last.longitude)
+                        .distance(from: CLLocation(latitude: liveCoord.latitude, longitude: liveCoord.longitude))
+                    if d > 30 && d < 2_500 {
+                        var bridge = [last, liveCoord]
+                        let poly = StyledPolyline(coordinates: &bridge, count: 2)
+                        poly.color = UIColor.systemBlue.withAlphaComponent(0.55)
+                        poly.isDashed = true
+                        poly.lineWidth = 3.0
+                        map.addOverlay(poly)
+                    }
+                }
+            }
+
+            for stay in stays {
+                let ann = StayAnnotation(stay: stay)
+                map.addAnnotation(ann)
+                allCoords.append(ann.coordinate)
             }
         }
 
-        for stay in stays {
-            let ann = StayAnnotation(stay: stay)
-            map.addAnnotation(ann)
-            allCoords.append(ann.coordinate)
-        }
+        // 仅在首次加载（或外部通过 .id 重置 Coordinator）时自动取景一次。
+        // 此后无论 pendingPoints / currentLocation 如何刷新，都不再重置用户视角。
+        guard !context.coordinator.hasFittedInitialRegion else { return }
 
         // Explicit padded MKCoordinateRegion (avoids iOS 16 bounds==.zero edgePadding bug that clips top/bottom pins)
         if !allCoords.isEmpty {
@@ -125,14 +137,40 @@ struct DayRouteMapView: UIViewRepresentable {
                 span: MKCoordinateSpan(latitudeDelta: latDelta, longitudeDelta: lonDelta)
             )
             map.setRegion(region, animated: false)
+            context.coordinator.hasFittedInitialRegion = true
         } else if let loc = currentLocation {
             let region = MKCoordinateRegion(center: loc.coordinate.onMap, latitudinalMeters: 2000, longitudinalMeters: 2000)
             map.setRegion(region, animated: false)
+            context.coordinator.hasFittedInitialRegion = true
         }
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
         var lastSignature: String = ""
+        /// 是否已经完成首次自动取景（只允许一次）
+        var hasFittedInitialRegion = false
+        /// 用户是否手动拖动/缩放过地图
+        var userHasInteracted = false
+
+        /// 判断地图（含子视图）当前是否有手势正在进行，用来区分「用户操作」与「代码 setRegion」
+        private static func hasActiveGesture(in view: UIView, depth: Int = 0) -> Bool {
+            if depth > 3 { return false }
+            for recognizer in view.gestureRecognizers ?? [] {
+                if recognizer.state == .began || recognizer.state == .changed {
+                    return true
+                }
+            }
+            for sub in view.subviews {
+                if hasActiveGesture(in: sub, depth: depth + 1) { return true }
+            }
+            return false
+        }
+
+        func mapView(_ mapView: MKMapView, regionWillChangeAnimated animated: Bool) {
+            if Self.hasActiveGesture(in: mapView) {
+                userHasInteracted = true
+            }
+        }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             if let poly = overlay as? StyledPolyline {

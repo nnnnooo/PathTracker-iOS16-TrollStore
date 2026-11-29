@@ -15,6 +15,9 @@ on:
           - release
           - both
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-15
@@ -35,9 +38,12 @@ jobs:
         run: |
           bash build_local_ipa.sh
 
-      - name: Upload IPA Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: Waytrace16-IPA-${{ github.run_number }}
-          path: "*.ipa"
-          retention-days: 14
+      - name: Publish Direct IPA to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest-build"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Latest Build" --notes "自动构建最新 IPA（直接下载无需解压）" --prerelease
+          fi
+          gh release upload "$TAG" *.ipa --clobber
