@@ -455,8 +455,17 @@ final class ChinaRegionsStore: ObservableObject {
     @Published var visitedProvinces: Set<String> = []
     @Published var visitedMunicipalities: Set<String> = []
 
+    // MARK: GitHub 同步凭据
+    //
+    // PAT 属于敏感凭据，优先存 Keychain；TrollStore 伪签环境若拿不到 keychain 权限，
+    // 写入会失败，此时自动退回 UserDefaults，保证同步功能可用（并保留明文旧值的迁移逻辑）。
+
+    private static let tokenKeys = KeychainStore.Keys(service: "com.waytrace.ios16.sync", account: "github.pat")
+    /// 旧版本明文存放位置，仅用于一次性迁移与 Keychain 不可用时的兜底
+    private static let legacyTokenKey = "wt16.gh.token"
+
     @Published var ghToken: String {
-        didSet { UserDefaults.standard.set(ghToken, forKey: "wt16.gh.token") }
+        didSet { Self.storeToken(ghToken) }
     }
     @Published var ghRepo: String {
         didSet { UserDefaults.standard.set(ghRepo, forKey: "wt16.gh.repo") }
@@ -466,6 +475,34 @@ final class ChinaRegionsStore: ObservableObject {
     }
     @Published var ghSHA: String? {
         didSet { UserDefaults.standard.set(ghSHA, forKey: "wt16.gh.sha") }
+    }
+
+    /// 读取 PAT：Keychain 优先；首次运行时把旧的 UserDefaults 明文值迁移进去
+    private static func loadToken() -> String {
+        if let stored = KeychainStore.string(tokenKeys), !stored.isEmpty {
+            UserDefaults.standard.removeObject(forKey: legacyTokenKey)
+            return stored
+        }
+        let legacy = UserDefaults.standard.string(forKey: legacyTokenKey) ?? ""
+        guard !legacy.isEmpty else { return "" }
+        if KeychainStore.set(legacy, keys: tokenKeys) {
+            UserDefaults.standard.removeObject(forKey: legacyTokenKey)
+        }
+        return legacy
+    }
+
+    /// 保存 PAT：清空时两处都删；Keychain 写入失败（伪签缺少 keychain 权限）则退回 UserDefaults
+    private static func storeToken(_ token: String) {
+        if token.isEmpty {
+            KeychainStore.remove(tokenKeys)
+            UserDefaults.standard.removeObject(forKey: legacyTokenKey)
+            return
+        }
+        if KeychainStore.set(token, keys: tokenKeys) {
+            UserDefaults.standard.removeObject(forKey: legacyTokenKey)
+        } else {
+            UserDefaults.standard.set(token, forKey: legacyTokenKey)
+        }
     }
 
     @Published var isSyncing = false
@@ -495,7 +532,7 @@ final class ChinaRegionsStore: ObservableObject {
     }
 
     init() {
-        self.ghToken = UserDefaults.standard.string(forKey: "wt16.gh.token") ?? ""
+        self.ghToken = Self.loadToken()
         self.ghRepo = UserDefaults.standard.string(forKey: "wt16.gh.repo") ?? ""
         self.ghBranch = UserDefaults.standard.string(forKey: "wt16.gh.branch") ?? "main"
         self.ghSHA = UserDefaults.standard.string(forKey: "wt16.gh.sha")
