@@ -1,6 +1,7 @@
 import Foundation
 import CoreLocation
 import MapKit
+import UIKit
 
 /// iOS 16 compatible place tagger using CLGeocoder + MKLocalPointsOfInterestRequest.
 /// Uses ~10 km grid bucketing for photo-imported stays so thousands of photos only need
@@ -49,8 +50,10 @@ final class PlaceTagger: ObservableObject {
     }
 
     private func processPending() async {
-        // 0. Instant offline recovery for ANY stay missing a countryCode (failed, tagged-without-country, etc.)
-        let missingCountry = store.stays.filter { $0.countryCode == nil && $0.tagState != .pending }
+        let isBackground = UIApplication.shared.applicationState == .background
+
+        // 0. Instant offline recovery for ANY stay missing a countryCode (foreground only to avoid background CPU spikes)
+        let missingCountry = isBackground ? [] : store.stays.filter { $0.countryCode == nil && $0.tagState != .pending }
         if !missingCountry.isEmpty {
             let recovered = await Task.detached(priority: .userInitiated) { () -> [Stay] in
                 missingCountry.compactMap { stay -> Stay? in
@@ -71,8 +74,8 @@ final class PlaceTagger: ObservableObject {
             }
         }
 
-        // 0.5 Instant offline city recovery for overseas stays (e.g. Canada) where China AutoNavi CLGeocoder fails
-        let missingCity = store.stays.filter { $0.countryCode != nil && $0.city == nil && $0.placeName == nil }
+        // 0.5 Instant offline city recovery for overseas stays (foreground only)
+        let missingCity = isBackground ? [] : store.stays.filter { $0.countryCode != nil && $0.city == nil && $0.placeName == nil }
         if !missingCity.isEmpty {
             let fixed = await Task.detached(priority: .userInitiated) { () -> [Stay] in
                 missingCity.compactMap { stay -> Stay? in
@@ -92,10 +95,13 @@ final class PlaceTagger: ObservableObject {
             }
         }
         // 1. Always prioritize live-recorded stays first (with POI lookup)
+        // In background, cap to 3 stays and avoid 62s rate-limit sleep so iOS can suspend quickly.
         let recordedPending = store.stays.filter { $0.tagState == .pending && !$0.isFromPhotos }
-        for var stay in recordedPending.prefix(50) {
+        let maxLiveBatch = isBackground ? 3 : 50
+        for var stay in recordedPending.prefix(maxLiveBatch) {
             let outcome = await tagSingle(&stay, lookupPOI: true)
             if outcome == .rateLimited {
+                if isBackground { return }
                 try? await Task.sleep(nanoseconds: 62_000_000_000)
                 let retry = await tagSingle(&stay, lookupPOI: true)
                 if retry != .done { return }
@@ -104,10 +110,13 @@ final class PlaceTagger: ObservableObject {
             }
             store.upsertStay(stay)
             pendingCount = store.stays.filter { $0.tagState == .pending }.count
-            try? await Task.sleep(nanoseconds: 1_300_000_000)
+            if !isBackground {
+                try? await Task.sleep(nanoseconds: 1_300_000_000)
+            }
         }
 
-        // 2. Fast area-bucketed tagging for photo-imported stays (1 request per ~10 km grid cell)
+        // 2. Fast area-bucketed tagging for photo-imported stays (foreground only to prevent background drain)
+        guard !isBackground else { return }
         let photoPending = store.stays.filter { $0.tagState == .pending && $0.isFromPhotos }
         guard !photoPending.isEmpty else { return }
 
@@ -214,8 +223,10 @@ final class PlaceTagger: ObservableObject {
 
     private func tagSingle(_ stay: inout Stay, lookupPOI: Bool) async -> TagOutcome {
         let location = stay.location
+        let geocodeCoord = stay.coordinate.onMap
+        let geocodeLocation = CLLocation(latitude: geocodeCoord.latitude, longitude: geocodeCoord.longitude)
         do {
-            let placemarks = try await geocoder.reverseGeocodeLocation(location, preferredLocale: Locale(identifier: "zh_CN"))
+            let placemarks = try await geocoder.reverseGeocodeLocation(geocodeLocation, preferredLocale: Locale(identifier: "zh_CN"))
             if let p = placemarks.first {
                 stay.countryCode = p.isoCountryCode
                 stay.country = p.country

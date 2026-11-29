@@ -9,16 +9,34 @@ struct TodayView: View {
     @EnvironmentObject private var tagger: PlaceTagger
 
     @AppStorage("wt16.timeline.newestFirst") private var newestFirst = true
+    @AppStorage("wt16.reunion.dismissedKey") private var dismissedReunionKey = ""
+    @AppStorage("wt16.onThisDay.dismissedDay") private var dismissedOnThisDayKey = ""
+    private enum ActiveSheet: Identifiable {
+        case datePicker
+        case newRecording
+        case stay(Stay)
+        case move([TrackChunk])
+
+        var id: String {
+            switch self {
+            case .datePicker: return "datePicker"
+            case .newRecording: return "newRecording"
+            case .stay(let s): return "stay-\(s.id.uuidString)"
+            case .move(let cs):
+                let firstID = cs.first?.id.uuidString ?? "empty"
+                return "move-\(firstID)-\(cs.count)"
+            }
+        }
+    }
+
     @State private var selectedDate = Date()
-    @State private var showDatePicker = false
+    @State private var activeSheet: ActiveSheet?
     @State private var showFullScreenMap = false
-    @State private var showNewRecording = false
-    @State private var editingStay: Stay?
-    @State private var editingChunk: TrackChunk?
     @State private var dayShareCardURL: URL?
     @State private var daySteps: Int?
 
     private var isToday: Bool { Calendar.current.isDateInToday(selectedDate) }
+    private var todayKey: String { LocationDiagnostics.currentDayKey() }
     private var dayChunks: [TrackChunk] { store.chunks(on: selectedDate) }
     private var dayStays: [Stay] { store.stays(on: selectedDate) }
     private var onThisDayMemories: [MemoriesEngine.OnThisDayMemory] {
@@ -39,8 +57,12 @@ struct TodayView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     if isToday {
                         trackingStatusCard
-                        if let reunion = reunionMoment { reunionCard(reunion) }
-                        if !onThisDayMemories.isEmpty { onThisDaySection }
+                        if let reunion = reunionMoment, dismissedReunionKey != todayKey {
+                            reunionCard(reunion)
+                        }
+                        if !onThisDayMemories.isEmpty, dismissedOnThisDayKey != todayKey {
+                            onThisDaySection
+                        }
                     }
 
                     mapCard
@@ -119,14 +141,14 @@ struct TodayView: View {
                     HStack(spacing: 12) {
                         if engine.activeTrip == nil {
                             Button {
-                                showNewRecording = true
+                                activeSheet = .newRecording
                             } label: {
                                 Image(systemName: "record.circle")
                                     .foregroundColor(.orange)
                             }
                         }
                         Button {
-                            showDatePicker = true
+                            activeSheet = .datePicker
                         } label: {
                             Image(systemName: "calendar")
                         }
@@ -134,30 +156,17 @@ struct TodayView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showDatePicker) {
-                NavigationStack {
-                    DatePicker("选择日期", selection: $selectedDate, in: ...Date(), displayedComponents: .date)
-                        .datePickerStyle(.graphical)
-                        .padding()
-                        .navigationTitle("选择日期")
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar {
-                            ToolbarItem(placement: .navigationBarLeading) {
-                                Button("今天") {
-                                    Haptics.selection()
-                                    selectedDate = Date()
-                                    showDatePicker = false
-                                }
-                            }
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("完成") {
-                                    Haptics.selection()
-                                    showDatePicker = false
-                                }
-                            }
-                        }
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .datePicker:
+                    TodayCalendarSheet(selectedDate: $selectedDate)
+                case .newRecording:
+                    NewRecordingSheet()
+                case .stay(let stay):
+                    StayDetailSheet(stay: stay)
+                case .move(let chunks):
+                    MoveDetailSheet(chunks: chunks)
                 }
-                .presentationDetents([.medium])
             }
             .fullScreenCover(isPresented: $showFullScreenMap) {
                 ZStack(alignment: .topTrailing) {
@@ -165,7 +174,7 @@ struct TodayView: View {
                         chunks: dayChunks,
                         pendingPoints: isToday ? engine.pendingPoints : [],
                         stays: dayStays,
-                        currentLocation: engine.currentLocation
+                        currentLocation: isToday ? engine.currentLocation : nil
                     )
                     .ignoresSafeArea()
                     Button {
@@ -180,10 +189,11 @@ struct TodayView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showNewRecording) { NewRecordingSheet() }
-            .sheet(item: $editingStay) { stay in StayDetailSheet(stay: stay) }
-            .sheet(item: $editingChunk) { chunk in MoveDetailSheet(chunk: chunk) }
-            .onChange(of: selectedDate) { _ in dayShareCardURL = nil }
+            .onChange(of: selectedDate) { _ in
+                dayShareCardURL = nil
+                if case .move = activeSheet { activeSheet = nil }
+                if case .stay = activeSheet { activeSheet = nil }
+            }
             .task(id: Calendar.current.startOfDay(for: selectedDate)) {
                 await loadSteps(for: selectedDate)
             }
@@ -215,6 +225,7 @@ struct TodayView: View {
     private func shift(by days: Int) {
         guard let next = Calendar.current.date(byAdding: .day, value: days, to: selectedDate),
               next <= Date() else { return }
+        activeSheet = nil
         Haptics.selection()
         withAnimation(.easeInOut(duration: 0.22)) {
             selectedDate = next
@@ -289,7 +300,7 @@ struct TodayView: View {
                 HStack(spacing: 10) {
                     Button {
                         Haptics.medium()
-                        showNewRecording = true
+                        activeSheet = .newRecording
                     } label: {
                         Label("开始记录", systemImage: "record.circle")
                             .font(.subheadline.weight(.semibold))
@@ -421,7 +432,7 @@ struct TodayView: View {
                     chunks: dayChunks,
                     pendingPoints: isToday ? engine.pendingPoints : [],
                     stays: dayStays,
-                    currentLocation: engine.currentLocation
+                    currentLocation: isToday ? engine.currentLocation : nil
                 )
                 .allowsHitTesting(false)
 
@@ -489,27 +500,34 @@ struct TodayView: View {
 
     private enum TimelineEntry: Identifiable {
         case stay(Stay)
-        case move(TrackChunk)
+        case move([TrackChunk])
 
         var id: String {
             switch self {
             case .stay(let s): return "s-\(s.id.uuidString)"
-            case .move(let c): return "c-\(c.id.uuidString)"
+            case .move(let cs):
+                let firstID = cs.first?.id.uuidString ?? "empty"
+                return "c-\(firstID)-\(cs.count)"
             }
         }
 
         var sortDate: Date {
             switch self {
             case .stay(let s): return s.arrival
-            case .move(let c): return c.startDate
+            case .move(let cs): return cs.first?.startDate ?? Date.distantPast
             }
         }
 
         var endDate: Date {
             switch self {
             case .stay(let s): return s.departure ?? Date.distantFuture
-            case .move(let c): return c.endDate
+            case .move(let cs): return cs.last?.endDate ?? Date.distantPast
             }
+        }
+
+        var isMove: Bool {
+            if case .move = self { return true }
+            return false
         }
     }
 
@@ -520,21 +538,36 @@ struct TodayView: View {
             return lEnd < rEnd
         }
         switch (lhs, rhs) {
-        case (.stay(let s), .move(let c)):
+        case (.stay(let s), .move(let cs)):
+            let end = cs.last?.endDate ?? s.arrival
             let dep = s.departure ?? Date.distantFuture
-            return abs(c.endDate.timeIntervalSince(dep)) <= abs(c.endDate.timeIntervalSince(s.arrival))
-        case (.move(let c), .stay(let s)):
+            return abs(end.timeIntervalSince(dep)) <= abs(end.timeIntervalSince(s.arrival))
+        case (.move(let cs), .stay(let s)):
+            let end = cs.last?.endDate ?? s.arrival
             let dep = s.departure ?? Date.distantFuture
-            return abs(c.endDate.timeIntervalSince(s.arrival)) < abs(c.endDate.timeIntervalSince(dep))
+            return abs(end.timeIntervalSince(s.arrival)) < abs(end.timeIntervalSince(dep))
         default:
             return lhs.sortDate < rhs.sortDate
         }
     }
 
     private var timelineEntries: [TimelineEntry] {
-        let sorted = (dayStays.map { TimelineEntry.stay($0) } + dayChunks.map { TimelineEntry.move($0) })
+        let sorted = (dayStays.map { TimelineEntry.stay($0) } + dayChunks.map { TimelineEntry.move([$0]) })
             .sorted(by: Self.isEarlier)
-        return newestFirst ? sorted.reversed() : sorted
+        var merged: [TimelineEntry] = []
+        for entry in sorted {
+            if case .move(let chunks) = entry,
+               let last = merged.last,
+               case .move(let previous) = last,
+               let previousMode = previous.first?.mode,
+               let currentMode = chunks.first?.mode,
+               previousMode == currentMode {
+                merged[merged.count - 1] = .move(previous + chunks)
+            } else {
+                merged.append(entry)
+            }
+        }
+        return newestFirst ? Array(merged.reversed()) : merged
     }
 
     private var timelineSection: some View {
@@ -591,6 +624,11 @@ struct TodayView: View {
                                 }
                                 .frame(height: 12)
                             }
+                            let nextIsMove: Bool = {
+                                guard index + 1 < entries.count else { return false }
+                                if case .move = entries[index + 1] { return true }
+                                return false
+                            }()
                             TimelineStayRow(
                                 stay: stay,
                                 dayStays: dayStays,
@@ -598,13 +636,22 @@ struct TodayView: View {
                                 day: selectedDate,
                                 isFirst: isFirst,
                                 isLast: isLast,
-                                isPrivate: store.isCoordinatePrivate(stay.coordinate)
+                                isPrivate: store.isCoordinatePrivate(stay.coordinate),
+                                nextIsMove: nextIsMove
                             )
                             .contentShape(Rectangle())
-                            .onTapGesture { editingStay = stay }
-                        case .move(let chunk):
-                            Button { editingChunk = chunk } label: {
-                                TimelineMoveRow(chunk: chunk, isFirst: isFirst, isLast: isLast)
+                            .onTapGesture { activeSheet = .stay(stay) }
+                        case .move(let chunks):
+                            let prevIsMove = index > 0 && entries[index - 1].isMove
+                            let nextIsMove = index + 1 < entries.count && entries[index + 1].isMove
+                            Button { activeSheet = .move(chunks) } label: {
+                                TimelineMoveRow(
+                                    chunks: chunks,
+                                    isFirst: isFirst,
+                                    isLast: isLast,
+                                    prevIsMove: prevIsMove,
+                                    nextIsMove: nextIsMove
+                                )
                             }
                             .buttonStyle(PressableStyle())
                         }
@@ -617,7 +664,7 @@ struct TodayView: View {
     // MARK: - Reunion & On This Day & Share
 
     private func reunionCard(_ reunion: MemoriesEngine.ReunionMoment) -> some View {
-        HStack(spacing: 12) {
+        HStack(alignment: .top, spacing: 12) {
             Image(systemName: "sparkles")
                 .font(.title2)
                 .foregroundColor(.orange)
@@ -629,6 +676,19 @@ struct TodayView: View {
                     .foregroundColor(.secondary)
             }
             Spacer()
+            Button {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    dismissedReunionKey = todayKey
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.secondary)
+                    .frame(width: 26, height: 26)
+                    .background(Color(.tertiarySystemFill), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭久别重逢提醒")
         }
         .padding(14)
         .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -636,7 +696,24 @@ struct TodayView: View {
 
     private var onThisDaySection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("那年今日").font(.headline).padding(.horizontal, 4)
+            HStack {
+                Text("那年今日").font(.headline)
+                Spacer()
+                Button {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        dismissedOnThisDayKey = todayKey
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.secondary)
+                        .frame(width: 26, height: 26)
+                        .background(Color(.tertiarySystemFill), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭那年今日")
+            }
+            .padding(.horizontal, 4)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(onThisDayMemories) { mem in
@@ -726,6 +803,7 @@ private struct TimelineStayRow: View {
     let isFirst: Bool
     let isLast: Bool
     let isPrivate: Bool
+    var nextIsMove: Bool = false
 
     @State private var photos: [PhotoPreviewItem] = []
     private var isHere: Bool { stay.departure == nil }
@@ -817,6 +895,9 @@ private struct TimelineStayRow: View {
                         Text(stay.displayName)
                             .font(.headline)
                             .lineLimit(1)
+                        if let moodRaw = stay.moodRaw, let mood = StayMood(rawValue: moodRaw) {
+                            AnimatedMoodEmoji(mood: mood, size: 18, isAnimated: false)
+                        }
                         if stay.isLandmark {
                             Image(systemName: "star.fill").font(.caption2).foregroundColor(.yellow)
                         }
@@ -881,7 +962,7 @@ private struct TimelineStayRow: View {
                     .shadow(color: .black.opacity(0.045), radius: 5, y: 2)
             )
             .padding(.leading, TimelineRail.beforeCard)
-            .padding(.bottom, 10)
+            .padding(.bottom, nextIsMove ? 0 : 10)
         }
         .task(id: stay.id) {
             photos = await StintPhotoFetcher.shared.stayPhotoItems(for: stay, among: dayStays)
@@ -907,45 +988,52 @@ private struct TimelineStayRow: View {
 }
 
 private struct TimelineMoveRow: View {
-    let chunk: TrackChunk
+    let chunks: [TrackChunk]
     let isFirst: Bool
     let isLast: Bool
+    var prevIsMove: Bool = false
+    var nextIsMove: Bool = false
+
+    private var mode: MovementMode { chunks.first?.mode ?? .unknown }
+    private var totalDistance: Double { chunks.reduce(0) { $0 + $1.distance } }
+    private var totalDuration: TimeInterval { chunks.reduce(0) { $0 + $1.duration } }
 
     var body: some View {
         HStack(spacing: 0) {
             Color.clear.frame(width: TimelineRail.times + TimelineRail.afterTimes)
             TimelineRailLine(
-                color: chunk.mode.color.opacity(0.75),
+                color: mode.color.opacity(0.75),
                 width: 3,
-                dashed: chunk.mode == .subway,
+                dashed: mode == .subway,
                 fadesIn: isFirst,
                 fadesOut: isLast
             )
             HStack(spacing: 8) {
-                Image(systemName: chunk.mode.symbol)
+                Image(systemName: mode.symbol)
                     .font(.caption.weight(.bold))
-                    .foregroundColor(chunk.mode.color)
+                    .foregroundColor(mode.color)
                     .frame(width: 24, height: 24)
-                    .background(chunk.mode.color.opacity(0.14), in: Circle())
-                Text(chunk.mode.title)
+                    .background(mode.color.opacity(0.14), in: Circle())
+                Text(mode.title)
                     .font(.footnote.weight(.semibold))
                     .foregroundColor(.primary)
                     .fixedSize()
-                Text("\(Formatters.distance(chunk.distance)) · \(Formatters.duration(chunk.duration))")
+                Text("\(Formatters.distance(totalDistance)) · \(Formatters.duration(totalDuration))")
                     .font(.footnote.monospacedDigit())
                     .foregroundColor(.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                     .layoutPriority(1)
                 Spacer(minLength: 4)
-                MiniRouteSketchView(points: chunk.points, tint: chunk.mode.color)
+                MiniRouteSketchView(points: chunks.flatMap(\.points), tint: mode.color)
                     .frame(width: 44, height: 30)
             }
             .padding(.leading, TimelineRail.beforeCard + 12)
             .padding(.trailing, 14)
-            .padding(.vertical, 10)
+            .padding(.top, prevIsMove ? 3 : 8)
+            .padding(.bottom, nextIsMove ? 3 : 8)
         }
-        .frame(minHeight: 50)
+        .frame(minHeight: (prevIsMove || nextIsMove) ? 36 : 44)
     }
 }
 
@@ -989,11 +1077,16 @@ private struct TimelineNowRing: View {
     let color: Color
 
     var body: some View {
-        Circle()
-            .fill(color.opacity(0.22))
-            .frame(width: 38, height: 38)
-            .blur(radius: 5)
-            .allowsHitTesting(false)
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+            let t = ctx.date.timeIntervalSinceReferenceDate
+            let wave = (sin(t * (Double.pi / 1.4)) + 1.0) * 0.5
+            Circle()
+                .fill(color.opacity(0.14 + 0.22 * wave))
+                .frame(width: 38, height: 38)
+                .scaleEffect(0.92 + 0.34 * wave)
+                .blur(radius: 4.0 + 2.5 * wave)
+        }
+        .allowsHitTesting(false)
     }
 }
 
@@ -1003,50 +1096,58 @@ private struct MoveDetailSheet: View {
     @EnvironmentObject private var store: DataStore
     @Environment(\.dismiss) private var dismiss
 
-    let chunk: TrackChunk
+    let chunks: [TrackChunk]
     @State private var selectedMode: MovementMode
     @State private var showDeleteConfirm = false
     @State private var mapResetToken = 0
 
-    init(chunk: TrackChunk) {
-        self.chunk = chunk
-        _selectedMode = State(initialValue: chunk.mode)
+    init(chunks: [TrackChunk]) {
+        self.chunks = chunks
+        _selectedMode = State(initialValue: chunks.first?.mode ?? .unknown)
     }
 
-    private var previewChunk: TrackChunk {
-        var copy = chunk
-        copy.modeRaw = selectedMode.rawValue
-        return copy
+    private var startDate: Date { chunks.first?.startDate ?? Date() }
+    private var endDate: Date { chunks.last?.endDate ?? startDate }
+    private var totalDistance: Double { chunks.reduce(0) { $0 + $1.distance } }
+    private var totalDuration: TimeInterval { chunks.reduce(0) { $0 + $1.duration } }
+    private var averageSpeed: Double { totalDuration > 0 ? totalDistance / totalDuration : 0 }
+    private var maxSpeed: Double { chunks.map(\.maxSpeed).max() ?? averageSpeed }
+    private var previewChunks: [TrackChunk] {
+        chunks.map { chunk in
+            var copy = chunk
+            copy.modeRaw = selectedMode.rawValue
+            return copy
+        }
     }
 
     private var departurePlaceName: String {
-        let candidates = store.stays(on: chunk.startDate)
+        let candidates = store.stays(on: startDate)
         let prev = candidates
-            .filter { ($0.departure ?? $0.arrival) <= chunk.startDate.addingTimeInterval(600) }
-            .min { abs(($0.departure ?? $0.arrival).timeIntervalSince(chunk.startDate)) < abs(($1.departure ?? $1.arrival).timeIntervalSince(chunk.startDate)) }
-        if let prev, abs((prev.departure ?? prev.arrival).timeIntervalSince(chunk.startDate)) <= 1800 {
+            .filter { ($0.departure ?? $0.arrival) <= startDate.addingTimeInterval(600) }
+            .min { abs(($0.departure ?? $0.arrival).timeIntervalSince(startDate)) < abs(($1.departure ?? $1.arrival).timeIntervalSince(startDate)) }
+        if let prev, abs((prev.departure ?? prev.arrival).timeIntervalSince(startDate)) <= 1800 {
             return prev.displayName
         }
         return "出发"
     }
 
     private var arrivalPlaceName: String {
-        let candidates = store.stays(on: chunk.endDate)
+        let candidates = store.stays(on: endDate)
         let next = candidates
-            .filter { $0.arrival >= chunk.endDate.addingTimeInterval(-600) }
-            .min { abs($0.arrival.timeIntervalSince(chunk.endDate)) < abs($1.arrival.timeIntervalSince(chunk.endDate)) }
-        if let next, abs(next.arrival.timeIntervalSince(chunk.endDate)) <= 1800 {
+            .filter { $0.arrival >= endDate.addingTimeInterval(-600) }
+            .min { abs($0.arrival.timeIntervalSince(endDate)) < abs($1.arrival.timeIntervalSince(endDate)) }
+        if let next, abs(next.arrival.timeIntervalSince(endDate)) <= 1800 {
             return next.displayName
         }
         return "到达"
     }
 
     private var arrivalStay: Stay? {
-        let candidates = store.stays(on: chunk.endDate)
+        let candidates = store.stays(on: endDate)
         let next = candidates
-            .filter { $0.arrival >= chunk.endDate.addingTimeInterval(-600) }
-            .min { abs($0.arrival.timeIntervalSince(chunk.endDate)) < abs($1.arrival.timeIntervalSince(chunk.endDate)) }
-        if let next, abs(next.arrival.timeIntervalSince(chunk.endDate)) <= 1800 {
+            .filter { $0.arrival >= endDate.addingTimeInterval(-600) }
+            .min { abs($0.arrival.timeIntervalSince(endDate)) < abs($1.arrival.timeIntervalSince(endDate)) }
+        if let next, abs(next.arrival.timeIntervalSince(endDate)) <= 1800 {
             return next
         }
         return nil
@@ -1083,7 +1184,7 @@ private struct MoveDetailSheet: View {
                     // 1. 圆角路线地图卡片 + 右上角复位按钮
                     ZStack(alignment: .topTrailing) {
                         DayRouteMapView(
-                            chunks: [previewChunk],
+                            chunks: previewChunks,
                             pendingPoints: [],
                             stays: arrivalStay.map { [$0] } ?? [],
                             currentLocation: nil
@@ -1126,7 +1227,7 @@ private struct MoveDetailSheet: View {
                                 Text(departurePlaceName)
                                     .font(.headline)
                                     .foregroundColor(.primary)
-                                Text(Formatters.timeHM(chunk.startDate))
+                                Text(Formatters.timeHM(startDate))
                                     .font(.subheadline.monospacedDigit())
                                     .foregroundColor(.secondary)
                             }
@@ -1135,7 +1236,7 @@ private struct MoveDetailSheet: View {
                                 Text(arrivalPlaceName)
                                     .font(.headline)
                                     .foregroundColor(.primary)
-                                Text(Formatters.timeHM(chunk.endDate))
+                                Text(Formatters.timeHM(endDate))
                                     .font(.subheadline.monospacedDigit())
                                     .foregroundColor(.secondary)
                             }
@@ -1153,13 +1254,13 @@ private struct MoveDetailSheet: View {
                             .padding(.leading, 12)
 
                         VStack(spacing: 0) {
-                            metricRow("距离", Self.cnDistance(chunk.distance))
+                            metricRow("距离", Self.cnDistance(totalDistance))
                             Divider().padding(.leading, 16)
-                            metricRow("用时", Self.cnDuration(chunk.duration))
+                            metricRow("用时", Self.cnDuration(totalDuration))
                             Divider().padding(.leading, 16)
-                            metricRow("平均速度", Self.cnSpeed(chunk.averageSpeed))
+                            metricRow("平均速度", Self.cnSpeed(averageSpeed))
                             Divider().padding(.leading, 16)
-                            metricRow("最高速度", Self.cnSpeed(chunk.maxSpeed))
+                            metricRow("最高速度", Self.cnSpeed(maxSpeed))
                         }
                         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     }
@@ -1205,7 +1306,7 @@ private struct MoveDetailSheet: View {
                                 Image(systemName: "trash")
                                     .font(.body)
                                     .foregroundColor(.blue)
-                                Text("删除这段轨迹")
+                                Text("删除这组轨迹")
                                     .font(.body)
                                     .foregroundColor(.red)
                                 Spacer()
@@ -1227,13 +1328,15 @@ private struct MoveDetailSheet: View {
                 .padding(.bottom, 28)
             }
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("\(selectedMode.title) · \(Self.cnDistance(chunk.distance))")
+            .navigationTitle("\(selectedMode.title) · \(Self.cnDistance(totalDistance))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
-                        if selectedMode != chunk.mode {
-                            store.updateChunkMode(id: chunk.id, mode: selectedMode)
+                        if selectedMode != (chunks.first?.mode ?? selectedMode) {
+                            for chunk in chunks {
+                                store.updateChunkMode(id: chunk.id, mode: selectedMode)
+                            }
                             Haptics.success()
                         } else {
                             Haptics.selection()
@@ -1248,9 +1351,11 @@ private struct MoveDetailSheet: View {
                     }
                 }
             }
-            .confirmationDialog("确定删除这段轨迹吗？", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
+            .confirmationDialog("确定删除这组轨迹吗？", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
                 Button("删除", role: .destructive) {
-                    store.deleteChunk(id: chunk.id)
+                    for chunk in chunks {
+                        store.deleteChunk(id: chunk.id)
+                    }
                     dismiss()
                 }
                 Button("取消", role: .cancel) {}
@@ -1324,6 +1429,281 @@ private struct MovementModePickerView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle("出行方式")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - Custom Calendar Sheet with Category Color Dots (+N Overflow)
+
+private struct TodayCalendarSheet: View {
+    @EnvironmentObject private var store: DataStore
+    @Environment(\.dismiss) private var dismiss
+    @Binding var selectedDate: Date
+
+    @State private var displayedMonth: Date
+    @State private var showingMonthYearPicker = false
+
+    private let cal = Calendar.current
+    private let weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+
+    init(selectedDate: Binding<Date>) {
+        _selectedDate = selectedDate
+        let start = Calendar.current.date(from: Calendar.current.dateComponents([.year, .month], from: selectedDate.wrappedValue)) ?? selectedDate.wrappedValue
+        _displayedMonth = State(initialValue: start)
+    }
+
+    private var currentMonthStart: Date {
+        cal.date(from: cal.dateComponents([.year, .month], from: Date())) ?? Date()
+    }
+
+    private var canGoNextMonth: Bool {
+        displayedMonth < currentMonthStart
+    }
+
+    private var monthTitle: String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "yyyy年M月"
+        return f.string(from: displayedMonth)
+    }
+
+    private var daysInGrid: [Date?] {
+        guard let range = cal.range(of: .day, in: .month, for: displayedMonth),
+              let firstDay = cal.date(from: cal.dateComponents([.year, .month], from: displayedMonth)) else {
+            return []
+        }
+        let firstWeekday = cal.component(.weekday, from: firstDay)
+        var items: [Date?] = Array(repeating: nil, count: firstWeekday - 1)
+        for day in range {
+            if let d = cal.date(byAdding: .day, value: day - 1, to: firstDay) {
+                items.append(d)
+            }
+        }
+        return items
+    }
+
+    private var monthDayDots: [Date: [Color]] {
+        guard let monthEnd = cal.date(byAdding: .month, value: 1, to: displayedMonth) else { return [:] }
+        var stayCatsByDay: [Date: [(key: String, color: Color)]] = [:]
+
+        for stay in store.stays {
+            let dep = stay.departure ?? Date()
+            guard dep >= displayedMonth && stay.arrival < monthEnd else { continue }
+            let clampedStart = max(cal.startOfDay(for: stay.arrival), displayedMonth)
+            let clampedEnd = min(cal.startOfDay(for: dep), cal.date(byAdding: .day, value: -1, to: monthEnd) ?? displayedMonth)
+            var day = clampedStart
+            let key = stay.isLandmark ? "landmark" : "cat_\(stay.category)"
+            let color = stay.isLandmark ? PlaceCategory.landmark.tint : stay.category.tint
+            while day <= clampedEnd {
+                var list = stayCatsByDay[day, default: []]
+                if !list.contains(where: { $0.key == key }) {
+                    list.append((key, color))
+                    stayCatsByDay[day] = list
+                }
+                guard let next = cal.date(byAdding: .day, value: 1, to: day) else { break }
+                day = next
+            }
+        }
+
+        for chunk in store.chunks {
+            guard chunk.endDate >= displayedMonth && chunk.startDate < monthEnd else { continue }
+            let day = cal.startOfDay(for: chunk.startDate)
+            guard day >= displayedMonth && day < monthEnd else { continue }
+            if stayCatsByDay[day] == nil {
+                var list = stayCatsByDay[day, default: []]
+                let key = "move_\(chunk.mode.rawValue)"
+                if !list.contains(where: { $0.key == key }) {
+                    list.append((key, chunk.mode.color))
+                    stayCatsByDay[day] = list
+                }
+            }
+        }
+
+        return stayCatsByDay.mapValues { $0.map(\.color) }
+    }
+
+    var body: some View {
+        let dotsMap = monthDayDots
+        let todayStart = cal.startOfDay(for: Date())
+        let selectedStart = cal.startOfDay(for: selectedDate)
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 0), count: 7)
+
+        NavigationStack {
+            VStack(spacing: 14) {
+                HStack {
+                    Button {
+                        Haptics.selection()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showingMonthYearPicker.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(monthTitle)
+                                .font(.title3.bold())
+                                .foregroundColor(.primary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.bold))
+                                .foregroundColor(.accentColor)
+                                .rotationEffect(.degrees(showingMonthYearPicker ? 90 : 0))
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    HStack(spacing: 22) {
+                        Button {
+                            shiftMonth(by: -1)
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.body.weight(.semibold))
+                                .foregroundColor(.accentColor)
+                        }
+                        Button {
+                            shiftMonth(by: 1)
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.body.weight(.semibold))
+                                .foregroundColor(canGoNextMonth ? .accentColor : Color(.quaternaryLabel))
+                        }
+                        .disabled(!canGoNextMonth)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+
+                if showingMonthYearPicker {
+                    DatePicker(
+                        "选择月份",
+                        selection: Binding(
+                            get: { displayedMonth },
+                            set: { newDate in
+                                let start = cal.date(from: cal.dateComponents([.year, .month], from: newDate)) ?? newDate
+                                displayedMonth = min(start, currentMonthStart)
+                            }
+                        ),
+                        in: ...Date(),
+                        displayedComponents: [.date]
+                    )
+                    .datePickerStyle(.wheel)
+                    .labelsHidden()
+                    .frame(height: 220)
+                    .padding(.horizontal, 16)
+                } else {
+                    LazyVGrid(columns: columns, spacing: 0) {
+                        ForEach(weekdays, id: \.self) { w in
+                            Text(w)
+                                .font(.caption.weight(.medium))
+                                .foregroundColor(.secondary.opacity(0.75))
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+
+                    LazyVGrid(columns: columns, spacing: 10) {
+                        ForEach(Array(daysInGrid.enumerated()), id: \.offset) { _, day in
+                            if let day {
+                                let dayStart = cal.startOfDay(for: day)
+                                let isFuture = dayStart > todayStart
+                                let isSelected = dayStart == selectedStart
+                                let isTodayCell = dayStart == todayStart
+                                let colors = isFuture ? [] : (dotsMap[dayStart] ?? [])
+
+                                Button {
+                                    Haptics.selection()
+                                    selectedDate = day
+                                    dismiss()
+                                } label: {
+                                    VStack(spacing: 4) {
+                                        ZStack {
+                                            if isSelected {
+                                                Circle()
+                                                    .fill(Color.accentColor.opacity(0.15))
+                                                    .frame(width: 36, height: 36)
+                                            }
+                                            Text("\(cal.component(.day, from: day))")
+                                                .font(.system(size: 18, weight: isSelected ? .semibold : .regular, design: .rounded))
+                                                .monospacedDigit()
+                                                .foregroundColor(
+                                                    isFuture ? Color(.quaternaryLabel) :
+                                                    (isSelected || isTodayCell ? .accentColor : .primary)
+                                                )
+                                        }
+                                        .frame(height: 36)
+
+                                        dayDotsRow(colors: colors)
+                                            .frame(height: 10)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isFuture)
+                            } else {
+                                Color.clear.frame(height: 50)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .navigationTitle("选择日期")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("今天") {
+                        Haptics.selection()
+                        selectedDate = Date()
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        Haptics.selection()
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.height(470), .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    @ViewBuilder
+    private func dayDotsRow(colors: [Color]) -> some View {
+        if colors.isEmpty {
+            Color.clear
+        } else if colors.count <= 4 {
+            HStack(spacing: 2.5) {
+                ForEach(Array(colors.enumerated()), id: \.offset) { _, color in
+                    Circle()
+                        .fill(color)
+                        .frame(width: 5.5, height: 5.5)
+                }
+            }
+        } else {
+            HStack(spacing: 2) {
+                ForEach(Array(colors.prefix(3).enumerated()), id: \.offset) { _, color in
+                    Circle()
+                        .fill(color)
+                        .frame(width: 5.5, height: 5.5)
+                }
+                Text("+" + "\(colors.count - 3)")
+                    .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundColor(.secondary)
+                    .fixedSize()
+            }
+        }
+    }
+
+    private func shiftMonth(by delta: Int) {
+        guard let next = cal.date(byAdding: .month, value: delta, to: displayedMonth), next <= currentMonthStart else { return }
+        Haptics.selection()
+        withAnimation(.easeInOut(duration: 0.2)) {
+            displayedMonth = next
+        }
     }
 }
 

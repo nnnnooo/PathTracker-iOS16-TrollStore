@@ -437,6 +437,7 @@ private struct VisaDetailCardSection: View {
     let onEdit: () -> Void
     let onDelete: () -> Void
 
+    @ObservedObject private var borderOverrides = BorderStampOverrideStore.shared
     @State private var confirmingDelete = false
     @State private var appeared = false
 

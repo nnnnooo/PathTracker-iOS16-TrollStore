@@ -803,7 +803,7 @@ private struct WayMedalSceneView: View {
         }
     }
 
-    static func uiSky(_ kind: WayMilestone.Kind, tier: Int) -> (UIColor, UIColor) {
+    nonisolated static func uiSky(_ kind: WayMilestone.Kind, tier: Int) -> (UIColor, UIColor) {
         if kind != .cities {
             switch tier {
             case 1: return (UIColor(red: 0.25, green: 0.60, blue: 1.0, alpha: 1), UIColor(red: 0.60, green: 0.85, blue: 1.0, alpha: 1))
@@ -1099,8 +1099,30 @@ private struct WaySheetMediumEnforcer: UIViewControllerRepresentable {
 
 // MARK: - Hardware-Accelerated 3D PBR Metallic Medal (SceneKit)
 
+private final class MedalTexturePack: NSObject {
+    let diffuse: UIImage
+    let metalness: UIImage
+    let roughness: UIImage
+    let back: UIImage
+
+    init(diffuse: UIImage, metalness: UIImage, roughness: UIImage, back: UIImage) {
+        self.diffuse = diffuse
+        self.metalness = metalness
+        self.roughness = roughness
+        self.back = back
+    }
+}
+
 private struct WayMedal3DSceneView: UIViewRepresentable {
     let status: WayMilestoneProgress.Status
+    let prebuiltScene: SCNScene
+    let prebuiltRoot: SCNNode
+
+    private nonisolated(unsafe) static let textureCache: NSCache<NSString, MedalTexturePack> = {
+        let c = NSCache<NSString, MedalTexturePack>()
+        c.countLimit = 24
+        return c
+    }()
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -1110,13 +1132,14 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
         let view = SCNView(frame: .zero)
         view.backgroundColor = .clear
         view.isOpaque = false
-        view.antialiasingMode = .multisampling4X
+        view.antialiasingMode = .multisampling2X
         view.preferredFramesPerSecond = 60
         view.allowsCameraControl = false
         view.autoenablesDefaultLighting = false
 
-        let scene = Self.buildScene(for: status, coordinator: context.coordinator)
-        view.scene = scene
+        view.scene = prebuiltScene
+        context.coordinator.medalRoot = prebuiltRoot
+        context.coordinator.currentMedalID = status.id
 
         let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
         view.addGestureRecognizer(pan)
@@ -1133,8 +1156,9 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
 
     func updateUIView(_ uiView: SCNView, context: Context) {
         guard context.coordinator.currentMedalID != status.id else { return }
-        let scene = Self.buildScene(for: status, coordinator: context.coordinator)
-        uiView.scene = scene
+        uiView.scene = prebuiltScene
+        context.coordinator.medalRoot = prebuiltRoot
+        context.coordinator.currentMedalID = status.id
         if status.isReached {
             context.coordinator.playEntranceSpin()
         }
@@ -1198,9 +1222,9 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
 
     // MARK: - Scene Construction
 
-    private static let sharedStudioEnv: UIImage = makeStudioEnvironmentMap()
+    private nonisolated static let sharedStudioEnv: UIImage = makeStudioEnvironmentMap()
 
-    private static func buildScene(for status: WayMilestoneProgress.Status, coordinator: Coordinator) -> SCNScene {
+    nonisolated static func buildSceneOffMain(for status: WayMilestoneProgress.Status) -> (scene: SCNScene, medalRoot: SCNNode) {
         let scene = SCNScene()
         scene.background.contents = UIColor.clear
         scene.lightingEnvironment.contents = sharedStudioEnv
@@ -1281,8 +1305,8 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
 
         // 2. Raised 3D Metallic Inner Bezel Rings (front & back physical relief)
         let bezelGeo = SCNTorus(ringRadius: 0.745, pipeRadius: 0.026)
-        bezelGeo.ringSegmentCount = 64
-        bezelGeo.pipeSegmentCount = 18
+        bezelGeo.ringSegmentCount = 48
+        bezelGeo.pipeSegmentCount = 12
         let bezelMat = SCNMaterial()
         bezelMat.lightingModel = .physicallyBased
         bezelMat.diffuse.contents = status.isReached ? metalPalette.light : UIColor(white: 0.72, alpha: 1)
@@ -1300,14 +1324,25 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
         backBezel.position = SCNVector3(0, 0, -halfDepth - 0.002)
         medalRoot.addChildNode(backBezel)
 
-        // 3. Front Artwork Face (PBR zoned: glossy enamel center + gleaming metallic rim/banner)
-        let textures = makeFrontTextures(for: status, resolution: 512)
+        // 3 & 4. Cached 384px PBR Front & Engraved Back Textures (built off main thread)
+        let cacheKey = "\(status.id)_\(status.isReached)_\(Int(status.fraction * 100))" as NSString
+        let pack: MedalTexturePack
+        if let cached = textureCache.object(forKey: cacheKey) {
+            pack = cached
+        } else {
+            let front = makeFrontTextures(for: status, resolution: 384)
+            let back = makeBackEngravedTexture(for: status, resolution: 384)
+            let created = MedalTexturePack(diffuse: front.diffuse, metalness: front.metalness, roughness: front.roughness, back: back)
+            textureCache.setObject(created, forKey: cacheKey)
+            pack = created
+        }
+
         let frontPlane = SCNPlane(width: 2.0, height: 2.0)
         let frontMat = SCNMaterial()
         frontMat.lightingModel = .physicallyBased
-        frontMat.diffuse.contents = textures.diffuse
-        frontMat.metalness.contents = textures.metalness
-        frontMat.roughness.contents = textures.roughness
+        frontMat.diffuse.contents = pack.diffuse
+        frontMat.metalness.contents = pack.metalness
+        frontMat.roughness.contents = pack.roughness
         frontMat.isDoubleSided = false
         frontMat.transparencyMode = .aOne
         frontPlane.materials = [frontMat]
@@ -1316,12 +1351,10 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
         frontNode.position = SCNVector3(0, 0, halfDepth + 0.004)
         medalRoot.addChildNode(frontNode)
 
-        // 4. Engraved Brushed-Metal Coin Back Face
-        let backImage = makeBackEngravedTexture(for: status, resolution: 512)
         let backPlane = SCNPlane(width: 2.0, height: 2.0)
         let backMat = SCNMaterial()
         backMat.lightingModel = .physicallyBased
-        backMat.diffuse.contents = backImage
+        backMat.diffuse.contents = pack.back
         backMat.metalness.contents = status.isReached ? 0.90 : 0.42
         backMat.roughness.contents = status.isReached ? 0.25 : 0.55
         backMat.isDoubleSided = false
@@ -1357,16 +1390,14 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
             medalRoot.addChildNode(rightRibbon)
         }
 
-        coordinator.medalRoot = medalRoot
-        coordinator.currentMedalID = status.id
-        return scene
+        return (scene, medalRoot)
     }
 
     // MARK: - Procedural 3D Geometries
 
-    private static func makeRosetteBezierPath(radius: CGFloat, points: Int, depthRatio: CGFloat) -> UIBezierPath {
+    private nonisolated static func makeRosetteBezierPath(radius: CGFloat, points: Int, depthRatio: CGFloat) -> UIBezierPath {
         let path = UIBezierPath()
-        let steps = points * 6
+        let steps = points * 3
         for i in 0...steps {
             let angle = Double(i) / Double(steps) * 2.0 * Double.pi
             let wave = 1.0 - cos(Double(points) * angle)
@@ -1378,7 +1409,7 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
         return path
     }
 
-    private static func makeRibbonTailBezierPath(width: CGFloat, height: CGFloat) -> UIBezierPath {
+    private nonisolated static func makeRibbonTailBezierPath(width: CGFloat, height: CGFloat) -> UIBezierPath {
         let hw = width / 2.0
         let hh = height / 2.0
         let notch = width * 0.48
@@ -1394,7 +1425,7 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
 
     // MARK: - Studio Softbox Environment Reflection Map (Makes PBR Metal Gleam!)
 
-    private static func makeStudioEnvironmentMap() -> UIImage {
+    private nonisolated static func makeStudioEnvironmentMap() -> UIImage {
         let size = CGSize(width: 256, height: 128)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -1429,7 +1460,7 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
         }
     }
 
-    private static func makeRibbonGradientTexture(top: UIColor, bottom: UIColor) -> UIImage {
+    private nonisolated static func makeRibbonGradientTexture(top: UIColor, bottom: UIColor) -> UIImage {
         let size = CGSize(width: 64, height: 128)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -1444,7 +1475,7 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
 
     // MARK: - High-Res Front Artwork & PBR Metalness/Roughness Maps
 
-    private static func makeFrontTextures(for status: WayMilestoneProgress.Status, resolution: CGFloat) -> (diffuse: UIImage, metalness: UIImage, roughness: UIImage) {
+    private nonisolated static func makeFrontTextures(for status: WayMilestoneProgress.Status, resolution: CGFloat) -> (diffuse: UIImage, metalness: UIImage, roughness: UIImage) {
         let size = CGSize(width: resolution, height: resolution)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -1662,7 +1693,7 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
 
     // MARK: - Engraved Brushed-Metal Coin Back Texture
 
-    private static func makeBackEngravedTexture(for status: WayMilestoneProgress.Status, resolution: CGFloat) -> UIImage {
+    private nonisolated static func makeBackEngravedTexture(for status: WayMilestoneProgress.Status, resolution: CGFloat) -> UIImage {
         let size = CGSize(width: resolution, height: resolution)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -1758,7 +1789,7 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
         }
     }
 
-    private static func makeStarBezierPath(center: CGPoint, outerRadius: CGFloat, innerRadius: CGFloat) -> UIBezierPath {
+    private nonisolated static func makeStarBezierPath(center: CGPoint, outerRadius: CGFloat, innerRadius: CGFloat) -> UIBezierPath {
         let p = UIBezierPath()
         for i in 0..<10 {
             let r = (i % 2 == 0) ? outerRadius : innerRadius
@@ -1771,7 +1802,7 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
     }
 
     // CoreGraphics mirror of WayMedalSceneView for crisp 512px PBR front texture
-    private static func drawCGMedalScene(in cg: CGContext, rect: CGRect, kind: WayMilestone.Kind, tier: Int, isReached: Bool) {
+    private nonisolated static func drawCGMedalScene(in cg: CGContext, rect: CGRect, kind: WayMilestone.Kind, tier: Int, isReached: Bool) {
         let s = rect.width
         let ox = rect.minX
         let oy = rect.minY
@@ -1946,6 +1977,7 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
 struct WayMilestoneDetailSheet: View {
     let status: WayMilestoneProgress.Status
     @Environment(\.dismiss) private var dismiss
+    @State private var prepared3D: (scene: SCNScene, medalRoot: SCNNode)?
 
     var body: some View {
         VStack(spacing: 14) {
@@ -1964,10 +1996,33 @@ struct WayMilestoneDetailSheet: View {
                         .allowsHitTesting(false)
                 }
 
-                WayMedal3DSceneView(status: status)
+                if let prepared3D {
+                    WayMedal3DSceneView(
+                        status: status,
+                        prebuiltScene: prepared3D.scene,
+                        prebuiltRoot: prepared3D.medalRoot
+                    )
                     .frame(width: 230, height: 230)
+                    .transition(.opacity)
+                } else {
+                    WayMilestoneBadge(
+                        milestone: status.milestone,
+                        isReached: status.isReached,
+                        progress: status.fraction,
+                        size: 168
+                    )
+                    .frame(width: 230, height: 230)
+                }
             }
             .padding(.top, 14)
+            .task(id: status.id) {
+                let built = await Task.detached(priority: .userInitiated) {
+                    WayMedal3DSceneView.buildSceneOffMain(for: status)
+                }.value
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    prepared3D = built
+                }
+            }
 
             VStack(spacing: 6) {
                 Text(status.milestone.title)

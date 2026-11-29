@@ -1053,25 +1053,32 @@ struct DayDetailPage: View {
 
     private enum Entry: Identifiable {
         case stay(Stay)
-        case move(TrackChunk)
+        case move([TrackChunk])
         var id: String {
             switch self {
             case .stay(let s): return "s-\(s.id.uuidString)"
-            case .move(let c): return "c-\(c.id.uuidString)"
+            case .move(let cs):
+                let firstID = cs.first?.id.uuidString ?? "empty"
+                return "c-\(firstID)-\(cs.count)"
             }
         }
         var sortDate: Date {
             switch self {
             case .stay(let s): return s.arrival
-            case .move(let c): return c.startDate
+            case .move(let cs): return cs.first?.startDate ?? Date.distantPast
             }
         }
 
         var endDate: Date {
             switch self {
             case .stay(let s): return s.departure ?? Date.distantFuture
-            case .move(let c): return c.endDate
+            case .move(let cs): return cs.last?.endDate ?? Date.distantPast
             }
+        }
+
+        var isMove: Bool {
+            if case .move = self { return true }
+            return false
         }
     }
 
@@ -1082,20 +1089,35 @@ struct DayDetailPage: View {
             return lEnd < rEnd
         }
         switch (lhs, rhs) {
-        case (.stay(let s), .move(let c)):
+        case (.stay(let s), .move(let cs)):
+            let end = cs.last?.endDate ?? s.arrival
             let dep = s.departure ?? Date.distantFuture
-            return abs(c.endDate.timeIntervalSince(dep)) <= abs(c.endDate.timeIntervalSince(s.arrival))
-        case (.move(let c), .stay(let s)):
+            return abs(end.timeIntervalSince(dep)) <= abs(end.timeIntervalSince(s.arrival))
+        case (.move(let cs), .stay(let s)):
+            let end = cs.last?.endDate ?? s.arrival
             let dep = s.departure ?? Date.distantFuture
-            return abs(c.endDate.timeIntervalSince(s.arrival)) < abs(c.endDate.timeIntervalSince(dep))
+            return abs(end.timeIntervalSince(s.arrival)) < abs(end.timeIntervalSince(dep))
         default:
             return lhs.sortDate < rhs.sortDate
         }
     }
 
     private var entries: [Entry] {
-        let sorted = (dayStays.map(Entry.stay) + dayChunks.map(Entry.move)).sorted(by: Self.isEarlier)
-        return newestFirst ? sorted.reversed() : sorted
+        let sorted = (dayStays.map(Entry.stay) + dayChunks.map { Entry.move([$0]) }).sorted(by: Self.isEarlier)
+        var merged: [Entry] = []
+        for entry in sorted {
+            if case .move(let chunks) = entry,
+               let last = merged.last,
+               case .move(let previous) = last,
+               let previousMode = previous.first?.mode,
+               let currentMode = chunks.first?.mode,
+               previousMode == currentMode {
+                merged[merged.count - 1] = .move(previous + chunks)
+            } else {
+                merged.append(entry)
+            }
+        }
+        return newestFirst ? Array(merged.reversed()) : merged
     }
 
     var body: some View {
@@ -1149,8 +1171,14 @@ struct DayDetailPage: View {
                             DayDetailStayRow(stay: stay, day: date, dayStays: dayStays, isFirst: idx == 0, isLast: idx == entries.count - 1)
                                 .contentShape(Rectangle())
                                 .onTapGesture { selectedStay = stay }
-                        case .move(let chunk):
-                            DayDetailMoveRow(chunk: chunk)
+                        case .move(let chunks):
+                            let prevIsMove = idx > 0 && entries[idx - 1].isMove
+                            let nextIsMove = idx + 1 < entries.count && entries[idx + 1].isMove
+                            DayDetailMoveRow(
+                                chunks: chunks,
+                                prevIsMove: prevIsMove,
+                                nextIsMove: nextIsMove
+                            )
                         }
                     }
                 }
@@ -1316,28 +1344,35 @@ private struct DayDetailStayRow: View {
 }
 
 private struct DayDetailMoveRow: View {
-    let chunk: TrackChunk
+    let chunks: [TrackChunk]
+    var prevIsMove: Bool = false
+    var nextIsMove: Bool = false
+
+    private var mode: MovementMode { chunks.first?.mode ?? .unknown }
+    private var totalDistance: Double { chunks.reduce(0) { $0 + $1.distance } }
+    private var totalDuration: TimeInterval { chunks.reduce(0) { $0 + $1.duration } }
 
     var body: some View {
         HStack(spacing: 0) {
             Color.clear.frame(width: 62)
             Rectangle()
-                .fill(chunk.mode.color.opacity(0.75))
+                .fill(mode.color.opacity(0.75))
                 .frame(width: 3)
                 .frame(width: 36)
             HStack(spacing: 8) {
-                Image(systemName: chunk.mode.symbol)
+                Image(systemName: mode.symbol)
                     .font(.caption.weight(.bold))
-                    .foregroundColor(chunk.mode.color)
+                    .foregroundColor(mode.color)
                     .frame(width: 24, height: 24)
-                    .background(chunk.mode.color.opacity(0.14), in: Circle())
-                Text(chunk.mode.title).font(.footnote.weight(.semibold))
-                Text("\(Formatters.distance(chunk.distance)) · \(Formatters.duration(chunk.duration))")
+                    .background(mode.color.opacity(0.14), in: Circle())
+                Text(mode.title).font(.footnote.weight(.semibold))
+                Text("\(Formatters.distance(totalDistance)) · \(Formatters.duration(totalDuration))")
                     .font(.footnote.monospacedDigit())
                     .foregroundColor(.secondary)
                 Spacer()
             }
-            .padding(.vertical, 10)
+            .padding(.top, prevIsMove ? 3 : 8)
+            .padding(.bottom, nextIsMove ? 3 : 8)
         }
     }
 }
@@ -1780,6 +1815,7 @@ actor StintPhotoFetcher {
     private var stintCache: [String: (item: PhotoPreviewItem?, count: Int)] = [:]
     private var stayCache: [UUID: [PhotoPreviewItem]] = [:]
     private var dayThumbCache: [String: PhotoPreviewItem] = [:]
+    private var firstThumbCache: [String: UIImage?] = [:]
     private var placeThumbCache: [String: PhotoPreviewItem?] = [:]
     private var heroImageCache: [String: UIImage] = [:]
 
@@ -1787,6 +1823,7 @@ actor StintPhotoFetcher {
         stintCache.removeAll()
         stayCache.removeAll()
         dayThumbCache.removeAll()
+        firstThumbCache.removeAll()
         placeThumbCache.removeAll()
     }
 
@@ -1911,8 +1948,74 @@ actor StintPhotoFetcher {
         await dayPhotoItem(around: date)?.thumbnail
     }
 
+    /// 按日期 + 地理坐标为「第一次」条目匹配专属缩略图，避免同一天途经多个城市时重复显示同一张照片。
+    func firstThumbnail(around date: Date, latitude: Double?, longitude: Double?, maxDistanceMeters: CLLocationDistance = 50_000) async -> UIImage? {
+        guard let lat = latitude, let lon = longitude else {
+            return await dayThumbnail(around: date)
+        }
+        let cal = Calendar.current
+        let dayStart = cal.startOfDay(for: date)
+        let cacheKey = "\(Int(dayStart.timeIntervalSince1970))_\(Int((lat * 100).rounded()))_\(Int((lon * 100).rounded()))_\(Int(maxDistanceMeters))_\(Int(date.timeIntervalSince1970 / 1800))"
+        if let cached = firstThumbCache[cacheKey] {
+            return cached
+        }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return nil }
+
+        let dayEnd = cal.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86_400)
+        let options = PHFetchOptions()
+        options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@", dayStart as NSDate, dayEnd as NSDate)
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+        options.fetchLimit = 200
+        let assets = PHAsset.fetchAssets(with: .image, options: options)
+        guard assets.count > 0 else {
+            if firstThumbCache.count > 240 { firstThumbCache.removeAll() }
+            firstThumbCache[cacheKey] = nil
+            return nil
+        }
+
+        let target = CLLocation(latitude: lat, longitude: lon)
+        let requireLocation = Self.locatedOnly
+        var bestGPS: (asset: PHAsset, dist: CLLocationDistance, dt: TimeInterval)?
+        var bestUntagged: (asset: PHAsset, dt: TimeInterval)?
+
+        for i in 0..<assets.count {
+            let asset = assets.object(at: i)
+            guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
+            let dt = abs((asset.creationDate ?? date).timeIntervalSince(date))
+            if let loc = asset.location {
+                let dist = loc.distance(from: target)
+                if dist <= maxDistanceMeters {
+                    if let cur = bestGPS {
+                        if dist < cur.dist - 200 || (abs(dist - cur.dist) <= 200 && dt < cur.dt) {
+                            bestGPS = (asset, dist, dt)
+                        }
+                    } else {
+                        bestGPS = (asset, dist, dt)
+                    }
+                }
+            } else if !requireLocation, dt <= 1_800 {
+                if bestUntagged == nil || dt < bestUntagged!.dt {
+                    bestUntagged = (asset, dt)
+                }
+            }
+        }
+
+        guard let chosen = bestGPS?.asset ?? bestUntagged?.asset else {
+            if firstThumbCache.count > 240 { firstThumbCache.removeAll() }
+            firstThumbCache[cacheKey] = nil
+            return nil
+        }
+        let img = await requestThumb(asset: chosen, size: CGSize(width: 200, height: 200))
+        if firstThumbCache.count > 240 { firstThumbCache.removeAll() }
+        firstThumbCache[cacheKey] = img
+        return img
+    }
+
     func stintPhotoItem(for stint: CityStint, among peerStints: [CityStint] = []) async -> (item: PhotoPreviewItem?, count: Int) {
-        if peerStints.isEmpty, let cached = stintCache[stint.id] { return cached }
+        if peerStints.isEmpty, let cached = stintCache[stint.id], cached.item != nil || cached.count == 0 {
+            return cached
+        }
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized || status == .limited else {
             return (nil, 0)
@@ -1925,7 +2028,7 @@ actor StintPhotoFetcher {
         let options = PHFetchOptions()
         options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate <= %@", windowStart as NSDate, windowEnd as NSDate)
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
-        options.fetchLimit = 80
+        options.fetchLimit = 200
 
         let assets = PHAsset.fetchAssets(with: .image, options: options)
         let requireLocation = Self.locatedOnly
@@ -1937,7 +2040,8 @@ actor StintPhotoFetcher {
             guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
             let fitsLocation: Bool
             if let loc = asset.location {
-                fitsLocation = loc.distance(from: stintCenter) <= 50_000
+                // 兼容新疆/内蒙古等地级市大跨度（如阿克苏地区常超 200km）
+                fitsLocation = loc.distance(from: stintCenter) <= 250_000
             } else {
                 fitsLocation = !requireLocation
             }
@@ -1954,12 +2058,36 @@ actor StintPhotoFetcher {
             return (nil, 0)
         }
 
-        let chosen = candidates[count / 2]
-        let img = await requestThumb(asset: chosen, size: CGSize(width: 180, height: 180))
-        let item = img.map { PhotoPreviewItem(id: chosen.localIdentifier, assetID: chosen.localIdentifier, thumbnail: $0, caption: "\(stint.city) · \(stint.dateRangeText)") }
+        // 从中间向外依次尝试本地缩略图缓存（最多试 8 张），避免刚好抽到一张仅在 iCloud 的照片就变空白
+        let mid = count / 2
+        var tryOrder: [Int] = [mid]
+        for step in 1...min(4, count) {
+            if mid - step >= 0 { tryOrder.append(mid - step) }
+            if mid + step < count { tryOrder.append(mid + step) }
+            if tryOrder.count >= 8 { break }
+        }
+
+        var chosenAsset = candidates[mid]
+        var thumb: UIImage?
+        for idx in tryOrder {
+            if let img = await requestThumb(asset: candidates[idx], size: CGSize(width: 180, height: 180)) {
+                chosenAsset = candidates[idx]
+                thumb = img
+                break
+            }
+        }
+        if thumb == nil {
+            thumb = await requestThumbAllowNetwork(asset: chosenAsset, size: CGSize(width: 180, height: 180))
+        }
+
+        let item = thumb.map {
+            PhotoPreviewItem(id: chosenAsset.localIdentifier, assetID: chosenAsset.localIdentifier, thumbnail: $0, caption: "\(stint.city) · \(stint.dateRangeText)")
+        }
         let res = (item, count)
-        if stintCache.count > 160 { stintCache.removeAll() }
-        stintCache[stint.id] = res
+        if item != nil {
+            if stintCache.count > 160 { stintCache.removeAll() }
+            stintCache[stint.id] = res
+        }
         return res
     }
 
@@ -2102,6 +2230,21 @@ actor StintPhotoFetcher {
             req.deliveryMode = .fastFormat
             req.resizeMode = .fast
             req.isNetworkAccessAllowed = false
+            let flag = OnceResumeFlag()
+            PHImageManager.default().requestImage(for: asset, targetSize: size, contentMode: .aspectFill, options: req) { img, _ in
+                if flag.claim() {
+                    cont.resume(returning: img)
+                }
+            }
+        }
+    }
+
+    private func requestThumbAllowNetwork(asset: PHAsset, size: CGSize) async -> UIImage? {
+        await withCheckedContinuation { cont in
+            let req = PHImageRequestOptions()
+            req.deliveryMode = .fastFormat
+            req.resizeMode = .fast
+            req.isNetworkAccessAllowed = true
             let flag = OnceResumeFlag()
             PHImageManager.default().requestImage(for: asset, targetSize: size, contentMode: .aspectFill, options: req) { img, _ in
                 if flag.claim() {

@@ -10,6 +10,7 @@ final class DataStore: ObservableObject {
     @Published private(set) var stays: [Stay] = []
     @Published private(set) var trips: [Trip] = []
     @Published private(set) var privacyZones: [PrivacyZone] = []
+    @Published private(set) var placeRules: [PlaceRule] = []
 
     private var db: OpaquePointer?
     let dbURL: URL
@@ -75,9 +76,11 @@ final class DataStore: ObservableObject {
             custom_name TEXT,
             note TEXT,
             source_raw TEXT,
-            time_zone_id TEXT
+            time_zone_id TEXT,
+            mood_raw TEXT
         );
         """)
+        execute("ALTER TABLE stays ADD COLUMN mood_raw TEXT;")
         execute("CREATE INDEX IF NOT EXISTS idx_stays_arrival ON stays(arrival);")
 
         execute("""
@@ -104,6 +107,19 @@ final class DataStore: ObservableObject {
         """)
 
         execute("""
+        CREATE TABLE IF NOT EXISTS place_rules (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            category_raw TEXT,
+            latitude REAL NOT NULL,
+            longitude REAL NOT NULL,
+            is_active INTEGER NOT NULL,
+            radius REAL NOT NULL,
+            min_dwell_minutes INTEGER NOT NULL
+        );
+        """)
+
+        execute("""
         CREATE TABLE IF NOT EXISTS app_backup_state (
             key TEXT PRIMARY KEY,
             payload BLOB NOT NULL
@@ -121,6 +137,8 @@ final class DataStore: ObservableObject {
         self.stays = fetchAllStaysFromDB()
         self.trips = fetchAllTripsFromDB()
         self.privacyZones = fetchAllPrivacyZonesFromDB()
+        self.placeRules = fetchAllPlaceRulesFromDB()
+        deduplicatePlaceRules()
     }
 
     // MARK: - Backup & Restore (Full Single-File SQLite Snapshot)
@@ -154,11 +172,11 @@ final class DataStore: ObservableObject {
         sqlite3_step(stmt)
     }
 
-    private func readBackupStateBlob(key: String) -> Data? {
-        guard let db else { return nil }
+    private func readBackupStateBlob(key: String, from targetDB: OpaquePointer? = nil) -> Data? {
+        guard let activeDB = targetDB ?? db else { return nil }
         let sql = "SELECT payload FROM app_backup_state WHERE key = ?;"
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        guard sqlite3_prepare_v2(activeDB, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, key)
         guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
@@ -204,38 +222,56 @@ final class DataStore: ObservableObject {
         execute("COMMIT;")
     }
 
-    private func restoreAuxiliaryStateFromDB() -> [String] {
+    private func restoreAuxiliaryStateFromDB(from targetDB: OpaquePointer? = nil, merge: Bool = false) -> [String] {
         let decoder = JSONDecoder()
         var summary: [String] = []
 
-        if let data = readBackupStateBlob(key: "visas"),
+        if let data = readBackupStateBlob(key: "visas", from: targetDB),
            let visas = try? decoder.decode([VisaRecord].self, from: data) {
-            VisaStore.shared.replaceAll(visas)
+            if !merge || VisaStore.shared.visas.isEmpty {
+                VisaStore.shared.replaceAll(visas)
+            }
             if !visas.isEmpty { summary.append("\(visas.count) 张签证/护照") }
         }
-        if let data = readBackupStateBlob(key: "border_overrides"),
+        if let data = readBackupStateBlob(key: "border_overrides", from: targetDB),
            let overrides = try? decoder.decode(BorderStampOverridePayload.self, from: data) {
             BorderStampOverrides.save(overrides)
             BorderStampOverrideStore.shared.bump()
             let count = overrides.hiddenAutoIDs.count + overrides.editedAuto.count + overrides.manualStamps.count
             if count > 0 { summary.append("\(count) 条护照印章调整") }
         }
-        if let data = readBackupStateBlob(key: "china_regions"),
+        var restoredChina = false
+        if let data = readBackupStateBlob(key: "china_regions", from: targetDB),
            let china = try? decoder.decode(ChinaRegionsBackupPayload.self, from: data) {
-            ChinaRegionsStore.shared.restoreFromBackup(payload: china.areas, removed: china.removed)
+            if merge {
+                ChinaRegionsStore.shared.mergeFromBackup(payload: china.areas, removed: china.removed)
+            } else {
+                ChinaRegionsStore.shared.restoreFromBackup(payload: china.areas, removed: china.removed)
+            }
             let store = ChinaRegionsStore.shared
-            summary.append("省市县（\(store.litProvinceCount)省/\(store.litCityCount)市/\(store.litDistrictCount)县）")
+            if store.litProvinceCount > 0 || store.litCityCount > 0 || store.litDistrictCount > 0 {
+                restoredChina = true
+                summary.append("省市县（\(store.litProvinceCount)省/\(store.litCityCount)市/\(store.litDistrictCount)县）")
+            }
         }
-        if let data = readBackupStateBlob(key: "must_see"),
+        // 兜底：若旧版备份不含省市县快照或快照为空，但已有停留点，则增量根据停留点自动点亮省市县
+        if !restoredChina && !stays.isEmpty {
+            let staysSnap = stays
+            Task {
+                _ = await ChinaRegionsStore.shared.autoMatch(stays: staysSnap, includeDistricts: true)
+            }
+            summary.append("省市县（正在根据轨迹自动点亮）")
+        }
+        if let data = readBackupStateBlob(key: "must_see", from: targetDB),
            let mustSee = try? decoder.decode(MustSeeUserStore.BackupSnapshot.self, from: data) {
             MustSeeUserStore.shared.restoreFromBackup(mustSee)
             summary.append("此生必去记录")
         }
-        if let data = readBackupStateBlob(key: "blind_box"),
+        if let data = readBackupStateBlob(key: "blind_box", from: targetDB),
            let passes = try? decoder.decode([BoardingPass].self, from: data) {
             BlindBoxStore.shared.replaceAll(passes)
         }
-        if let data = readBackupStateBlob(key: "user_prefs"),
+        if let data = readBackupStateBlob(key: "user_prefs", from: targetDB),
            let prefs = try? decoder.decode(UserPrefsBackupPayload.self, from: data) {
             let ud = UserDefaults.standard
             if let v = prefs.profileName { ud.set(v, forKey: "wt16.profile.name") }
@@ -368,6 +404,237 @@ final class DataStore: ObservableObject {
             reloadAll()
             return (false, "替换本地数据库失败：\(error.localizedDescription)")
         }
+    }
+
+    /// Merge records from a backup SQLite into the current database without overwriting today's/existing data.
+    /// Automatically closes stale `departure == NULL` stays from the backup if newer local data exists.
+    func mergeBackup(from sourceURL: URL) -> (success: Bool, summary: String) {
+        let accessed = sourceURL.startAccessingSecurityScopedResource()
+        defer { if accessed { sourceURL.stopAccessingSecurityScopedResource() } }
+
+        let fm = FileManager.default
+        let tempURL = fm.temporaryDirectory.appendingPathComponent("waytrace16-merge-\(UUID().uuidString).sqlite")
+        defer {
+            try? fm.removeItem(at: tempURL)
+            try? fm.removeItem(atPath: tempURL.path + "-wal")
+            try? fm.removeItem(atPath: tempURL.path + "-shm")
+        }
+
+        do {
+            try fm.copyItem(at: sourceURL, to: tempURL)
+        } catch {
+            return (false, "无法读取所选备份文件：\(error.localizedDescription)")
+        }
+
+        var srcDB: OpaquePointer?
+        guard sqlite3_open_v2(tempURL.path, &srcDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let srcDB else {
+            if let srcDB { sqlite3_close(srcDB) }
+            return (false, "无法打开备份数据库文件。")
+        }
+        defer { sqlite3_close(srcDB) }
+        sqlite3_exec(srcDB, "PRAGMA journal_mode=DELETE;", nil, nil, nil)
+
+        // Validate schema
+        var hasSchema = false
+        var checkStmt: OpaquePointer?
+        if sqlite3_prepare_v2(srcDB, "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('stays','track_chunks','trips');", -1, &checkStmt, nil) == SQLITE_OK {
+            hasSchema = (sqlite3_step(checkStmt) == SQLITE_ROW)
+        }
+        sqlite3_finalize(checkStmt)
+        guard hasSchema else {
+            return (false, "文件不是有效的漫迹16 数据库备份（缺少主数据表）。")
+        }
+
+        // Earliest timestamp of existing local data (to close stale open stays imported from an older backup)
+        let existingChunkIDs = Set(chunks.map(\.id))
+        let existingStayIDs = Set(stays.map(\.id))
+        let existingTripIDs = Set(trips.map(\.id))
+        let existingZoneIDs = Set(privacyZones.map(\.id))
+        let existingRuleIDs = Set(placeRules.map(\.id))
+
+        let localEventStarts: [Date] = stays.map(\.arrival) + chunks.map(\.startDate)
+
+        // 1. Read & merge track_chunks
+        var addedChunks: [TrackChunk] = []
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(srcDB, "SELECT id, start_date, end_date, distance, point_count, min_lat, max_lat, min_lon, max_lon, mode_raw, trip_id, points_data FROM track_chunks;", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let idStr = columnText(stmt, 0), let id = UUID(uuidString: idStr), !existingChunkIDs.contains(id) else { continue }
+                let bytes = sqlite3_column_blob(stmt, 11)
+                let length = Int(sqlite3_column_bytes(stmt, 11))
+                let data = bytes.map { Data(bytes: $0, count: length) } ?? Data()
+                addedChunks.append(TrackChunk(
+                    id: id,
+                    startDate: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 1)),
+                    endDate: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 2)),
+                    distance: sqlite3_column_double(stmt, 3),
+                    pointCount: Int(sqlite3_column_int(stmt, 4)),
+                    minLatitude: sqlite3_column_double(stmt, 5),
+                    maxLatitude: sqlite3_column_double(stmt, 6),
+                    minLongitude: sqlite3_column_double(stmt, 7),
+                    maxLongitude: sqlite3_column_double(stmt, 8),
+                    modeRaw: columnText(stmt, 9) ?? MovementMode.unknown.rawValue,
+                    tripID: columnText(stmt, 10).flatMap(UUID.init),
+                    pointsData: data
+                ))
+            }
+        }
+        sqlite3_finalize(stmt)
+        if !addedChunks.isEmpty { insertChunksBatch(addedChunks) }
+
+        // 2. Read & merge stays (auto-close stale open stays from backup when newer local records exist)
+        // Ensure older backups lacking mood_raw column can be queried safely on the temp copy
+        sqlite3_exec(srcDB, "ALTER TABLE stays ADD COLUMN mood_raw TEXT;", nil, nil, nil)
+        var addedStays: [Stay] = []
+        var backupOpenIDs = Set<UUID>()
+        stmt = nil
+        let staySQL = "SELECT id, arrival, departure, latitude, longitude, sample_count, place_name, category_raw, street, city, region, country, country_code, is_landmark, tag_state_raw, custom_name, note, source_raw, time_zone_id, mood_raw FROM stays;"
+        if sqlite3_prepare_v2(srcDB, staySQL, -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let idStr = columnText(stmt, 0), let id = UUID(uuidString: idStr), !existingStayIDs.contains(id) else { continue }
+                let arrival = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 1))
+                let wasOpenInBackup = sqlite3_column_type(stmt, 2) == SQLITE_NULL
+                if wasOpenInBackup { backupOpenIDs.insert(id) }
+                var departure: Date? = wasOpenInBackup ? nil : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 2))
+                if departure == nil {
+                    // If local device already has any stay/chunk after this backup openStay, close it cleanly so it never pretends to be "现在"
+                    if let nextEvent = localEventStarts.filter({ $0 > arrival }).min() {
+                        departure = max(arrival.addingTimeInterval(300), nextEvent)
+                    } else if stays.contains(where: { $0.departure == nil }) {
+                        departure = arrival.addingTimeInterval(300)
+                    }
+                }
+                var stay = Stay(
+                    id: id,
+                    arrival: arrival,
+                    departure: departure,
+                    coordinate: CLLocationCoordinate2D(latitude: sqlite3_column_double(stmt, 3), longitude: sqlite3_column_double(stmt, 4)),
+                    sampleCount: Int(sqlite3_column_int(stmt, 5))
+                )
+                stay.placeName = columnText(stmt, 6)
+                stay.categoryRaw = columnText(stmt, 7)
+                stay.street = columnText(stmt, 8)
+                stay.city = columnText(stmt, 9)
+                stay.region = columnText(stmt, 10)
+                stay.country = columnText(stmt, 11)
+                stay.countryCode = columnText(stmt, 12)
+                stay.isLandmark = sqlite3_column_int(stmt, 13) != 0
+                stay.tagStateRaw = Int(sqlite3_column_int(stmt, 14))
+                stay.customName = columnText(stmt, 15)
+                stay.note = columnText(stmt, 16)
+                stay.sourceRaw = columnText(stmt, 17)
+                stay.timeZoneID = columnText(stmt, 18)
+                stay.moodRaw = columnText(stmt, 19)
+                addedStays.append(stay)
+            }
+        }
+        sqlite3_finalize(stmt)
+        if !addedStays.isEmpty { insertStaysBatch(addedStays) }
+
+        // 3. Read & merge trips
+        var addedTripsCount = 0
+        stmt = nil
+        if sqlite3_prepare_v2(srcDB, "SELECT id, title, start_date, end_date, notes, cover_emoji, activity_raw FROM trips;", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let idStr = columnText(stmt, 0), let id = UUID(uuidString: idStr), !existingTripIDs.contains(id) else { continue }
+                let endDate: Date? = sqlite3_column_type(stmt, 3) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
+                let trip = Trip(
+                    id: id,
+                    title: columnText(stmt, 1) ?? "未命名旅程",
+                    startDate: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 2)),
+                    endDate: endDate,
+                    notes: columnText(stmt, 4) ?? "",
+                    coverEmoji: columnText(stmt, 5) ?? "🧭",
+                    activityRaw: columnText(stmt, 6)
+                )
+                upsertTrip(trip)
+                addedTripsCount += 1
+            }
+        }
+        sqlite3_finalize(stmt)
+
+        // 4. Read & merge privacy_zones & place_rules
+        stmt = nil
+        if sqlite3_prepare_v2(srcDB, "SELECT id, name, latitude, longitude, radius FROM privacy_zones;", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let idStr = columnText(stmt, 0), let id = UUID(uuidString: idStr), !existingZoneIDs.contains(id) else { continue }
+                upsertPrivacyZone(PrivacyZone(
+                    id: id,
+                    name: columnText(stmt, 1) ?? "隐私区域",
+                    latitude: sqlite3_column_double(stmt, 2),
+                    longitude: sqlite3_column_double(stmt, 3),
+                    radius: sqlite3_column_double(stmt, 4)
+                ))
+            }
+        }
+        sqlite3_finalize(stmt)
+
+        stmt = nil
+        if sqlite3_prepare_v2(srcDB, "SELECT id, name, category_raw, latitude, longitude, is_active, radius, min_dwell_minutes FROM place_rules;", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let idStr = columnText(stmt, 0), let id = UUID(uuidString: idStr), !existingRuleIDs.contains(id) else { continue }
+                upsertPlaceRule(PlaceRule(
+                    id: id,
+                    name: columnText(stmt, 1) ?? "常用地点",
+                    categoryRaw: columnText(stmt, 2),
+                    latitude: sqlite3_column_double(stmt, 3),
+                    longitude: sqlite3_column_double(stmt, 4),
+                    isActive: sqlite3_column_int(stmt, 5) != 0,
+                    radius: sqlite3_column_double(stmt, 6),
+                    minDwellMinutes: Int(sqlite3_column_int(stmt, 7))
+                ))
+            }
+        }
+        sqlite3_finalize(stmt)
+
+        // 5. 用刚恢复的 PlaceRule / 常用地点，补全合并前本机刚记录但尚未命名的停留点
+        var retaggedLocal: [Stay] = []
+        for stay in stays where existingStayIDs.contains(stay.id) && stay.customName == nil {
+            var copy = stay
+            applyKnownName(to: &copy)
+            if copy.customName != nil || copy.categoryRaw != stay.categoryRaw {
+                retaggedLocal.append(copy)
+            }
+        }
+        if !retaggedLocal.isEmpty {
+            updateStaysBatch(retaggedLocal)
+        }
+
+        // 6. 若本机正在进行的停留点与备份中原本未结束的停留点属于同一地点，自动无缝接续为同一条停留
+        if let localOpen = stays.first(where: { $0.departure == nil && existingStayIDs.contains($0.id) }),
+           var backupOpen = stays.first(where: { backupOpenIDs.contains($0.id) }) {
+            let sameRule: Bool = {
+                if let r1 = placeRule(for: localOpen), let r2 = placeRule(for: backupOpen) {
+                    return r1.id == r2.id
+                }
+                return false
+            }()
+            let sameName = !localOpen.displayName.isEmpty && localOpen.displayName == backupOpen.displayName
+            let dist = localOpen.location.distance(from: backupOpen.location)
+            let gap = localOpen.arrival.timeIntervalSince(backupOpen.departure ?? backupOpen.arrival)
+            if (sameRule || sameName || dist <= 120) && abs(gap) <= 15 * 60 {
+                let closedAt = backupOpen.departure ?? localOpen.arrival
+                backupOpen.arrival = min(backupOpen.arrival, localOpen.arrival)
+                backupOpen.departure = nil
+                upsertStay(backupOpen)
+                deleteStay(id: localOpen.id)
+                // 顺便清理夹在两段同一地点之间的极短（<100m）开机漂移轨迹
+                let jitterChunks = chunks.filter {
+                    existingChunkIDs.contains($0.id) &&
+                    $0.distance < 100 &&
+                    $0.startDate >= closedAt.addingTimeInterval(-120) &&
+                    $0.endDate <= localOpen.arrival.addingTimeInterval(180)
+                }
+                for c in jitterChunks {
+                    deleteChunk(id: c.id)
+                }
+            }
+        }
+
+        // 7. 同步恢复/合并辅助状态（省市县、签证、出入境章、此生必去、个人资料等）
+        let extras = restoreAuxiliaryStateFromDB(from: srcDB, merge: true)
+        let extraText = extras.isEmpty ? "" : "，并恢复了 \(extras.joined(separator: "、"))"
+        return (true, "合并恢复完成：保留了本机已有记录，新增 \(addedChunks.count) 段轨迹、\(addedStays.count) 个地点、\(addedTripsCount) 段旅程\(extraText)。")
     }
 
     // MARK: - TrackChunk CRUD
@@ -626,16 +893,104 @@ final class DataStore: ObservableObject {
         privacyZones.contains { $0.contains(coord) }
     }
 
+    // MARK: - PlaceRule CRUD
+
+    func upsertPlaceRule(_ rule: PlaceRule) {
+        guard let db else { return }
+        let sql = "INSERT OR REPLACE INTO place_rules (id, name, category_raw, latitude, longitude, is_active, radius, min_dwell_minutes) VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, rule.id.uuidString)
+        bindText(stmt, 2, rule.name)
+        bindOptionalText(stmt, 3, rule.categoryRaw)
+        sqlite3_bind_double(stmt, 4, rule.latitude)
+        sqlite3_bind_double(stmt, 5, rule.longitude)
+        sqlite3_bind_int(stmt, 6, rule.isActive ? 1 : 0)
+        sqlite3_bind_double(stmt, 7, rule.radius)
+        sqlite3_bind_int(stmt, 8, Int32(rule.minDwellMinutes))
+        sqlite3_step(stmt)
+
+        if let idx = placeRules.firstIndex(where: { $0.id == rule.id }) {
+            placeRules[idx] = rule
+        } else {
+            placeRules.append(rule)
+        }
+        deduplicatePlaceRules(preferring: rule.id)
+    }
+
+    func deletePlaceRule(id: UUID) {
+        guard let db else { return }
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "DELETE FROM place_rules WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK {
+            bindText(stmt, 1, id.uuidString)
+            sqlite3_step(stmt)
+        }
+        sqlite3_finalize(stmt)
+        placeRules.removeAll { $0.id == id }
+    }
+
+    func placeRule(for stay: Stay) -> PlaceRule? {
+        placeRules
+            .filter { $0.location.distance(from: stay.location) <= $0.radius }
+            .min { $0.location.distance(from: stay.location) < $1.location.distance(from: stay.location) }
+    }
+
+    func activePlaceRule(containing location: CLLocation) -> PlaceRule? {
+        placeRules
+            .filter { $0.isActive && $0.location.distance(from: location) <= $0.radius }
+            .min { $0.location.distance(from: location) < $1.location.distance(from: location) }
+    }
+
+    func inactivePlaceRule(containing location: CLLocation) -> PlaceRule? {
+        placeRules
+            .filter { !$0.isActive && $0.location.distance(from: location) <= $0.radius }
+            .min { $0.location.distance(from: location) < $1.location.distance(from: location) }
+    }
+
+    func visitCount(near coordinate: CLLocationCoordinate2D, radius: CLLocationDistance) -> Int {
+        let lat0 = coordinate.latitude
+        let lon0 = coordinate.longitude
+        let latDeg = radius / 111_000.0
+        let lonDeg = latDeg / max(0.2, cos(lat0 * .pi / 180.0))
+        let rad = Double.pi / 180.0
+        let cosLat0 = cos(lat0 * rad)
+        var count = 0
+        for stay in stays {
+            if abs(stay.latitude - lat0) > latDeg || abs(stay.longitude - lon0) > lonDeg { continue }
+            let dLat = (stay.latitude - lat0) * rad
+            let dLon = (stay.longitude - lon0) * rad
+            let a = sin(dLat * 0.5)
+            let b = sin(dLon * 0.5)
+            let h = a * a + cosLat0 * cos(stay.latitude * rad) * b * b
+            if 12_742_000.0 * asin(min(1.0, sqrt(h))) <= radius {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    func historicalDriftPoints(around coordinate: CLLocationCoordinate2D, searchRadius: CLLocationDistance = 600) -> [CLLocationCoordinate2D] {
+        let center = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        var coords: [CLLocationCoordinate2D] = []
+        for stay in stays where stay.location.distance(from: center) <= searchRadius {
+            coords.append(stay.coordinate)
+        }
+        return coords
+    }
+
     func deleteAllData() {
         execute("DELETE FROM track_chunks;")
         execute("DELETE FROM stays;")
         execute("DELETE FROM trips;")
         execute("DELETE FROM privacy_zones;")
+        execute("DELETE FROM place_rules;")
         DeletedPhotoVisits.clear()
         chunks = []
         stays = []
         trips = []
         privacyZones = []
+        placeRules = []
     }
 
     // MARK: - Queries
@@ -670,10 +1025,29 @@ final class DataStore: ObservableObject {
     }
 
     func applyKnownName(to stay: inout Stay) {
-        let radius: CLLocationDistance = 150
-        let named = stays.filter { $0.customName != nil }
+        if let rule = activePlaceRule(containing: stay.location) {
+            stay.customName = rule.name
+            if let raw = rule.categoryRaw {
+                stay.categoryRaw = raw
+                stay.isLandmark = (raw == "sight")
+            }
+            return
+        }
+        if inactivePlaceRule(containing: stay.location) != nil {
+            return
+        }
+        // 兜底匹配未配置 PlaceRule 的历史自定义地点时，跳过已受 PlaceRule 管辖的地点，
+        // 避免把某个已将活跃半径调小（如 40m）的地点在 100m 外又错误吸附回来。
+        let fallbackRadius: CLLocationDistance = 80
+        let named = stays.filter { candidate in
+            guard candidate.customName != nil else { return false }
+            return !placeRules.contains { rule in
+                rule.location.distance(from: candidate.location) <= max(rule.radius, 80)
+                    || rule.name == candidate.customName
+            }
+        }
         if let match = named.min(by: { $0.location.distance(from: stay.location) < $1.location.distance(from: stay.location) }),
-           match.location.distance(from: stay.location) <= radius {
+           match.location.distance(from: stay.location) <= fallbackRadius {
             stay.customName = match.customName
             if let raw = match.categoryRaw, PlaceCategory.chosenRawValues.contains(raw) {
                 stay.categoryRaw = raw
@@ -681,14 +1055,14 @@ final class DataStore: ObservableObject {
         }
     }
 
-    func renameNearby(_ stay: Stay, to name: String?, categoryRaw: String?, note: String? = nil) {
+    func renameNearby(_ stay: Stay, to name: String?, categoryRaw: String?, updateCategory: Bool = true, note: String? = nil) {
         let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let trimmedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        let radius: CLLocationDistance = 150
+        let radius: CLLocationDistance = placeRule(for: stay)?.radius ?? 80
         var changed: [Stay] = []
         for var other in stays where other.location.distance(from: stay.location) <= radius {
             other.customName = trimmed
-            if let categoryRaw {
+            if updateCategory {
                 other.categoryRaw = categoryRaw
                 other.isLandmark = (categoryRaw == "sight")
             }
@@ -698,6 +1072,157 @@ final class DataStore: ObservableObject {
             changed.append(other)
         }
         updateStaysBatch(changed)
+        if var existingRule = placeRule(for: stay) {
+            if let trimmed {
+                existingRule.name = trimmed
+            } else if let fallback = stay.placeName ?? stay.street ?? stay.city {
+                existingRule.name = fallback
+            }
+            if updateCategory {
+                existingRule.categoryRaw = categoryRaw
+            }
+            upsertPlaceRule(existingRule)
+        }
+    }
+
+    /// 忽略/重置地点：移除该地点的自定义名称、自定义类型与 PlaceRule，恢复为当初自动识别的初始数据
+    func resetPlaceToOriginal(_ stay: Stay, ruleID: UUID? = nil) {
+        let matchedRule = ruleID.flatMap { id in placeRules.first(where: { $0.id == id }) } ?? placeRule(for: stay)
+        let center = matchedRule?.location ?? stay.location
+        let radius = max(matchedRule?.radius ?? 80, 80)
+
+        // 删除该位置关联的所有 PlaceRule
+        let rulesToDelete = placeRules.filter { rule in
+            rule.id == ruleID || rule.id == matchedRule?.id || rule.location.distance(from: center) <= radius
+        }
+        for rule in rulesToDelete {
+            deletePlaceRule(id: rule.id)
+        }
+
+        // 清除范围内所有停留记录的自定义名称与自定义类型，恢复当初识别的 placeName / street / city
+        var changed: [Stay] = []
+        for var other in stays where other.location.distance(from: center) <= radius {
+            let needsReset = other.customName != nil || other.categoryRaw != nil || other.isLandmark
+            guard needsReset else { continue }
+            other.customName = nil
+            other.categoryRaw = nil
+            other.isLandmark = false
+            changed.append(other)
+        }
+        updateStaysBatch(changed)
+    }
+
+    struct MergePlaceTarget: Identifiable, Hashable, Sendable {
+        let id: String
+        let name: String
+        let categoryRaw: String?
+        let latitude: Double
+        let longitude: Double
+        let ruleID: UUID?
+        let radius: CLLocationDistance
+        let visitCount: Int
+        let distanceMeters: Double
+
+        var coordinate: CLLocationCoordinate2D {
+            CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+        }
+    }
+
+    /// 自动去重并合并完全相同的地点规则（同名且范围重叠/相邻）
+    func deduplicatePlaceRules(preferring preferredID: UUID? = nil) {
+        guard placeRules.count > 1 else { return }
+        var visited = Set<UUID>()
+        var toDelete = Set<UUID>()
+        var updatedSurvivors: [PlaceRule] = []
+
+        for rule in placeRules {
+            if visited.contains(rule.id) { continue }
+            let normName = rule.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let group = placeRules.filter { other in
+                if visited.contains(other.id) { return false }
+                let otherName = other.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !normName.isEmpty && normName == otherName else { return false }
+                let dist = rule.location.distance(from: other.location)
+                return dist <= max(rule.radius, other.radius, 120)
+            }
+            for item in group { visited.insert(item.id) }
+            guard group.count > 1 else { continue }
+
+            var survivor: PlaceRule
+            if let preferredID, let pref = group.first(where: { $0.id == preferredID }) {
+                survivor = pref
+            } else {
+                survivor = group.max { a, b in
+                    let scoreA = (a.isActive ? 4 : 0) + (a.categoryRaw != nil ? 2 : 0) + (Int(a.radius) != 150 ? 1 : 0)
+                    let scoreB = (b.isActive ? 4 : 0) + (b.categoryRaw != nil ? 2 : 0) + (Int(b.radius) != 150 ? 1 : 0)
+                    return scoreA < scoreB
+                } ?? group[0]
+            }
+            if survivor.categoryRaw == nil, let cat = group.first(where: { $0.categoryRaw != nil })?.categoryRaw {
+                survivor.categoryRaw = cat
+                updatedSurvivors.append(survivor)
+            }
+            for item in group where item.id != survivor.id {
+                toDelete.insert(item.id)
+            }
+        }
+
+        guard !toDelete.isEmpty else { return }
+        for id in toDelete {
+            deletePlaceRule(id: id)
+        }
+        for survivor in updatedSurvivors {
+            writePlaceRuleDirect(survivor)
+        }
+    }
+
+    private func writePlaceRuleDirect(_ rule: PlaceRule) {
+        guard let db else { return }
+        let sql = "INSERT OR REPLACE INTO place_rules (id, name, category_raw, latitude, longitude, is_active, radius, min_dwell_minutes) VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, rule.id.uuidString)
+        bindText(stmt, 2, rule.name)
+        bindOptionalText(stmt, 3, rule.categoryRaw)
+        sqlite3_bind_double(stmt, 4, rule.latitude)
+        sqlite3_bind_double(stmt, 5, rule.longitude)
+        sqlite3_bind_int(stmt, 6, rule.isActive ? 1 : 0)
+        sqlite3_bind_double(stmt, 7, rule.radius)
+        sqlite3_bind_int(stmt, 8, Int32(rule.minDwellMinutes))
+        sqlite3_step(stmt)
+        if let idx = placeRules.firstIndex(where: { $0.id == rule.id }) {
+            placeRules[idx] = rule
+        }
+    }
+
+    /// 手动将来源地点的规则与所有历史到访记录合并到目标地点
+    func mergePlace(from sourceStay: Stay, sourceRuleID: UUID?, into target: MergePlaceTarget) {
+        let sourceRule = sourceRuleID.flatMap { id in placeRules.first(where: { $0.id == id }) } ?? placeRule(for: sourceStay)
+        let sourceCenter = sourceRule?.location ?? sourceStay.location
+        let sourceRadius = max(sourceRule?.radius ?? 80, 80)
+
+        let rulesToRemove = placeRules.filter { rule in
+            guard rule.id != target.ruleID else { return false }
+            return rule.id == sourceRuleID || rule.id == sourceRule?.id || rule.location.distance(from: sourceCenter) <= 35
+        }
+        for rule in rulesToRemove {
+            deletePlaceRule(id: rule.id)
+        }
+
+        var changed: [Stay] = []
+        for var other in stays where other.id == sourceStay.id || other.location.distance(from: sourceCenter) <= sourceRadius {
+            other.customName = target.name
+            other.latitude = target.latitude
+            other.longitude = target.longitude
+            if let cat = target.categoryRaw {
+                other.categoryRaw = cat
+                other.isLandmark = (cat == "sight")
+            }
+            changed.append(other)
+        }
+        updateStaysBatch(changed)
+        deduplicatePlaceRules(preferring: target.ruleID)
     }
 
     // MARK: - SQLite Helpers
@@ -707,8 +1232,8 @@ final class DataStore: ObservableObject {
         INSERT OR REPLACE INTO stays
         (id, arrival, departure, latitude, longitude, sample_count, place_name, category_raw,
          street, city, region, country, country_code, is_landmark, tag_state_raw,
-         custom_name, note, source_raw, time_zone_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+         custom_name, note, source_raw, time_zone_id, mood_raw)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
@@ -737,6 +1262,7 @@ final class DataStore: ObservableObject {
         bindOptionalText(stmt, 17, stay.note)
         bindOptionalText(stmt, 18, stay.sourceRaw)
         bindOptionalText(stmt, 19, stay.timeZoneID)
+        bindOptionalText(stmt, 20, stay.moodRaw)
         sqlite3_step(stmt)
     }
 
@@ -789,7 +1315,7 @@ final class DataStore: ObservableObject {
         let sql = """
         SELECT id, arrival, departure, latitude, longitude, sample_count, place_name, category_raw,
                street, city, region, country, country_code, is_landmark, tag_state_raw,
-               custom_name, note, source_raw, time_zone_id
+               custom_name, note, source_raw, time_zone_id, mood_raw
         FROM stays ORDER BY arrival DESC;
         """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
@@ -823,6 +1349,7 @@ final class DataStore: ObservableObject {
             stay.note = columnText(stmt, 16)
             stay.sourceRaw = columnText(stmt, 17)
             stay.timeZoneID = columnText(stmt, 18)
+            stay.moodRaw = columnText(stmt, 19)
             result.append(stay)
         }
         return result
@@ -862,6 +1389,27 @@ final class DataStore: ObservableObject {
             let lon = sqlite3_column_double(stmt, 3)
             let radius = sqlite3_column_double(stmt, 4)
             result.append(PrivacyZone(id: id, name: name, latitude: lat, longitude: lon, radius: radius))
+        }
+        return result
+    }
+
+    private func fetchAllPlaceRulesFromDB() -> [PlaceRule] {
+        guard let db else { return [] }
+        var result: [PlaceRule] = []
+        var stmt: OpaquePointer?
+        let sql = "SELECT id, name, category_raw, latitude, longitude, is_active, radius, min_dwell_minutes FROM place_rules;"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let idStr = columnText(stmt, 0), let id = UUID(uuidString: idStr) else { continue }
+            let name = columnText(stmt, 1) ?? "常用地点"
+            let catRaw = columnText(stmt, 2)
+            let lat = sqlite3_column_double(stmt, 3)
+            let lon = sqlite3_column_double(stmt, 4)
+            let isActive = sqlite3_column_int(stmt, 5) != 0
+            let radius = sqlite3_column_double(stmt, 6)
+            let minDwell = Int(sqlite3_column_int(stmt, 7))
+            result.append(PlaceRule(id: id, name: name, categoryRaw: catRaw, latitude: lat, longitude: lon, isActive: isActive, radius: radius, minDwellMinutes: minDwell))
         }
         return result
     }

@@ -5,7 +5,7 @@ SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 REPO_ROOT="$( cd "$SCRIPT_DIR/.." && pwd )"
 BUNDLE_ID="${BUNDLE_ID:-com.waytrace.ios16}"
 APP_NAME="${APP_NAME:-漫迹16}"
-APP_VERSION="${APP_VERSION:-1.1.0}"
+APP_VERSION="${APP_VERSION:-1.2.20}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(date +%y%m%d%H%M)}"
 IPA_NAME="${IPA_NAME:-Waytrace-iOS16-TrollStore.ipa}"
 OUTPUT_IPA="$SCRIPT_DIR/$IPA_NAME"
@@ -72,12 +72,11 @@ if [ "${#SWIFT_FILES[@]}" -eq 0 ]; then
 fi
 
 echo "📦 正在编译 ${#SWIFT_FILES[@]} 个 Swift 源文件 (arm64-apple-ios16.0, Release)..."
-xcrun swiftc \
+xcrun --sdk iphoneos swiftc \
     -O \
     -swift-version 5 \
     -target arm64-apple-ios16.0 \
     -sdk "$SDK_PATH" \
-    -Xcc -isysroot -Xcc "$SDK_PATH" \
     -parse-as-library \
     -module-name Waytrace16 \
     -lsqlite3 \

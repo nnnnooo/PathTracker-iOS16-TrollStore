@@ -869,6 +869,7 @@ struct PassportSummary: Sendable {
     let homeCountryName: String?
     let since: Date?
     let passportStamps: [PassportStamp]          // Interleaved entry + exit stamps (oldest first)
+    let rawAutoBorderStamps: [PassportStamp]     // Auto-detected stamps before user overrides
     let visitedCountries: Set<String>
     let countrySummaries: [PassportCountrySummary]
     let continentsVisited: Int
@@ -1033,6 +1034,8 @@ enum PassportEngine {
             ))
         }
 
+        // Keep raw auto-detected stamps so editor can list & individually restore deleted ones
+        let rawAutoBorderStamps = passportStamps
         // Apply user border-crossing overrides (delete / edit auto stamps, add manual stamps)
         passportStamps = BorderStampOverrides.apply(to: passportStamps)
 
@@ -1242,6 +1245,7 @@ enum PassportEngine {
             homeCountryName: homeName,
             since: since,
             passportStamps: passportStamps,
+            rawAutoBorderStamps: rawAutoBorderStamps,
             visitedCountries: visitedCountries,
             countrySummaries: countrySummaries,
             continentsVisited: continentsVisited,
