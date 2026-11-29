@@ -267,6 +267,8 @@ struct WorldView: View {
                 PassportView(initialScope: .cities)
             } label: {
                 MetricTile(title: "城市", value: "\(hasComputedOnce ? cityCount : cachedSummary.cityCount)", symbol: "building.2.fill", tint: .indigo, showsChevron: true)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         } bottomLeft: {
@@ -274,6 +276,8 @@ struct WorldView: View {
                 PlacesManagementView()
             } label: {
                 MetricTile(title: "地点", value: "\(hasComputedOnce ? uniquePlaceCount : (cachedSummary.placeCount ?? cachedSummary.landmarkCount))", symbol: "mappin.and.ellipse", tint: .orange, showsChevron: true)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         } bottomRight: {
