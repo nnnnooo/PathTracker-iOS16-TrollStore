@@ -25,6 +25,16 @@ private struct CancelZoneKey: PreferenceKey {
     static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
 }
 
+// MARK: - SwiftUI ⇄ UIKit 桥接
+
+/// 让 SwiftUI 侧（摇杆拖动按钮）可以直接操作地图上的拖动流程。
+/// 用 class 而不是 struct，保证取消区等实时值不会因为视图重建而滞后一拍。
+final class DayMapBridge: ObservableObject {
+    weak var coordinator: EditableDayTrackMapView.Coordinator?
+    /// 取消区（全局屏幕坐标，已外扩 10pt 容错）
+    var cancelZone: CGRect = .zero
+}
+
 // MARK: - 全屏每日地图（浏览 + 编辑）
 
 struct FullScreenDayMapView: View {
@@ -41,18 +51,25 @@ struct FullScreenDayMapView: View {
     private let items: [EditablePointItem]
     private let maxSpeedKmh: Double
 
+    @StateObject private var bridge = DayMapBridge()
+
     @State private var isEditing = false
+    @State private var showBrowseDots = false
     @State private var selectedIndex: Int?
     @State private var focusToken = 0
     @State private var resetToken = 0
     @State private var dragMode = false
     @State private var isDragging = false
     @State private var isOverCancel = false
-    @State private var cancelZone: CGRect = .zero
+    @State private var cancelZoneGlobalFrame: CGRect = .zero
     @State private var undoStack: [[TrackChunk]] = []
     @State private var multiSelect = false
     @State private var markedForDeletion = Set<Int>()
     @State private var listExpanded = true
+
+    // 摇杆拖动（按住按钮滑动，手指不遮挡地图点位）
+    @State private var joystickActive = false
+    @State private var joystickMoved = false
 
     init(
         date: Date,
@@ -139,6 +156,9 @@ struct FullScreenDayMapView: View {
         return idx + 1
     }
 
+    /// 浏览态默认只看轨迹线；进入编辑自动显示原始落点
+    private var showsDots: Bool { isEditing || showBrowseDots }
+
     // MARK: Body
 
     var body: some View {
@@ -173,10 +193,13 @@ struct FullScreenDayMapView: View {
             selectedIndex: isEditing ? selectedIndex : nil,
             focusToken: focusToken,
             resetToken: resetToken,
+            isEditable: isEditing,
+            showsDots: showsDots,
             dragModeEnabled: isEditing && dragMode,
-            cancelZone: cancelZone,
+            bridge: bridge,
             showsUserLocation: currentLocation != nil,
             onSelect: { index in
+                // 浏览模式严格只读
                 guard isEditing else { return }
                 selectedIndex = index
                 Haptics.selection()
@@ -188,12 +211,21 @@ struct FullScreenDayMapView: View {
                 Haptics.medium()
             },
             onDragMoved: { _, overCancel in
-                if isOverCancel != overCancel { isOverCancel = overCancel }
+                guard overCancel != isOverCancel else { return }
+                isOverCancel = overCancel
+                if overCancel {
+                    Haptics.warning()
+                } else {
+                    Haptics.light()
+                }
             },
             onDragEnded: { index, coordinate, cancelled in
                 isDragging = false
                 isOverCancel = false
+                joystickActive = false
+                joystickMoved = false
                 guard !cancelled else {
+                    // 松手落在取消区：直接还原，不写库、不压撤销栈
                     Haptics.light()
                     return
                 }
@@ -206,31 +238,21 @@ struct FullScreenDayMapView: View {
     // MARK: 右上按钮
 
     private var rightButtons: some View {
-        VStack(alignment: .trailing, spacing: 9) {
+        VStack(alignment: .trailing, spacing: isEditing ? 12 : 9) {
             if isEditing {
-                if !undoStack.isEmpty {
-                    circleButton("arrow.uturn.backward", label: "撤销") { undo() }
-                }
                 circleButton("checkmark", label: "完成", tint: .accentColor) { finishEditing() }
+                // 撤销始终占位，栈空时置灰，避免按钮消失后误触「完成」
+                circleButton("arrow.uturn.backward", label: "撤销", enabled: !undoStack.isEmpty) { undo() }
             } else {
                 if !items.isEmpty {
-                    HStack(spacing: 6) {
-                        Image(systemName: "pencil")
-                            .font(.caption.weight(.bold))
-                        Text("编辑")
-                            .font(.footnote.weight(.semibold))
-                    }
-                    .foregroundColor(.primary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .contentShape(Capsule())
-                    .onTapGesture {
-                        Haptics.selection()
-                        startEditing()
-                    }
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityLabel("编辑轨迹点")
+                    circleButton("pencil", label: "编辑轨迹点") { startEditing() }
+                }
+                circleButton(
+                    showBrowseDots ? "circle.hexagongrid.fill" : "circle.hexagongrid",
+                    label: showBrowseDots ? "隐藏原始落点" : "显示原始落点",
+                    tint: showBrowseDots ? Color.accentColor : Color.primary
+                ) {
+                    showBrowseDots.toggle()
                 }
                 circleButton("viewfinder", label: "复位全景") { resetToken += 1 }
                 circleButton("xmark", label: "关闭") { onClose() }
@@ -238,7 +260,13 @@ struct FullScreenDayMapView: View {
         }
     }
 
-    private func circleButton(_ symbol: String, label: String, tint: Color = .primary, action: @escaping () -> Void) -> some View {
+    private func circleButton(
+        _ symbol: String,
+        label: String,
+        tint: Color = .primary,
+        enabled: Bool = true,
+        action: @escaping () -> Void
+    ) -> some View {
         Button {
             Haptics.selection()
             action()
@@ -249,53 +277,58 @@ struct FullScreenDayMapView: View {
                 .frame(width: 38, height: 38)
                 .background(.ultraThinMaterial, in: Circle())
         }
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.35)
         .accessibilityLabel(label)
     }
 
     // MARK: 左下角 HUD
 
+    private var stayLine: Text {
+        Text("停留点 ").font(.caption).foregroundColor(.secondary) +
+        Text("\(stays.count)").font(.caption.weight(.bold).monospacedDigit()).foregroundColor(.accentColor) +
+        Text(" 个").font(.caption).foregroundColor(.secondary)
+    }
+
+    private var pointsLine: Text {
+        Text(isToday ? "今日已记录 " : "当日已记录 ").font(.caption).foregroundColor(.secondary) +
+        Text("\(totalPoints)")
+            .font(.system(.subheadline, design: .rounded).weight(.bold).monospacedDigit())
+            .foregroundColor(.accentColor) +
+        Text(" 个轨迹点").font(.caption).foregroundColor(.secondary)
+    }
+
+    private var distanceLine: Text {
+        Text("总距离 ").font(.caption).foregroundColor(.secondary) +
+        Text(distanceText)
+            .font(.system(.subheadline, design: .rounded).weight(.bold).monospacedDigit())
+            .foregroundColor(.accentColor)
+    }
+
+    private var speedLine: Text {
+        Text("均速 ").font(.caption2).foregroundColor(.secondary) +
+        Text(String(format: "%.1f", averageKmh)).font(.caption.weight(.semibold).monospacedDigit()).foregroundColor(.primary) +
+        Text(" km/h · 最高 ").font(.caption2).foregroundColor(.secondary) +
+        Text(String(format: "%.1f", maxSpeedKmh)).font(.caption.weight(.semibold).monospacedDigit()).foregroundColor(.primary) +
+        Text(" km/h").font(.caption2).foregroundColor(.secondary)
+    }
+
     private var hud: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 5) {
                 Image(systemName: "mappin.circle.fill")
                     .font(.caption)
-                    .foregroundColor(.red)
-                Text("停留点 \(stays.count) 个")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.primary)
+                    .foregroundColor(.accentColor)
+                stayLine
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(.ultraThinMaterial, in: Capsule())
 
             VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(isToday ? "今日已记录" : "当日已记录")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Text("\(totalPoints)")
-                        .font(.system(.title3, design: .rounded).weight(.heavy))
-                        .foregroundColor(.red)
-                        .monospacedDigit()
-                    Text("个轨迹点")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text("总距离")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Text(distanceText)
-                        .font(.system(.subheadline, design: .rounded).weight(.heavy))
-                        .foregroundColor(.red)
-                        .monospacedDigit()
-                }
-                Text("平均速度 \(String(format: "%.1f", averageKmh)) km/h，最高速度 \(String(format: "%.1f", maxSpeedKmh)) km/h")
-                    .font(.caption2)
-                    .monospacedDigit()
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                pointsLine
+                distanceLine
+                speedLine
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
@@ -309,10 +342,14 @@ struct FullScreenDayMapView: View {
     private func editingBottom(geo: GeometryProxy) -> some View {
         VStack(spacing: 10) {
             ZStack {
+                // 导航卡片始终挂在层级里（拖动时只是隐藏），
+                // 否则「按住拖动点位」按钮被移出视图会直接中断手势。
+                pointNavCard
+                    .opacity(isDragging ? 0 : 1)
+
                 if isDragging {
                     dragCancelCard
-                } else {
-                    pointNavCard
+                        .transition(.opacity)
                 }
             }
             .background(
@@ -330,7 +367,11 @@ struct FullScreenDayMapView: View {
         .padding(.horizontal, 12)
         .padding(.bottom, 10)
         .onPreferenceChange(CancelZoneKey.self) { newValue in
-            if newValue != cancelZone { cancelZone = newValue }
+            let expanded = newValue.insetBy(dx: -10, dy: -10)
+            if expanded != cancelZoneGlobalFrame {
+                cancelZoneGlobalFrame = expanded
+            }
+            bridge.cancelZone = expanded
         }
     }
 
@@ -363,22 +404,7 @@ struct FullScreenDayMapView: View {
             }
 
             HStack(spacing: 10) {
-                Button {
-                    Haptics.selection()
-                    dragMode.toggle()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: dragMode ? "hand.draw.fill" : "hand.draw")
-                        Text(dragMode ? "拖动已开启" : "长按拖动点位")
-                    }
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(dragMode ? Color.white : Color.primary)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
-                    .background(dragMode ? Color.orange : Color(UIColor.tertiarySystemFill), in: Capsule())
-                }
-                .disabled(selectedIndex == nil)
-                .opacity(selectedIndex == nil ? 0.45 : 1)
+                dragPill
 
                 Spacer(minLength: 0)
 
@@ -394,6 +420,56 @@ struct FullScreenDayMapView: View {
         .padding(12)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 3)
+    }
+
+    /// 双模式拖动入口：
+    /// - 按住后滑动 → 摇杆微调（手指停在按钮上，不遮挡地图点位）
+    /// - 轻点 → 切换「地图直接拖动」模式
+    private var dragPill: some View {
+        HStack(spacing: 5) {
+            Image(systemName: dragMode ? "hand.draw.fill" : "hand.draw")
+            Text(dragMode ? "直接拖动已开启" : "按住拖动点位")
+        }
+        .font(.caption.weight(.semibold))
+        .foregroundColor(dragMode ? Color.white : Color.primary)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 7)
+        .background(dragMode ? Color.orange : Color(UIColor.tertiarySystemFill), in: Capsule())
+        .contentShape(Capsule())
+        .gesture(joystickGesture)
+        .allowsHitTesting(selectedIndex != nil)
+        .opacity(selectedIndex == nil ? 0.45 : 1)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(dragMode ? "关闭直接拖动，改回按住微调" : "按住滑动微调点位，轻点开启地图直接拖动")
+    }
+
+    private var joystickGesture: some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .global)
+            .onChanged { value in
+                guard isEditing, let index = selectedIndex else { return }
+                let distance = hypot(value.translation.width, value.translation.height)
+                if !joystickActive {
+                    guard distance > 5 else { return }
+                    joystickActive = true
+                    joystickMoved = false
+                    bridge.coordinator?.beginJoystickDrag(globalIndex: index, startGlobal: value.startLocation)
+                }
+                if distance > 5, !joystickMoved { joystickMoved = true }
+                bridge.coordinator?.updateJoystickDrag(global: value.location)
+            }
+            .onEnded { value in
+                let wasActive = joystickActive
+                let moved = joystickMoved || hypot(value.translation.width, value.translation.height) > 5
+                joystickActive = false
+                joystickMoved = false
+                if wasActive || moved {
+                    bridge.coordinator?.endJoystickDrag()
+                } else {
+                    // 轻点：切换地图直接拖动
+                    Haptics.selection()
+                    dragMode.toggle()
+                }
+            }
     }
 
     private var dragCancelCard: some View {
@@ -596,6 +672,8 @@ struct FullScreenDayMapView: View {
         markedForDeletion.removeAll()
         selectedIndex = nil
         listExpanded = true
+        isDragging = false
+        isOverCancel = false
     }
 
     private func finishEditing() {
@@ -607,6 +685,8 @@ struct FullScreenDayMapView: View {
         undoStack.removeAll()
         isDragging = false
         isOverCancel = false
+        joystickActive = false
+        joystickMoved = false
     }
 
     private func pushUndo() {
@@ -767,18 +847,21 @@ final class DayTrackOverlayRenderer: MKOverlayRenderer {
             context.strokePath()
         }
 
-        let radius = max(0.5, 2.4 / zoomScale)
-        let cullRect = mapRect.insetBy(dx: -radius * 2, dy: -radius * 2)
+        // 原始落点：屏幕视觉半径固定 3.8pt，实心圆 + 白色描边，缩放后依然清晰
+        guard !track.dots.isEmpty else { return }
+        let radius = 3.8 / zoomScale
+        let cullRect = mapRect.insetBy(dx: -radius * 3, dy: -radius * 3)
+        let borderWidth = 1.3 / zoomScale
         for (index, coord) in track.dots.enumerated() {
             let mapPoint = MKMapPoint(coord)
             guard cullRect.contains(mapPoint) else { continue }
             let point = self.point(for: mapPoint)
             let color = index < track.dotColors.count ? track.dotColors[index] : UIColor.systemGray
             let rect = CGRect(x: point.x - radius, y: point.y - radius, width: radius * 2, height: radius * 2)
-            context.setFillColor(UIColor.white.cgColor)
+            context.setFillColor(color.cgColor)
             context.fillEllipse(in: rect)
-            context.setStrokeColor(color.withAlphaComponent(0.95).cgColor)
-            context.setLineWidth(max(0.3, 1.0 / zoomScale))
+            context.setStrokeColor(UIColor.white.cgColor)
+            context.setLineWidth(borderWidth)
             context.strokeEllipse(in: rect)
         }
     }
@@ -856,8 +939,12 @@ struct EditableDayTrackMapView: UIViewRepresentable {
     let selectedIndex: Int?
     let focusToken: Int
     let resetToken: Int
+    /// 浏览模式为 false 时，地图上任何选中/拖动交互都会被拒绝
+    let isEditable: Bool
+    /// 是否绘制原始落点
+    let showsDots: Bool
     let dragModeEnabled: Bool
-    let cancelZone: CGRect
+    let bridge: DayMapBridge
     let showsUserLocation: Bool
     let onSelect: (Int) -> Void
     let onDragBegan: (Int) -> Void
@@ -895,6 +982,8 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         map.addGestureRecognizer(pan)
 
         context.coordinator.mapView = map
+        context.coordinator.bridge = bridge
+        bridge.coordinator = context.coordinator
         return map
     }
 
@@ -902,13 +991,15 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         let coordinator = context.coordinator
         coordinator.parent = self
         coordinator.mapView = map
+        coordinator.bridge = bridge
+        bridge.coordinator = coordinator
 
         if map.showsUserLocation != showsUserLocation {
             map.showsUserLocation = showsUserLocation
         }
 
         if coordinator.draggingIndex == nil {
-            let shouldScroll = !dragModeEnabled
+            let shouldScroll = !(isEditable && dragModeEnabled)
             if map.isScrollEnabled != shouldScroll {
                 map.isScrollEnabled = shouldScroll
             }
@@ -917,7 +1008,13 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         let signature = currentSignature()
         if coordinator.lastBuildSignature != signature {
             coordinator.lastBuildSignature = signature
-            coordinator.rebuildBase(map: map, chunks: chunks, stays: stays, pendingPoints: pendingPoints)
+            coordinator.rebuildBase(
+                map: map,
+                chunks: chunks,
+                stays: stays,
+                pendingPoints: pendingPoints,
+                showsDots: showsDots
+            )
         }
 
         if !coordinator.didFitInitialRegion {
@@ -933,9 +1030,8 @@ struct EditableDayTrackMapView: UIViewRepresentable {
 
         if focusToken != coordinator.lastFocusToken {
             coordinator.lastFocusToken = focusToken
-            if let selectedIndex,
-               let item = items.first(where: { $0.globalIndex == selectedIndex }) {
-                map.setCenter(item.coordinateOnMap, animated: true)
+            if let selectedIndex {
+                coordinator.centerOnPoint(selectedIndex, map: map, animated: true)
             }
         }
     }
@@ -945,6 +1041,9 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         hasher.combine(items.count)
         hasher.combine(stays.count)
         hasher.combine(pendingPoints.count)
+        hasher.combine(showsDots)
+        hasher.combine(isEditable)
+        hasher.combine(showsUserLocation)
         for item in items {
             hasher.combine(item.point.latitude)
             hasher.combine(item.point.longitude)
@@ -955,6 +1054,7 @@ struct EditableDayTrackMapView: UIViewRepresentable {
     final class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
         var parent: EditableDayTrackMapView
         weak var mapView: MKMapView?
+        weak var bridge: DayMapBridge?
 
         var lastBuildSignature = ""
         var didFitInitialRegion = false
@@ -967,6 +1067,12 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         private var selectionAnnotation: SelectedPointAnnotation?
         private var tempOverlays: [MKPolyline] = []
 
+        // 摇杆拖动基准
+        private var joystickBaseWindowPoint: CGPoint?
+        private var joystickStartGlobal: CGPoint?
+        /// 拖动目标点最近一次的全局屏幕位置（取消区判定统一用它）
+        private var lastPointWindow: CGPoint?
+
         init(parent: EditableDayTrackMapView) {
             self.parent = parent
             super.init()
@@ -975,14 +1081,15 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         // MARK: 手势
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
-            guard let map = mapView, draggingIndex == nil else { return }
+            // 浏览模式严格只读，不响应选中
+            guard parent.isEditable, let map = mapView, draggingIndex == nil else { return }
             let point = gesture.location(in: map)
             guard let index = nearestIndex(to: point, map: map, maxDistance: 36) else { return }
             parent.onSelect(index)
         }
 
         @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
-            guard let map = mapView else { return }
+            guard parent.isEditable, let map = mapView else { return }
             switch gesture.state {
             case .began:
                 guard draggingIndex == nil else { return }
@@ -992,30 +1099,38 @@ struct EditableDayTrackMapView: UIViewRepresentable {
             case .changed:
                 guard draggingIndex != nil else { return }
                 let point = gesture.location(in: map)
-                updateDrag(coordinate: coordinate(at: point, map: map), gesture: gesture)
+                applyDragUpdate(
+                    coordinate: coordinate(at: point, map: map),
+                    globalPoint: gesture.location(in: nil),
+                    map: map
+                )
             case .ended, .cancelled, .failed:
                 guard draggingIndex != nil else { return }
-                endDrag(cancelled: gesture.state == .cancelled, map: map)
+                endDrag(map: map, fallbackGlobalPoint: gesture.location(in: nil))
             default:
                 break
             }
         }
 
         @objc func handlePan(_ gesture: UIPanGestureRecognizer) {
-            guard let map = mapView else { return }
+            guard parent.isEditable, parent.dragModeEnabled, let map = mapView else { return }
             switch gesture.state {
             case .began:
-                guard parent.dragModeEnabled, draggingIndex == nil else { return }
+                guard draggingIndex == nil else { return }
                 let point = gesture.location(in: map)
                 guard let index = nearestIndex(to: point, map: map, maxDistance: 54) else { return }
                 beginDrag(index: index, coordinate: coordinate(at: point, map: map), map: map)
             case .changed:
                 guard draggingIndex != nil else { return }
                 let point = gesture.location(in: map)
-                updateDrag(coordinate: coordinate(at: point, map: map), gesture: gesture)
+                applyDragUpdate(
+                    coordinate: coordinate(at: point, map: map),
+                    globalPoint: gesture.location(in: nil),
+                    map: map
+                )
             case .ended, .cancelled, .failed:
                 guard draggingIndex != nil else { return }
-                endDrag(cancelled: gesture.state == .cancelled, map: map)
+                endDrag(map: map, fallbackGlobalPoint: gesture.location(in: nil))
             default:
                 break
             }
@@ -1025,9 +1140,46 @@ struct EditableDayTrackMapView: UIViewRepresentable {
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let map = mapView else {
                 return true
             }
-            guard parent.dragModeEnabled, parent.selectedIndex != nil else { return false }
+            guard parent.isEditable, parent.dragModeEnabled, parent.selectedIndex != nil else { return false }
             let point = pan.location(in: map)
             return nearestIndex(to: point, map: map, maxDistance: 54) != nil
+        }
+
+        // MARK: 摇杆拖动（按住按钮滑动）
+
+        func beginJoystickDrag(globalIndex: Int, startGlobal: CGPoint) {
+            guard parent.isEditable,
+                  let map = mapView,
+                  draggingIndex == nil,
+                  let item = parent.items.first(where: { $0.globalIndex == globalIndex }) else { return }
+
+            let screenPoint = map.convert(item.coordinateOnMap, toPointTo: map)
+            joystickBaseWindowPoint = map.convert(screenPoint, to: nil)
+            joystickStartGlobal = startGlobal
+            beginDrag(index: globalIndex, coordinate: item.coordinateOnMap, map: map)
+        }
+
+        func updateJoystickDrag(global: CGPoint) {
+            guard let map = mapView,
+                  draggingIndex != nil,
+                  let base = joystickBaseWindowPoint,
+                  let start = joystickStartGlobal else { return }
+
+            let targetWindow = CGPoint(
+                x: base.x + (global.x - start.x),
+                y: base.y + (global.y - start.y)
+            )
+            let targetInMap = map.convert(targetWindow, from: nil)
+            let coord = map.convert(targetInMap, toCoordinateFrom: map)
+            // 摇杆模式下手指始终停在按钮上，取消区必须按「目标点落点」判定
+            applyDragUpdate(coordinate: coord, globalPoint: targetWindow, map: map)
+        }
+
+        func endJoystickDrag() {
+            guard let map = mapView, draggingIndex != nil else { return }
+            joystickBaseWindowPoint = nil
+            joystickStartGlobal = nil
+            endDrag(map: map, fallbackGlobalPoint: lastPointWindow ?? .zero)
         }
 
         // MARK: 拖动
@@ -1036,39 +1188,43 @@ struct EditableDayTrackMapView: UIViewRepresentable {
             draggingIndex = index
             draggingCoordinate = coordinate
             lastCancelState = false
+            lastPointWindow = map.convert(map.convert(coordinate, toPointTo: map), to: nil)
             map.isScrollEnabled = false
             let label = parent.items.first(where: { $0.globalIndex == index }).map { Self.clockText(for: $0) } ?? ""
             setSelectionAnnotation(coordinate: coordinate, label: label)
             rebuildTempOverlays(map: map)
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             parent.onDragBegan(index)
         }
 
-        private func updateDrag(coordinate: CLLocationCoordinate2D, gesture: UIGestureRecognizer) {
+        /// 统一入口：地图直接拖动与摇杆拖动都走这里。
+        /// globalPoint 传的是「拖动目标点此刻的全局屏幕位置」，
+        /// 这样两种交互的取消区判定完全一致。
+        private func applyDragUpdate(coordinate: CLLocationCoordinate2D, globalPoint: CGPoint, map: MKMapView) {
             guard draggingIndex != nil else { return }
             draggingCoordinate = coordinate
+            lastPointWindow = globalPoint
             selectionAnnotation?.coordinate = coordinate
-            if let map = mapView { rebuildTempOverlays(map: map) }
+            rebuildTempOverlays(map: map)
 
-            let windowPoint = gesture.location(in: nil)
-            let overCancel = parent.cancelZone.contains(windowPoint)
-            if overCancel != lastCancelState {
-                lastCancelState = overCancel
-                UIImpactFeedbackGenerator(style: .soft).impactOccurred()
-            }
+            let overCancel = isInCancelZone(globalPoint)
+            lastCancelState = overCancel
             parent.onDragMoved(coordinate, overCancel)
         }
 
-        private func endDrag(cancelled: Bool, map: MKMapView) {
+        private func endDrag(map: MKMapView, fallbackGlobalPoint: CGPoint) {
             guard let index = draggingIndex else { return }
             let coordinate = draggingCoordinate
-            let shouldCancel = cancelled || lastCancelState
+            // 松手瞬间用全局坐标重新判定一次，避免最后一次 changed 未送达
+            let shouldCancel = isInCancelZone(lastPointWindow ?? fallbackGlobalPoint)
 
             clearTempOverlays(map: map)
             draggingIndex = nil
             draggingCoordinate = nil
+            joystickBaseWindowPoint = nil
+            joystickStartGlobal = nil
+            lastPointWindow = nil
             lastCancelState = false
-            map.isScrollEnabled = !parent.dragModeEnabled
+            map.isScrollEnabled = !(parent.isEditable && parent.dragModeEnabled)
 
             let original = parent.items.first(where: { $0.globalIndex == index })?.coordinateOnMap
             selectionAnnotation?.coordinate = original ?? coordinate ?? map.centerCoordinate
@@ -1080,6 +1236,12 @@ struct EditableDayTrackMapView: UIViewRepresentable {
             } else {
                 parent.onDragEnded(index, original ?? map.centerCoordinate, true)
             }
+        }
+
+        /// 取消区判定：使用 bridge 里的实时帧（全局坐标，已外扩 10pt）
+        private func isInCancelZone(_ point: CGPoint) -> Bool {
+            guard let zone = bridge?.cancelZone, zone.width > 1, zone.height > 1 else { return false }
+            return zone.contains(point)
         }
 
         private func rebuildTempOverlays(map: MKMapView) {
@@ -1111,7 +1273,13 @@ struct EditableDayTrackMapView: UIViewRepresentable {
 
         // MARK: 绘制
 
-        func rebuildBase(map: MKMapView, chunks: [TrackChunk], stays: [Stay], pendingPoints: [TrackPoint]) {
+        func rebuildBase(
+            map: MKMapView,
+            chunks: [TrackChunk],
+            stays: [Stay],
+            pendingPoints: [TrackPoint],
+            showsDots: Bool
+        ) {
             map.removeOverlays(map.overlays)
             tempOverlays.removeAll()
             map.removeAnnotations(map.annotations.filter { !($0 is MKUserLocation) && !($0 is SelectedPointAnnotation) })
@@ -1131,18 +1299,22 @@ struct EditableDayTrackMapView: UIViewRepresentable {
                     dashed: chunk.mode == .subway || chunk.mode == .flying,
                     width: 4.5
                 ))
-                dots.append(contentsOf: coords)
-                for _ in coords { dotColors.append(color) }
+                if showsDots {
+                    dots.append(contentsOf: coords)
+                    for _ in coords { dotColors.append(color) }
+                }
             }
 
             if pendingPoints.count >= 2 {
                 let coords = pendingPoints.map { $0.coordinate.onMap }
                 lines.append(DayTrackOverlay.Line(coords: coords, color: .systemBlue, dashed: false, width: 4.5))
-                dots.append(contentsOf: coords)
-                for _ in coords { dotColors.append(UIColor.systemBlue) }
+                if showsDots {
+                    dots.append(contentsOf: coords)
+                    for _ in coords { dotColors.append(UIColor.systemBlue) }
+                }
             }
 
-            if !dots.isEmpty {
+            if !lines.isEmpty || !dots.isEmpty {
                 let overlay = DayTrackOverlay(lines: lines, dots: dots, dotColors: dotColors)
                 map.addOverlay(overlay, level: .aboveRoads)
             }
@@ -1169,6 +1341,24 @@ struct EditableDayTrackMapView: UIViewRepresentable {
                 span: MKCoordinateSpan(latitudeDelta: latitudeDelta, longitudeDelta: longitudeDelta)
             )
             map.setRegion(region, animated: animated)
+        }
+
+        /// 编辑态把目标点放到「上方可见地图区域」的纵向中央，
+        /// 避免被中部操作卡片与底部点位列表遮住。
+        func centerOnPoint(_ index: Int, map: MKMapView, animated: Bool) {
+            guard let item = parent.items.first(where: { $0.globalIndex == index }) else { return }
+            let coord = item.coordinateOnMap
+            guard parent.isEditable else {
+                map.setCenter(coord, animated: animated)
+                return
+            }
+            let span = map.region.span
+            let latOffset = max(0.00002, span.latitudeDelta * 0.24)
+            let target = CLLocationCoordinate2D(
+                latitude: coord.latitude - latOffset,
+                longitude: coord.longitude
+            )
+            map.setCenter(target, animated: animated)
         }
 
         func syncSelection(map: MKMapView, selectedIndex: Int?, items: [EditablePointItem]) {
