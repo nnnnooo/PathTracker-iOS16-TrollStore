@@ -50,17 +50,12 @@ jobs:
 
       - name: Capture compile errors (temporary diagnostics)
         if: failure()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set +e
           BUNDLE_ID="com.waytrace.ios16.test" \
           APP_NAME="漫迹16测试" \
           IPA_NAME="Waytrace-iOS16-Test.ipa" \
           bash build_local_ipa.sh > /tmp/build.log 2>&1
-          { grep -n -E "error:" /tmp/build.log | head -60; echo "----- tail -----"; tail -n 40 /tmp/build.log; } > ci_build_error.log
-          git config user.name "ci-bot"
-          git config user.email "ci-bot@example.com"
-          git add ci_build_error.log
-          git commit -m "ci: capture compile errors" || true
-          git push origin HEAD:main || true
+          grep -n -E "error:" /tmp/build.log | head -10 | while IFS= read -r line; do
+            echo "::error::$line"
+          done
