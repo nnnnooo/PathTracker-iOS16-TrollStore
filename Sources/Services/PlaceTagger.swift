@@ -259,14 +259,37 @@ final class PlaceTagger: ObservableObject {
                 stay.placeName = landmark.name
                 stay.categoryRaw = landmark.pointOfInterestCategory?.rawValue
                 stay.isLandmark = true
-            } else if let poi = await nearestPOI(around: location, radius: 90, filter: .includingAll, excluding: PlaceCategory.utilityCategories) {
+            } else if let poi = await nearestNearbyPOI(around: location) {
                 stay.placeName = poi.name
-                if stay.categoryRaw == nil { stay.categoryRaw = poi.pointOfInterestCategory?.rawValue }
+                // 用户手动锁定过类型（家 / 公司 / 学校 / 餐厅 / 咖啡厅 / 商场 / 酒店 / 景点）时不覆盖，
+                // 只有自动识别出来的类型（或尚无类型）才按苹果原生类型刷新
+                if let raw = poi.pointOfInterestCategory?.rawValue,
+                   !PlaceCategory.chosenRawValues.contains(stay.categoryRaw ?? "") {
+                    stay.categoryRaw = raw
+                }
             }
         }
 
         stay.tagState = (stay.country == nil && stay.city == nil) ? .failed : .tagged
         return .done
+    }
+
+    /// 两段式近距离优先的商户识别：
+    /// 1) 35 米内严格按真实距离取最近商户，避免密集商业街被 90 米大圈里的远处 POI 截断；
+    /// 2) 35 米内没有可命名商户时，退回 90 米兜底。
+    /// 两段都排除 ATM / 公厕 / 停车场 / 公交站 / 充电站等干扰项。
+    private func nearestNearbyPOI(around location: CLLocation) async -> MKMapItem? {
+        if let precise = await nearestPOI(around: location,
+                                          radius: 35,
+                                          filter: .includingAll,
+                                          excluding: PlaceCategory.utilityCategories,
+                                          preferNearest: true) {
+            return precise
+        }
+        return await nearestPOI(around: location,
+                                radius: 90,
+                                filter: .includingAll,
+                                excluding: PlaceCategory.utilityCategories)
     }
 
     private func applyOfflineCountryFallback(_ stay: inout Stay) {
@@ -316,19 +339,24 @@ final class PlaceTagger: ObservableObject {
         around location: CLLocation,
         radius: CLLocationDistance,
         filter: MKPointOfInterestFilter,
-        excluding excluded: Set<MKPointOfInterestCategory> = []
+        excluding excluded: Set<MKPointOfInterestCategory> = [],
+        preferNearest: Bool = false
     ) async -> MKMapItem? {
         let mapCoord = location.coordinate.onMap
         let mapLoc = CLLocation(latitude: mapCoord.latitude, longitude: mapCoord.longitude)
         let request = MKLocalPointsOfInterestRequest(center: mapCoord, radius: radius)
         request.pointOfInterestFilter = filter
         guard let response = try? await MKLocalSearch(request: request).start() else { return nil }
-        return response.mapItems
+        let ranked = response.mapItems
             .filter { item in item.pointOfInterestCategory.map { !excluded.contains($0) } ?? true }
             .map { ($0, $0.placemark.location?.distance(from: mapLoc) ?? .greatestFiniteMagnitude) }
             .filter { $0.1 <= radius }
-            .min { PlaceCategory.rankingScore($0.0.pointOfInterestCategory, distance: $0.1)
-                    < PlaceCategory.rankingScore($1.0.pointOfInterestCategory, distance: $1.1) }?.0
+        if preferNearest {
+            // 严格按真实距离最近优先（35 米精准命中阶段）
+            return ranked.min { $0.1 < $1.1 }?.0
+        }
+        return ranked.min { PlaceCategory.rankingScore($0.0.pointOfInterestCategory, distance: $0.1)
+                            < PlaceCategory.rankingScore($1.0.pointOfInterestCategory, distance: $1.1) }?.0
     }
 }
 

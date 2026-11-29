@@ -37,7 +37,7 @@ struct StayDetailSheet: View {
     @State private var photos: [PhotoPreviewItem] = []
 
     enum PlaceKind: String, CaseIterable, Identifiable {
-        case none, home, school, work, sight, mall, restaurant
+        case none, home, work, school, restaurant, cafe, mall, hotel, sight
         var id: String { rawValue }
 
         var title: String {
@@ -49,6 +49,8 @@ struct StayDetailSheet: View {
             case .work: return "公司"
             case .mall: return "商场"
             case .restaurant: return "餐厅"
+            case .cafe: return "咖啡厅"
+            case .hotel: return "酒店"
             }
         }
 
@@ -70,6 +72,8 @@ struct StayDetailSheet: View {
             case .work: return "briefcase.fill"
             case .mall: return "bag.fill"
             case .restaurant: return "fork.knife"
+            case .cafe: return "cup.and.saucer.fill"
+            case .hotel: return "bed.double.fill"
             }
         }
     }
@@ -283,7 +287,7 @@ struct StayDetailSheet: View {
                     .fill(current.category == .other ? Color(.systemGray) : current.category.tint)
                     .frame(width: 66, height: 66)
                     .shadow(color: .black.opacity(0.18), radius: 8, y: 4)
-                Image(systemName: current.isLandmark ? "star.fill" : current.category.symbol)
+                Image(systemName: current.isLandmark ? "star.fill" : PlaceCategory.displaySymbol(forRawValue: current.categoryRaw))
                     .font(.system(size: 27, weight: .semibold))
                     .foregroundColor(.white)
             }
@@ -299,7 +303,8 @@ struct StayDetailSheet: View {
         let hasExplicitCategory = current.categoryRaw != nil || current.isLandmark
         let kindDisplayTitle: String = {
             if !hasExplicitCategory { return "无类型" }
-            return currentKind == .none ? current.category.label : currentKind.title
+            if currentKind != .none { return currentKind.title }
+            return PlaceCategory.displayTitle(forRawValue: current.categoryRaw)
         }()
 
         return VStack(spacing: 0) {
@@ -317,6 +322,9 @@ struct StayDetailSheet: View {
                         }
                     }
                 }
+                PlaceCategoryMoreMenu(currentRaw: current.categoryRaw) { rawValue in
+                    applyCategoryRawChange(rawValue, for: current)
+                }
                 Divider()
                 Button(role: hasExplicitCategory ? .destructive : nil) {
                     applyCategoryChange(.none, for: current)
@@ -330,7 +338,7 @@ struct StayDetailSheet: View {
                 }
             } label: {
                 HStack(spacing: 14) {
-                    rondRowIcon(hasExplicitCategory ? current.category.symbol : "tag")
+                    rondRowIcon(hasExplicitCategory ? PlaceCategory.displaySymbol(forRawValue: current.categoryRaw) : "tag")
                     Text(kindDisplayTitle)
                         .font(.title3.weight(.semibold))
                         .foregroundColor(hasExplicitCategory ? .primary : .secondary)
@@ -620,6 +628,12 @@ struct StayDetailSheet: View {
         let finalName = cleanedName.isEmpty ? (newKind.defaultName.nilIfEmpty ?? nil) : cleanedName
         let catRaw: String? = newKind == .none ? nil : newKind.rawValue
         store.renameNearby(current, to: finalName, categoryRaw: catRaw, updateCategory: true, note: current.note)
+        Haptics.selection()
+    }
+
+    /// 应用「更多类型」里选择的苹果原生类型（只改类型，不改名称）
+    private func applyCategoryRawChange(_ rawValue: String, for current: Stay) {
+        store.renameNearby(current, to: current.customName, categoryRaw: rawValue, updateCategory: true, note: current.note)
         Haptics.selection()
     }
 
@@ -1674,6 +1688,37 @@ private struct StayTimeAdjustSheet: View {
 
 // MARK: - Rond-style Place Rule Adjustment Sheet (Active / Radius / Min Dwell / Drift Scatter)
 
+/// 「更多类型」二级菜单：完整覆盖苹果原生地图类型，按类别分组
+struct PlaceCategoryMoreMenu: View {
+    let currentRaw: String?
+    let onSelect: (String) -> Void
+
+    var body: some View {
+        Menu {
+            ForEach(PlaceCategoryGroup.allCases) { group in
+                Menu {
+                    ForEach(group.options) { option in
+                        Button {
+                            onSelect(option.id)
+                        } label: {
+                            HStack {
+                                Label(option.title, systemImage: option.symbol)
+                                if currentRaw == option.id {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label(group.title, systemImage: group.symbol)
+                }
+            }
+        } label: {
+            Label("更多类型", systemImage: "square.grid.2x2")
+        }
+    }
+}
+
 struct PlaceRuleEditorSheet: View {
     @EnvironmentObject private var store: DataStore
     @EnvironmentObject private var engine: LocationEngine
@@ -1684,6 +1729,7 @@ struct PlaceRuleEditorSheet: View {
     @State private var ruleID: UUID?
     @State private var placeName: String = ""
     @State private var selectedKind: StayDetailSheet.PlaceKind = .none
+    @State private var selectedRawOverride: String? = nil
     @State private var initialCategoryRaw: String? = nil
     @State private var categoryModified: Bool = false
     @State private var centerCoord: CLLocationCoordinate2D = CLLocationCoordinate2D(latitude: 0, longitude: 0)
@@ -2059,6 +2105,7 @@ struct PlaceRuleEditorSheet: View {
 
     private var currentCategoryRaw: String? {
         if categoryModified {
+            if let selectedRawOverride { return selectedRawOverride }
             return selectedKind == .none ? nil : selectedKind.rawValue
         }
         return initialCategoryRaw
@@ -2069,29 +2116,42 @@ struct PlaceRuleEditorSheet: View {
         let hasExplicitCategory = currentCategoryRaw != nil || (!categoryModified && stay.isLandmark)
         let displayTitle: String = {
             if !hasExplicitCategory { return "无类型" }
-            return selectedKind == .none ? cat.label : selectedKind.title
+            if categoryModified, selectedKind != .none { return selectedKind.title }
+            return PlaceCategory.displayTitle(forRawValue: currentCategoryRaw)
         }()
         let tint: Color = hasExplicitCategory ? (cat == .other ? .gray : cat.tint) : .secondary
-        let iconSymbol: String = hasExplicitCategory ? (selectedKind == .none ? cat.symbol : selectedKind.symbol) : "tag"
+        let iconSymbol: String = {
+            if !hasExplicitCategory { return "tag" }
+            if categoryModified, selectedKind != .none { return selectedKind.symbol }
+            return PlaceCategory.displaySymbol(forRawValue: currentCategoryRaw)
+        }()
 
         return Menu {
             ForEach(StayDetailSheet.PlaceKind.allCases.filter { $0 != .none }) { item in
                 Button {
                     selectedKind = item
+                    selectedRawOverride = nil
                     categoryModified = true
                     Haptics.selection()
                 } label: {
                     HStack {
                         Label(item.title, systemImage: item.symbol)
-                        if item == selectedKind {
+                        if item == selectedKind && selectedRawOverride == nil {
                             Image(systemName: "checkmark")
                         }
                     }
                 }
             }
+            PlaceCategoryMoreMenu(currentRaw: currentCategoryRaw) { rawValue in
+                selectedRawOverride = rawValue
+                selectedKind = .none
+                categoryModified = true
+                Haptics.selection()
+            }
             Divider()
             Button(role: hasExplicitCategory ? .destructive : nil) {
                 selectedKind = .none
+                selectedRawOverride = nil
                 categoryModified = true
                 Haptics.selection()
             } label: {

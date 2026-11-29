@@ -349,7 +349,7 @@ enum PlaceCategory: Equatable, Sendable {
     case landmark, museum, park, nature, entertainment, sports
     case transport, airport, hotel, health, other
 
-    static let chosenRawValues: Set<String> = ["home", "school", "work", "mall", "restaurant"]
+    static let chosenRawValues: Set<String> = ["home", "school", "work", "restaurant", "cafe", "mall", "hotel", "sight"]
 
     init(rawValue: String?) {
         guard let rawValue else { self = .other; return }
@@ -359,6 +359,8 @@ enum PlaceCategory: Equatable, Sendable {
         case "work": self = .work
         case "mall": self = .shopping
         case "restaurant": self = .food
+        case "cafe": self = .cafe
+        case "hotel": self = .hotel
         case "sight", "MKPOICategoryLandmark", "MKPOICategoryCastle", "MKPOICategoryFortress":
             self = .landmark
         default:
@@ -367,8 +369,18 @@ enum PlaceCategory: Equatable, Sendable {
     }
 
     init(_ category: MKPointOfInterestCategory) {
+        // 部分地标类型用 rawValue 判断，避免不同系统版本的 API 可用性差异
+        switch category.rawValue {
+        case "MKPOICategoryLandmark", "MKPOICategoryNationalMonument",
+             "MKPOICategoryCastle", "MKPOICategoryFortress", "MKPOICategoryScenicView":
+            self = .landmark
+            return
+        default:
+            break
+        }
+
         switch category {
-        case .restaurant, .bakery, .foodMarket, .brewery, .winery: self = .food
+        case .restaurant, .bakery, .foodMarket, .brewery, .winery, .distillery: self = .food
         case .cafe: self = .cafe
         case .nightlife: self = .nightlife
         case .store: self = .shopping
@@ -377,17 +389,14 @@ enum PlaceCategory: Equatable, Sendable {
         case .nationalPark, .beach, .campground: self = .nature
         case .theater, .movieTheater, .stadium: self = .entertainment
         case .fitnessCenter: self = .sports
-        case .publicTransport, .parking, .gasStation, .marina: self = .transport
+        case .publicTransport, .parking, .gasStation, .marina, .carRental, .evCharger: self = .transport
         case .airport: self = .airport
         case .hotel: self = .hotel
         case .hospital, .pharmacy: self = .health
         case .school, .university: self = .school
+        case .bank, .atm, .postOffice, .laundry, .restroom, .police, .fireStation: self = .other
         default:
-            if category.rawValue == "MKPOICategoryLandmark" || category.rawValue == "MKPOICategoryNationalMonument" {
-                self = .landmark
-            } else {
-                self = .other
-            }
+            self = .other
         }
     }
 
@@ -396,8 +405,9 @@ enum PlaceCategory: Equatable, Sendable {
         .amusementPark, .zoo, .aquarium, .beach, .stadium, .theater,
     ]
 
+    /// 干扰项：ATM、公厕、停车场、公交站、充电站、加油站等不适合作为"到访地点名称"的类型
     static let utilityCategories: Set<MKPointOfInterestCategory> = [
-        .atm, .parking, .gasStation,
+        .atm, .restroom, .parking, .publicTransport, .evCharger, .gasStation,
     ]
 
     static func isSight(_ category: MKPointOfInterestCategory?) -> Bool {
@@ -471,10 +481,10 @@ enum PlaceCategory: Equatable, Sendable {
         case .home: return "家"
         case .school: return "学校"
         case .work: return "公司"
-        case .food: return "美食"
-        case .cafe: return "咖啡"
+        case .food: return "餐厅"
+        case .cafe: return "咖啡厅"
         case .nightlife: return "夜生活"
-        case .shopping: return "购物"
+        case .shopping: return "商场"
         case .landmark: return "景点"
         case .museum: return "博物馆"
         case .park: return "公园"
@@ -486,6 +496,140 @@ enum PlaceCategory: Equatable, Sendable {
         case .hotel: return "酒店"
         case .health: return "医疗"
         case .other: return "地点"
+        }
+    }
+
+    // MARK: - 苹果原生 POI 类型目录（中文名 / 图标 / 分组）
+
+    /// 全部常见苹果原生 MKPointOfInterestCategory 的展示信息，自动识别与手动菜单共用同一套命名
+    static let optionCatalog: [PlaceCategoryOption] = PlaceCategoryGroup.allCases.flatMap { $0.options }
+
+    static func option(forRawValue rawValue: String?) -> PlaceCategoryOption? {
+        guard let rawValue, !rawValue.isEmpty else { return nil }
+        return optionCatalog.first { $0.id == rawValue }
+    }
+
+    /// 具体类型的中文名（如「面包甜点」「银行」），未知时退回大类名称
+    static func displayTitle(forRawValue rawValue: String?) -> String {
+        if let option = option(forRawValue: rawValue) { return option.title }
+        return PlaceCategory(rawValue: rawValue).label
+    }
+
+    /// 具体类型的图标，未知时退回大类图标
+    static func displaySymbol(forRawValue rawValue: String?) -> String {
+        if let option = option(forRawValue: rawValue) { return option.symbol }
+        return PlaceCategory(rawValue: rawValue).symbol
+    }
+}
+
+/// 单个苹果原生地图类型的展示信息
+struct PlaceCategoryOption: Identifiable, Equatable, Sendable {
+    let id: String
+    let title: String
+    let symbol: String
+
+    var category: PlaceCategory { PlaceCategory(rawValue: id) }
+    var tint: Color { category == .other ? .gray : category.tint }
+}
+
+/// 「更多类型」菜单的分组
+enum PlaceCategoryGroup: String, CaseIterable, Identifiable, Sendable {
+    case personalLife
+    case dining
+    case travel
+    case outdoors
+    case culture
+    case healthEducation
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .personalLife: return "个人与生活"
+        case .dining: return "餐饮"
+        case .travel: return "旅行"
+        case .outdoors: return "公园与休闲"
+        case .culture: return "文化与娱乐"
+        case .healthEducation: return "健康与教育"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .personalLife: return "person.crop.circle"
+        case .dining: return "fork.knife"
+        case .travel: return "airplane"
+        case .outdoors: return "tree.fill"
+        case .culture: return "building.columns"
+        case .healthEducation: return "cross.case"
+        }
+    }
+
+    var options: [PlaceCategoryOption] {
+        switch self {
+        case .personalLife:
+            return [
+                PlaceCategoryOption(id: "MKPOICategoryBank", title: "银行", symbol: "building.columns.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryATM", title: "取款机", symbol: "banknote.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryPostOffice", title: "邮局", symbol: "envelope.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryLaundry", title: "洗衣店", symbol: "tshirt.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryRestroom", title: "公共厕所", symbol: "figure.stand"),
+            ]
+        case .dining:
+            return [
+                PlaceCategoryOption(id: "MKPOICategoryRestaurant", title: "餐厅", symbol: "fork.knife"),
+                PlaceCategoryOption(id: "MKPOICategoryCafe", title: "咖啡厅", symbol: "cup.and.saucer.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryBakery", title: "面包甜点", symbol: "birthday.cake.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryNightlife", title: "酒吧夜生活", symbol: "wineglass.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryBrewery", title: "酿酒厂", symbol: "mug.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryWinery", title: "酒庄", symbol: "wineglass"),
+                PlaceCategoryOption(id: "MKPOICategoryDistillery", title: "蒸馏酒厂", symbol: "flask.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryFoodMarket", title: "食品市场", symbol: "basket.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryStore", title: "商店", symbol: "bag.fill"),
+            ]
+        case .travel:
+            return [
+                PlaceCategoryOption(id: "MKPOICategoryHotel", title: "酒店", symbol: "bed.double.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryAirport", title: "机场", symbol: "airplane"),
+                PlaceCategoryOption(id: "MKPOICategoryGasStation", title: "加油站", symbol: "fuelpump.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryEVCharger", title: "充电站", symbol: "bolt.car"),
+                PlaceCategoryOption(id: "MKPOICategoryParking", title: "停车场", symbol: "parkingsign"),
+                PlaceCategoryOption(id: "MKPOICategoryPublicTransport", title: "公共交通", symbol: "tram.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryCarRental", title: "租车", symbol: "car.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryMarina", title: "码头海港", symbol: "ferry.fill"),
+            ]
+        case .outdoors:
+            return [
+                PlaceCategoryOption(id: "MKPOICategoryPark", title: "公园", symbol: "tree.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryNationalPark", title: "国家公园", symbol: "mountain.2.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryBeach", title: "沙滩", symbol: "beach.umbrella.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryCampground", title: "露营地", symbol: "tent.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryAmusementPark", title: "游乐园", symbol: "ferris.wheel"),
+                PlaceCategoryOption(id: "MKPOICategoryZoo", title: "动物园", symbol: "pawprint.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryAquarium", title: "水族馆", symbol: "fish.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryStadium", title: "体育场", symbol: "sportscourt.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryFitnessCenter", title: "健身中心", symbol: "dumbbell.fill"),
+            ]
+        case .culture:
+            return [
+                PlaceCategoryOption(id: "MKPOICategoryMuseum", title: "博物馆", symbol: "building.columns.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryTheater", title: "剧院", symbol: "theatermasks.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryMovieTheater", title: "电影院", symbol: "film.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryLibrary", title: "图书馆", symbol: "books.vertical.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryLandmark", title: "地标", symbol: "binoculars.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryCastle", title: "城堡", symbol: "building.2.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryFortress", title: "堡垒", symbol: "shield.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryNationalMonument", title: "国家纪念地", symbol: "flag.fill"),
+            ]
+        case .healthEducation:
+            return [
+                PlaceCategoryOption(id: "MKPOICategoryHospital", title: "医院", symbol: "cross.case.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryPharmacy", title: "药店", symbol: "pills.fill"),
+                PlaceCategoryOption(id: "MKPOICategorySchool", title: "学校", symbol: "graduationcap.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryUniversity", title: "大学", symbol: "graduationcap.circle.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryFireStation", title: "消防站", symbol: "flame.fill"),
+                PlaceCategoryOption(id: "MKPOICategoryPolice", title: "警察局", symbol: "shield.lefthalf.filled"),
+            ]
         }
     }
 }

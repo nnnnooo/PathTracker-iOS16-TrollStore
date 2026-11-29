@@ -219,7 +219,79 @@ final class DataStore: ObservableObject {
         if let prefsData = try? encoder.encode(prefs) {
             writeBackupStateBlob(key: "user_prefs", data: prefsData)
         }
+        // 记录备份导出时间戳，恢复时用于判断备份中未结束的停留是否已经"过旧"
+        if let exportedAtData = try? encoder.encode(Date().timeIntervalSince1970) {
+            writeBackupStateBlob(key: "backup_exported_at", data: exportedAtData)
+        }
         execute("COMMIT;")
+    }
+
+    // MARK: - Stale Restored Stay Handling
+
+    /// 读取备份的导出时间戳。旧版备份没有该字段时，退化为备份库内最大的
+    /// stays(arrival/departure) 与 track_chunks(end_date)，再与文件修改时间比较，取不超过当前时间的合理值。
+    private func readBackupExportedAt(from targetDB: OpaquePointer?, fallbackFileURL: URL) -> Date? {
+        let now = Date()
+        let tolerance: TimeInterval = 5 * 60
+
+        if let data = readBackupStateBlob(key: "backup_exported_at", from: targetDB),
+           let interval = try? JSONDecoder().decode(TimeInterval.self, from: data),
+           interval > 0 {
+            let date = Date(timeIntervalSince1970: interval)
+            if date <= now.addingTimeInterval(tolerance) { return date }
+        }
+
+        var candidates: [Date] = []
+        if let targetDB {
+            let sql = """
+            SELECT MAX(ts) FROM (
+                SELECT MAX(arrival) AS ts FROM stays
+                UNION ALL SELECT MAX(departure) AS ts FROM stays
+                UNION ALL SELECT MAX(end_date) AS ts FROM track_chunks
+            );
+            """
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(targetDB, sql, -1, &stmt, nil) == SQLITE_OK {
+                if sqlite3_step(stmt) == SQLITE_ROW, sqlite3_column_type(stmt, 0) != SQLITE_NULL {
+                    let value = sqlite3_column_double(stmt, 0)
+                    if value > 0 { candidates.append(Date(timeIntervalSince1970: value)) }
+                }
+            }
+            sqlite3_finalize(stmt)
+        }
+
+        if let modified = (try? fallbackFileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate {
+            candidates.append(modified)
+        }
+
+        return candidates.filter { $0 <= now.addingTimeInterval(tolerance) }.max()
+    }
+
+    /// 关闭恢复进来的"幽灵停留"：departure == nil 的历史停留不能一直挂到"现在"。
+    /// - 当前未开启记录，或备份时间距现在超过 30 分钟，则闭合该停留。
+    /// - 备份在 30 分钟内且正在记录，保留 departure == nil，支持当场换机无缝接续。
+    private func closeStaleRestoredOpenStays(exportedAt: Date?, stayIDs: Set<UUID>? = nil) {
+        let now = Date()
+        let trackingEnabled = UserDefaults.standard.bool(forKey: "wt16.tracking.enabled")
+        let staleThreshold: TimeInterval = 30 * 60
+
+        var closed: [Stay] = []
+        for stay in stays where stay.departure == nil {
+            if let stayIDs, !stayIDs.contains(stay.id) { continue }
+            let reference = exportedAt ?? stay.arrival
+            let isStale = now.timeIntervalSince(reference) > staleThreshold
+            guard !trackingEnabled || isStale else { continue }
+
+            let upperBound = min(exportedAt ?? stay.arrival.addingTimeInterval(300), now)
+            let departure = max(stay.arrival.addingTimeInterval(300), upperBound)
+            var copy = stay
+            copy.departure = departure
+            closed.append(copy)
+        }
+
+        if !closed.isEmpty {
+            updateStaysBatch(closed)
+        }
     }
 
     private func restoreAuxiliaryStateFromDB(from targetDB: OpaquePointer? = nil, merge: Bool = false) -> [String] {
@@ -392,6 +464,9 @@ final class DataStore: ObservableObject {
             createTables()
             reloadAll()
             let extras = restoreAuxiliaryStateFromDB()
+            // 修复跨天幽灵停留：备份中最后一条 departure == nil 的停留不能一路连到今天
+            let exportedAt = readBackupExportedAt(from: db, fallbackFileURL: sourceURL)
+            closeStaleRestoredOpenStays(exportedAt: exportedAt)
             let extraSummary = extras.isEmpty ? nil : extras.joined(separator: "、")
             return (true, extraSummary)
         } catch {
@@ -446,6 +521,7 @@ final class DataStore: ObservableObject {
         }
 
         // Earliest timestamp of existing local data (to close stale open stays imported from an older backup)
+        let backupExportedAt = readBackupExportedAt(from: srcDB, fallbackFileURL: sourceURL)
         let existingChunkIDs = Set(chunks.map(\.id))
         let existingStayIDs = Set(stays.map(\.id))
         let existingTripIDs = Set(trips.map(\.id))
@@ -601,6 +677,7 @@ final class DataStore: ObservableObject {
         }
 
         // 6. 若本机正在进行的停留点与备份中原本未结束的停留点属于同一地点，自动无缝接续为同一条停留
+        var continuedStayID: UUID?
         if let localOpen = stays.first(where: { $0.departure == nil && existingStayIDs.contains($0.id) }),
            var backupOpen = stays.first(where: { backupOpenIDs.contains($0.id) }) {
             let sameRule: Bool = {
@@ -617,6 +694,7 @@ final class DataStore: ObservableObject {
                 backupOpen.arrival = min(backupOpen.arrival, localOpen.arrival)
                 backupOpen.departure = nil
                 upsertStay(backupOpen)
+                continuedStayID = backupOpen.id
                 deleteStay(id: localOpen.id)
                 // 顺便清理夹在两段同一地点之间的极短（<100m）开机漂移轨迹
                 let jitterChunks = chunks.filter {
@@ -630,6 +708,12 @@ final class DataStore: ObservableObject {
                 }
             }
         }
+
+        // 6.5 修复跨天幽灵停留：备份中原本未结束、且没有和本机正在进行停留接续的停留，
+        // 若当前未开启记录或备份已超过 30 分钟，则闭合到备份导出时间，绝不让几天前的旧停留继续挂着"现在"
+        var staleIDs = backupOpenIDs
+        if let continuedStayID { staleIDs.remove(continuedStayID) }
+        closeStaleRestoredOpenStays(exportedAt: backupExportedAt, stayIDs: staleIDs)
 
         // 7. 同步恢复/合并辅助状态（省市县、签证、出入境章、此生必去、个人资料等）
         let extras = restoreAuxiliaryStateFromDB(from: srcDB, merge: true)
