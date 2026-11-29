@@ -728,6 +728,36 @@ final class DataStore: ObservableObject {
         chunks.removeAll { $0.id == id }
     }
 
+    /// 修改某个切片内单个轨迹点的坐标（newCoordinate 必须是 WGS-84）。
+    /// 仅替换经纬度，保留海拔 / 速度 / 精度 / 时间戳，并用原 id 重建，保证时间线、关联旅程不变。
+    func updateTrackPoint(chunkID: UUID, pointIndex: Int, newCoordinate: CLLocationCoordinate2D) {
+        guard let chunk = chunks.first(where: { $0.id == chunkID }) else { return }
+        var pts = chunk.points
+        guard pts.indices.contains(pointIndex) else { return }
+        var point = pts[pointIndex]
+        point.latitude = newCoordinate.latitude
+        point.longitude = newCoordinate.longitude
+        pts[pointIndex] = point
+        let rebuilt = TrackChunk(id: chunk.id, points: pts, mode: chunk.mode, tripID: chunk.tripID)
+        insertChunk(rebuilt)
+    }
+
+    /// 批量删除轨迹点。剩余点数不足 2 个时整段删除。
+    func deleteTrackPoints(_ indicesByChunk: [UUID: Set<Int>]) {
+        guard !indicesByChunk.isEmpty else { return }
+        for (chunkID, indices) in indicesByChunk {
+            guard let chunk = chunks.first(where: { $0.id == chunkID }) else { continue }
+            let pts = chunk.points
+            let remaining = pts.enumerated().filter { !indices.contains($0.offset) }.map { $0.element }
+            if remaining.count < 2 {
+                deleteChunk(id: chunkID)
+            } else if remaining.count != pts.count {
+                let rebuilt = TrackChunk(id: chunk.id, points: remaining, mode: chunk.mode, tripID: chunk.tripID)
+                insertChunk(rebuilt)
+            }
+        }
+    }
+
     // MARK: - Stay CRUD
 
     func upsertStay(_ stay: Stay, notify: Bool = true) {
