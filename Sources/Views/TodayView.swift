@@ -10,7 +10,8 @@ struct TodayView: View {
 
     @AppStorage("wt16.timeline.newestFirst") private var newestFirst = true
     @AppStorage("wt16.reunion.dismissedKey") private var dismissedReunionKey = ""
-    @AppStorage("wt16.onThisDay.dismissedDay") private var dismissedOnThisDayKey = ""
+    /// 「那年今日」总开关（关闭后可在设置里重新打开）
+    @AppStorage("wt16.onThisDay.enabled") private var showOnThisDay = true
     private enum ActiveSheet: Identifiable {
         case datePicker
         case newRecording
@@ -36,6 +37,9 @@ struct TodayView: View {
     @State private var daySteps: Int?
     @State private var dayGPXShareItem: GPXShareItem?
     @State private var showNoTrackAlert = false
+    /// 关闭「那年今日」后的底部轻提示
+    @State private var showOnThisDayNotice = false
+    @State private var onThisDayNoticeToken = 0
 
     private var isToday: Bool { Calendar.current.isDateInToday(selectedDate) }
     private var todayKey: String { LocationDiagnostics.currentDayKey() }
@@ -62,7 +66,7 @@ struct TodayView: View {
                         if let reunion = reunionMoment, dismissedReunionKey != todayKey {
                             reunionCard(reunion)
                         }
-                        if !onThisDayMemories.isEmpty, dismissedOnThisDayKey != todayKey {
+                        if showOnThisDay, !onThisDayMemories.isEmpty {
                             onThisDaySection
                         }
                     }
@@ -106,6 +110,21 @@ struct TodayView: View {
                             .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
                     }
                     .padding(.bottom, 12)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if showOnThisDayNotice {
+                    Text("已关闭「那年今日」，可随时在「设置」中重新打开。")
+                        .font(.footnote.weight(.medium))
+                        .multilineTextAlignment(.center)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                        .background(Color.black.opacity(0.82), in: Capsule())
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 24)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .accessibilityAddTraits(.isStaticText)
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
@@ -707,8 +726,18 @@ struct TodayView: View {
                 Text("那年今日").font(.headline)
                 Spacer()
                 Button {
+                    Haptics.selection()
                     withAnimation(.easeOut(duration: 0.2)) {
-                        dismissedOnThisDayKey = todayKey
+                        showOnThisDay = false
+                    }
+                    showOnThisDayNotice = true
+                    onThisDayNoticeToken += 1
+                    let token = onThisDayNoticeToken
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) {
+                        guard token == onThisDayNoticeToken else { return }
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showOnThisDayNotice = false
+                        }
                     }
                 } label: {
                     Image(systemName: "xmark")
@@ -925,7 +954,8 @@ private struct TimelineStayRow: View {
             // Right two-line compact card
             VStack(alignment: .leading, spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    // 心情图标是自定义 View，用 firstTextBaseline 会被按底边对齐而显得偏高，改为中心对齐
+                    HStack(alignment: .center, spacing: 6) {
                         Text(stay.displayName)
                             .font(.headline)
                             .lineLimit(1)

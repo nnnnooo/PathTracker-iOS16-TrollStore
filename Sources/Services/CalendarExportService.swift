@@ -315,7 +315,8 @@ final class CalendarExportService: ObservableObject {
             lines.append("停留：\(Self.dateTimeText(stay.arrival)) – \(Self.dateTimeText(departure))（\(Self.durationText(departure.timeIntervalSince(stay.arrival)))）")
         }
         if let moodRaw = stay.moodRaw, let mood = StayMood(rawValue: moodRaw) {
-            lines.append("心情：\(mood.title)")
+            // 只写 Emoji，不再输出「心情：开心」这类文字
+            lines.insert(mood.emoji, at: 0)
         }
         if let note = stay.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
             lines.append("备注：\(note)")
