@@ -47,15 +47,3 @@ jobs:
             gh release create "$TAG" --title "Latest Build" --notes "自动构建最新 IPA（直接下载无需解压）" --prerelease
           fi
           gh release upload "$TAG" *.ipa --clobber
-
-      - name: Capture compile errors (temporary diagnostics)
-        if: failure()
-        run: |
-          set +e
-          BUNDLE_ID="com.waytrace.ios16.test" \
-          APP_NAME="漫迹16测试" \
-          IPA_NAME="Waytrace-iOS16-Test.ipa" \
-          bash build_local_ipa.sh > /tmp/build.log 2>&1
-          grep -n -E "error:" /tmp/build.log | head -10 | while IFS= read -r line; do
-            echo "::error::$line"
-          done
