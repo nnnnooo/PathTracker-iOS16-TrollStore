@@ -369,35 +369,34 @@ enum PlaceCategory: Equatable, Sendable {
     }
 
     init(_ category: MKPointOfInterestCategory) {
+        let mapped: PlaceCategory
         // 部分地标类型用 rawValue 判断，避免不同系统版本的 API 可用性差异
         switch category.rawValue {
         case "MKPOICategoryLandmark", "MKPOICategoryNationalMonument",
              "MKPOICategoryCastle", "MKPOICategoryFortress", "MKPOICategoryScenicView":
-            self = .landmark
-            return
+            mapped = .landmark
         default:
-            break
+            switch category {
+            case .restaurant, .bakery, .foodMarket, .brewery, .winery, .distillery: mapped = .food
+            case .cafe: mapped = .cafe
+            case .nightlife: mapped = .nightlife
+            case .store: mapped = .shopping
+            case .museum, .library: mapped = .museum
+            case .park, .amusementPark, .zoo, .aquarium: mapped = .park
+            case .nationalPark, .beach, .campground: mapped = .nature
+            case .theater, .movieTheater, .stadium: mapped = .entertainment
+            case .fitnessCenter: mapped = .sports
+            case .publicTransport, .parking, .gasStation, .marina, .carRental, .evCharger: mapped = .transport
+            case .airport: mapped = .airport
+            case .hotel: mapped = .hotel
+            case .hospital, .pharmacy: mapped = .health
+            case .school, .university: mapped = .school
+            case .bank, .atm, .postOffice, .laundry, .restroom, .police, .fireStation: mapped = .other
+            default:
+                mapped = .other
+            }
         }
-
-        switch category {
-        case .restaurant, .bakery, .foodMarket, .brewery, .winery, .distillery: self = .food
-        case .cafe: self = .cafe
-        case .nightlife: self = .nightlife
-        case .store: self = .shopping
-        case .museum, .library: self = .museum
-        case .park, .amusementPark, .zoo, .aquarium: self = .park
-        case .nationalPark, .beach, .campground: self = .nature
-        case .theater, .movieTheater, .stadium: self = .entertainment
-        case .fitnessCenter: self = .sports
-        case .publicTransport, .parking, .gasStation, .marina, .carRental, .evCharger: self = .transport
-        case .airport: self = .airport
-        case .hotel: self = .hotel
-        case .hospital, .pharmacy: self = .health
-        case .school, .university: self = .school
-        case .bank, .atm, .postOffice, .laundry, .restroom, .police, .fireStation: self = .other
-        default:
-            self = .other
-        }
+        self = mapped
     }
 
     static let landmarkCategories: [MKPointOfInterestCategory] = [
@@ -511,13 +510,13 @@ enum PlaceCategory: Equatable, Sendable {
 
     /// 具体类型的中文名（如「面包甜点」「银行」），未知时退回大类名称
     static func displayTitle(forRawValue rawValue: String?) -> String {
-        if let option = option(forRawValue: rawValue) { return option.title }
+        if let match = option(forRawValue: rawValue) { return match.title }
         return PlaceCategory(rawValue: rawValue).label
     }
 
     /// 具体类型的图标，未知时退回大类图标
     static func displaySymbol(forRawValue rawValue: String?) -> String {
-        if let option = option(forRawValue: rawValue) { return option.symbol }
+        if let match = option(forRawValue: rawValue) { return match.symbol }
         return PlaceCategory(rawValue: rawValue).symbol
     }
 }
