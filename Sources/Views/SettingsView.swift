@@ -22,6 +22,7 @@ struct SettingsView: View {
     @AppStorage("wt16.notify.weekly") private var notifyWeekly: Bool = true
     @AppStorage(PhotoFootprints.autoImportEnabledKey) private var autoImportPhotos: Bool = false
     @AppStorage(StintPhotoFetcher.locatedOnlyKey) private var photosLocatedOnly: Bool = false
+    @AppStorage("wt16.onThisDay.enabled") private var showOnThisDay: Bool = true
 
     private enum ImportKind: Identifiable {
         case gpx, backup
@@ -54,6 +55,7 @@ struct SettingsView: View {
             Form {
                 accountSection
                 languageSection
+                memorySection
                 passportStyleSection
                 trackingSection
                 notificationsSection
@@ -240,6 +242,21 @@ struct SettingsView: View {
             }
         } footer: {
             Text("系统权限弹窗的语言会在下次打开 App 时更新。关闭触感反馈后，全应用按钮与交互震动都会停止。")
+        }
+    }
+
+    // MARK: - 2.5 Memory (On This Day)
+
+    private var memorySection: some View {
+        Section {
+            Toggle(isOn: $showOnThisDay) {
+                Label("显示「那年今日」", systemImage: "clock.arrow.circlepath")
+            }
+            .onChange(of: showOnThisDay) { enabled in
+                if enabled { Haptics.selection() }
+            }
+        } footer: {
+            Text("在「今天」页顶部展示往年今日的足迹回忆。")
         }
     }
 
@@ -605,18 +622,6 @@ struct SettingsView: View {
                 } icon: {
                     Image(systemName: "calendar")
                         .foregroundColor(.red)
-                        .frame(width: 24)
-                }
-            }
-
-            NavigationLink {
-                PlaceCategoryPreferencesView()
-            } label: {
-                Label {
-                    Text("常用地点类型")
-                } icon: {
-                    Image(systemName: "square.grid.2x2")
-                        .foregroundColor(.indigo)
                         .frame(width: 24)
                 }
             }
