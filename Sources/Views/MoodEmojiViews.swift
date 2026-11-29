@@ -22,6 +22,19 @@ enum StayMood: String, CaseIterable, Identifiable, Codable, Sendable {
         case .angry: return "生气"
         }
     }
+
+    /// 标准系统 Emoji，用于导出日历备注、分享文案等纯文本场景
+    var emoji: String {
+        switch self {
+        case .party: return "🥳"
+        case .ecstatic: return "😆"
+        case .happy: return "😄"
+        case .neutral: return "😐"
+        case .sad: return "😢"
+        case .frustrated: return "😫"
+        case .angry: return "😡"
+        }
+    }
 }
 
 /// Pure SwiftUI 3D-gradient vector animated mood emoji driven by `TimelineView`

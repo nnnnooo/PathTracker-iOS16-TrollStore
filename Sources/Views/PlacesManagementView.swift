@@ -6,6 +6,7 @@ import CoreLocation
 /// - Tapping any place opens `PlaceRuleEditorSheet` ("调整地点选项") directly.
 struct PlacesManagementView: View {
     @EnvironmentObject private var store: DataStore
+    @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
     @State private var searchText = ""
     @State private var selectedFilter: Filter = .all
     @State private var items: [ManagedPlaceItem] = []
@@ -41,8 +42,9 @@ struct PlacesManagementView: View {
         }
     }
 
-    private var unlabeledCount: Int {
-        items.filter { !$0.hasExplicitCategory }.count
+    /// 已置顶的常用地点类型数量（与设置里的「常用地点类型」同一份配置）
+    private var pinnedTypeCount: Int {
+        categoryPrefs.pinnedEntries.count
     }
 
     private var activeRuleCount: Int {
@@ -104,20 +106,18 @@ struct PlacesManagementView: View {
 
     private var summaryStrip: some View {
         HStack(spacing: 12) {
-            Button {
-                Haptics.selection()
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    selectedFilter = (selectedFilter == .unlabeled) ? .all : .unlabeled
-                }
+            // 左侧归口到「地点类型」管理：筛选胶囊里已有「未标记」，这里不再重复统计
+            NavigationLink {
+                PlaceCategoryPreferencesView()
             } label: {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("\(unlabeledCount)")
+                        Text("\(pinnedTypeCount)")
                             .font(.system(size: 26, weight: .bold, design: .rounded))
                             .monospacedDigit()
                             .foregroundColor(.primary)
                         HStack(spacing: 3) {
-                            Text("未标记")
+                            Text("地点类型")
                                 .font(.subheadline)
                                 .foregroundColor(.secondary)
                             Image(systemName: "chevron.right")
@@ -128,23 +128,19 @@ struct PlacesManagementView: View {
                     Spacer()
                     ZStack {
                         Circle()
-                            .fill(Color(.tertiarySystemFill))
+                            .fill(Color.accentColor.opacity(0.15))
                             .frame(width: 40, height: 40)
-                        Image(systemName: "questionmark")
-                            .font(.body.weight(.bold))
-                            .foregroundColor(.secondary)
+                        Image(systemName: "tag.fill")
+                            .font(.body.weight(.semibold))
+                            .foregroundColor(.accentColor)
                     }
                 }
                 .padding(14)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(selectedFilter == .unlabeled ? Color.accentColor : Color.clear, lineWidth: 1.5)
-                )
                 .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
             .buttonStyle(.plain)
-            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
             Button {
                 Haptics.selection()
@@ -181,12 +177,12 @@ struct PlacesManagementView: View {
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(selectedFilter == .active ? Color.accentColor : Color.clear, lineWidth: 1.5)
+                        .strokeBorder(selectedFilter == .active ? Color.accentColor : Color.clear, lineWidth: 1.5)
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
             .buttonStyle(.plain)
-            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
     }
 
