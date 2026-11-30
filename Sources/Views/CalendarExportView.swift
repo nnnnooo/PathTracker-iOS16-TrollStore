@@ -643,9 +643,39 @@ struct CalendarExportExcludeSheet: View {
 
     @State private var selection: Set<String> = []
 
+    private static let personalExcludeEntries: [PlaceTypeEntry] = PlaceCategoryPreferences.kindEntries.filter {
+        ["home", "work", "school", "mall", "sight"].contains($0.id)
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                Section("个人与常用") {
+                    ForEach(Self.personalExcludeEntries) { entry in
+                        Button {
+                            Haptics.selection()
+                            if selection.contains(entry.id) {
+                                selection.remove(entry.id)
+                            } else {
+                                selection.insert(entry.id)
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: entry.symbol)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(entry.tint)
+                                    .frame(width: 26)
+                                Text(entry.title)
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                Image(systemName: selection.contains(entry.id) ? "checkmark.circle.fill" : "circle")
+                                    .foregroundColor(selection.contains(entry.id) ? .blue : Color(.tertiaryLabel))
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
                 ForEach(PlaceCategoryGroup.allCases) { group in
                     Section(group.title) {
                         ForEach(group.options) { option in

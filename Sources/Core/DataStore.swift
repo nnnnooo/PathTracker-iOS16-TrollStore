@@ -157,6 +157,8 @@ final class DataStore: ObservableObject {
         var photosLocatedOnly: Bool?
         var journeyRoute: String?
         var hapticsEnabled: Bool?
+        var pinnedCategories: [String]?
+        var showOnThisDay: Bool?
     }
 
     private func writeBackupStateBlob(key: String, data: Data) {
@@ -214,7 +216,9 @@ final class DataStore: ObservableObject {
             dismissedTrips: ud.stringArray(forKey: "wt16.trips.dismissedDiscovered"),
             photosLocatedOnly: ud.object(forKey: StintPhotoFetcher.locatedOnlyKey) as? Bool,
             journeyRoute: ud.string(forKey: "wt16.journey.route"),
-            hapticsEnabled: ud.object(forKey: Haptics.enabledKey) as? Bool
+            hapticsEnabled: ud.object(forKey: Haptics.enabledKey) as? Bool,
+            pinnedCategories: PlaceCategoryPreferences.shared.pinned,
+            showOnThisDay: ud.object(forKey: "wt16.onThisDay.enabled") as? Bool
         )
         if let prefsData = try? encoder.encode(prefs) {
             writeBackupStateBlob(key: "user_prefs", data: prefsData)
@@ -363,6 +367,8 @@ final class DataStore: ObservableObject {
             if let v = prefs.photosLocatedOnly { ud.set(v, forKey: StintPhotoFetcher.locatedOnlyKey) }
             if let v = prefs.journeyRoute { ud.set(v, forKey: "wt16.journey.route") }
             if let v = prefs.hapticsEnabled { ud.set(v, forKey: Haptics.enabledKey) }
+            if let v = prefs.pinnedCategories { PlaceCategoryPreferences.shared.setPinned(v) }
+            if let v = prefs.showOnThisDay { ud.set(v, forKey: "wt16.onThisDay.enabled") }
         }
         return summary
     }

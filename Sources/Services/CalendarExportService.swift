@@ -215,14 +215,50 @@ final class CalendarExportService: ObservableObject {
             }
     }
 
+    /// 归一化匹配键：同时兼容手动标记键（如 restaurant/cafe/hotel/sight）与苹果原生 MKPOICategory 键
+    private static func matchingCategoryKeys(for stay: Stay) -> [String] {
+        var keys: [String] = []
+        func appendUnique(_ key: String) {
+            if !keys.contains(key) { keys.append(key) }
+        }
+        if let raw = stay.categoryRaw, !raw.isEmpty {
+            appendUnique(raw)
+            switch raw {
+            case "restaurant": appendUnique("MKPOICategoryRestaurant")
+            case "MKPOICategoryRestaurant": appendUnique("restaurant")
+            case "cafe": appendUnique("MKPOICategoryCafe")
+            case "MKPOICategoryCafe": appendUnique("cafe")
+            case "hotel": appendUnique("MKPOICategoryHotel")
+            case "MKPOICategoryHotel": appendUnique("hotel")
+            case "school":
+                appendUnique("MKPOICategorySchool")
+                appendUnique("MKPOICategoryUniversity")
+            case "MKPOICategorySchool", "MKPOICategoryUniversity":
+                appendUnique("school")
+            case "mall": appendUnique("MKPOICategoryStore")
+            case "MKPOICategoryStore": appendUnique("mall")
+            case "sight", "MKPOICategoryLandmark", "MKPOICategoryNationalMonument", "MKPOICategoryScenicView":
+                appendUnique("sight")
+                appendUnique("MKPOICategoryLandmark")
+            default: break
+            }
+        }
+        if stay.isLandmark {
+            appendUnique("sight")
+            appendUnique("MKPOICategoryLandmark")
+        }
+        return keys
+    }
+
     private func targetCalendar(for stay: Stay?, in calendars: [EKCalendar]) -> EKCalendar? {
         let list = calendars.isEmpty ? writableCalendars() : calendars
 
         if calendarMode == .byCategory, let stay {
-            let key = stay.categoryRaw ?? (stay.isLandmark ? "sight" : nil)
-            if let key, let identifier = calendarByCategory[key],
-               let matched = list.first(where: { $0.calendarIdentifier == identifier }) {
-                return matched
+            for key in Self.matchingCategoryKeys(for: stay) {
+                if let identifier = calendarByCategory[key],
+                   let matched = list.first(where: { $0.calendarIdentifier == identifier }) {
+                    return matched
+                }
             }
         }
 
@@ -258,7 +294,7 @@ final class CalendarExportService: ObservableObject {
                 let hasExplicitCategory = stay.categoryRaw != nil || stay.isLandmark
                 if !hasExplicitCategory { return false }
             }
-            if let raw = stay.categoryRaw, excluded.contains(raw) { return false }
+            if Self.matchingCategoryKeys(for: stay).contains(where: { excluded.contains($0) }) { return false }
 
             switch mode {
             case .unsyncedOnly:

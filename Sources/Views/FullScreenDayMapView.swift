@@ -62,7 +62,11 @@ struct FullScreenDayMapView: View {
     @State private var isDragging = false
     @State private var isOverCancel = false
     @State private var cancelZoneGlobalFrame: CGRect = .zero
-    @State private var undoStack: [[TrackChunk]] = []
+    private struct UndoSnapshot {
+        let affectedIDs: Set<UUID>
+        let beforeChunks: [TrackChunk]
+    }
+    @State private var undoStack: [UndoSnapshot] = []
     @State private var multiSelect = false
     @State private var markedForDeletion = Set<Int>()
     @State private var listExpanded = true
@@ -758,19 +762,22 @@ struct FullScreenDayMapView: View {
         suppressJoystickTap = false
     }
 
-    private func pushUndo() {
-        undoStack.append(chunks)
+    private func pushUndo(for affectedIDs: Set<UUID>) {
+        let before = chunks.filter { affectedIDs.contains($0.id) }
+        undoStack.append(UndoSnapshot(affectedIDs: affectedIDs, beforeChunks: before))
         if undoStack.count > 40 { undoStack.removeFirst() }
     }
 
     private func undo() {
         guard let snapshot = undoStack.popLast() else { return }
-        let currentIDs = Set(chunks.map { $0.id })
-        let snapshotIDs = Set(snapshot.map { $0.id })
-        for id in currentIDs.subtracting(snapshotIDs) {
+        // 仅回滚本次编辑涉及的切片，绝不误删编辑期间后台新录制的轨迹段
+        let beforeIDs = Set(snapshot.beforeChunks.map { $0.id })
+        for id in snapshot.affectedIDs.subtracting(beforeIDs) {
             store.deleteChunk(id: id)
         }
-        store.insertChunksBatch(snapshot)
+        if !snapshot.beforeChunks.isEmpty {
+            store.insertChunksBatch(snapshot.beforeChunks)
+        }
         selectedIndex = nil
         markedForDeletion.removeAll()
         Haptics.light()
@@ -778,7 +785,7 @@ struct FullScreenDayMapView: View {
 
     private func commitDrag(globalIndex: Int, mapCoordinate: CLLocationCoordinate2D) {
         guard let item = items.first(where: { $0.globalIndex == globalIndex }) else { return }
-        pushUndo()
+        pushUndo(for: [item.chunkID])
         // 地图坐标是 GCJ-02，必须转回 WGS-84 再入库
         store.updateTrackPoint(chunkID: item.chunkID, pointIndex: item.pointIndex, newCoordinate: mapCoordinate.asGPS)
         Haptics.success()
@@ -800,7 +807,7 @@ struct FullScreenDayMapView: View {
     private func deleteCurrent() {
         guard let selectedIndex,
               let item = items.first(where: { $0.globalIndex == selectedIndex }) else { return }
-        pushUndo()
+        pushUndo(for: [item.chunkID])
         store.deleteTrackPoints([item.chunkID: Set([item.pointIndex])])
         self.selectedIndex = nil
         Haptics.medium()
@@ -814,7 +821,7 @@ struct FullScreenDayMapView: View {
             grouped[item.chunkID, default: []].insert(item.pointIndex)
         }
         guard !grouped.isEmpty else { return }
-        pushUndo()
+        pushUndo(for: Set(grouped.keys))
         store.deleteTrackPoints(grouped)
         markedForDeletion.removeAll()
         multiSelect = false
@@ -1145,6 +1152,10 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         hasher.combine(showsDots)
         hasher.combine(isEditable)
         hasher.combine(showsUserLocation)
+        for chunk in chunks {
+            hasher.combine(chunk.id)
+            hasher.combine(chunk.modeRaw)
+        }
         for item in items {
             hasher.combine(item.point.latitude)
             hasher.combine(item.point.longitude)
@@ -1328,13 +1339,15 @@ struct EditableDayTrackMapView: UIViewRepresentable {
             map.isScrollEnabled = !(parent.isEditable && parent.dragModeEnabled)
 
             let original = parent.items.first(where: { $0.globalIndex == index })?.coordinateOnMap
-            selectionAnnotation?.coordinate = original ?? coordinate ?? map.centerCoordinate
 
             if shouldCancel {
+                selectionAnnotation?.coordinate = original ?? coordinate ?? map.centerCoordinate
                 parent.onDragEnded(index, original ?? coordinate ?? map.centerCoordinate, true)
             } else if let coordinate {
+                selectionAnnotation?.coordinate = coordinate
                 parent.onDragEnded(index, coordinate, false)
             } else {
+                selectionAnnotation?.coordinate = original ?? map.centerCoordinate
                 parent.onDragEnded(index, original ?? map.centerCoordinate, true)
             }
         }
@@ -1350,11 +1363,16 @@ struct EditableDayTrackMapView: UIViewRepresentable {
             guard let index = draggingIndex,
                   let coordinate = draggingCoordinate,
                   let position = parent.items.firstIndex(where: { $0.globalIndex == index }) else { return }
+            let currentChunkID = parent.items[position].chunkID
 
             var coords: [CLLocationCoordinate2D] = []
-            if position > 0 { coords.append(parent.items[position - 1].coordinateOnMap) }
+            if position > 0, parent.items[position - 1].chunkID == currentChunkID {
+                coords.append(parent.items[position - 1].coordinateOnMap)
+            }
             coords.append(coordinate)
-            if position + 1 < parent.items.count { coords.append(parent.items[position + 1].coordinateOnMap) }
+            if position + 1 < parent.items.count, parent.items[position + 1].chunkID == currentChunkID {
+                coords.append(parent.items[position + 1].coordinateOnMap)
+            }
             guard coords.count >= 2 else { return }
 
             var line = coords

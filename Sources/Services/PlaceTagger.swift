@@ -108,7 +108,22 @@ final class PlaceTagger: ObservableObject {
             } else if outcome == .offline {
                 return
             }
-            store.upsertStay(stay)
+            // 回写前重新拉取最新记录，避免异步网络等待期间覆盖用户手动编辑或定位引擎写入的离开时间
+            if var latest = store.stays.first(where: { $0.id == stay.id }) {
+                latest.countryCode = stay.countryCode ?? latest.countryCode
+                latest.country = stay.country ?? latest.country
+                latest.region = stay.region ?? latest.region
+                latest.city = stay.city ?? latest.city
+                latest.street = stay.street ?? latest.street
+                latest.timeZoneID = stay.timeZoneID ?? latest.timeZoneID
+                latest.placeName = stay.placeName ?? latest.placeName
+                if latest.categoryRaw == nil && !PlaceCategory.chosenRawValues.contains(latest.categoryRaw ?? "") {
+                    latest.categoryRaw = stay.categoryRaw
+                    latest.isLandmark = stay.isLandmark
+                }
+                latest.tagState = stay.tagState
+                store.upsertStay(latest)
+            }
             pendingCount = store.stays.filter { $0.tagState == .pending }.count
             if !isBackground {
                 try? await Task.sleep(nanoseconds: 1_300_000_000)

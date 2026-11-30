@@ -10,8 +10,22 @@ enum RootTab: Int, Hashable {
 }
 
 struct RootTabView: View {
+    @EnvironmentObject private var store: DataStore
     @State private var selectedTab: RootTab = .today
     @State private var showingSettings = false
+    @State private var activeSheet: ActiveSheet?
+
+    private enum ActiveSheet: Identifiable {
+        case settings
+        case stay(Stay)
+
+        var id: String {
+            switch self {
+            case .settings: return "settings"
+            case .stay(let stay): return "stay-\(stay.id.uuidString)"
+            }
+        }
+    }
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -48,8 +62,37 @@ struct RootTabView: View {
         .onChange(of: selectedTab) { _ in
             Haptics.selection()
         }
-        .sheet(isPresented: $showingSettings) {
-            SettingsView()
+        .onChange(of: showingSettings) { show in
+            if show {
+                activeSheet = .settings
+            } else if case .settings = activeSheet {
+                activeSheet = nil
+            }
         }
+        .onOpenURL { url in
+            handleDeepLink(url)
+        }
+        .sheet(item: $activeSheet, onDismiss: {
+            showingSettings = false
+        }) { sheet in
+            switch sheet {
+            case .settings:
+                SettingsView()
+            case .stay(let stay):
+                StayDetailSheet(stay: stay)
+            }
+        }
+    }
+
+    private func handleDeepLink(_ url: URL) {
+        guard url.scheme?.lowercased() == "waytrace16",
+              url.host?.lowercased() == "stay",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let idString = components.queryItems?.first(where: { $0.name == "id" })?.value,
+              let stayID = UUID(uuidString: idString),
+              let stay = store.stays.first(where: { $0.id == stayID }) else { return }
+        selectedTab = .today
+        showingSettings = false
+        activeSheet = .stay(stay)
     }
 }
