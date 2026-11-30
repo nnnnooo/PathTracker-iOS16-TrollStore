@@ -387,7 +387,7 @@ enum PlaceCategory: Equatable, Sendable {
              "MKPOICategoryMarina", "MKPOICategoryCarRental", "MKPOICategoryEVCharger":
             return .transport
         case "MKPOICategoryAirport": return .airport
-        case "MKPOICategoryHotel": return .hotel
+        case "hotel", "MKPOICategoryHotel": return .hotel
         case "MKPOICategoryHospital", "MKPOICategoryPharmacy": return .health
         // 日常扩展类型
         case "hair_salon": return .hairSalon
