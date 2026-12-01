@@ -65,7 +65,7 @@ struct TodayView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                LazyVStack(alignment: .leading, spacing: 16) {
                     if isToday {
                         trackingStatusCard
                         if let reunion = reunionMoment, dismissedReunionKey != todayKey {
@@ -84,7 +84,7 @@ struct TodayView: View {
                         shareDaySection
                     }
                 }
-                .padding(.horizontal)
+                .padding(.horizontal, 16)
                 .padding(.top, 10)
                 .padding(.bottom, isToday ? 24 : 76)
             }
@@ -442,7 +442,8 @@ struct TodayView: View {
                         Button("暂停到明天早上") {
                             Haptics.medium()
                             let cal = Calendar.current
-                            let tomorrow = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: Date()))!
+                            let todayStart = cal.startOfDay(for: Date())
+                            let tomorrow = cal.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
                             engine.pause(until: tomorrow.addingTimeInterval(7 * 3600))
                         }
                     }
@@ -1397,8 +1398,8 @@ private struct MoveDetailSheet: View {
     }
 
     private var departureStay: Stay? {
-        let candidates = store.stays(on: startDate)
-        let matching = candidates.filter { stay in
+        // 直接从全量 stays 按 ±30 分钟窗口匹配，兼容午夜 23:55 离开、00:02 才开始记轨迹的跨天场景
+        let matching = store.stays.filter { stay in
             let refTime = stay.departure ?? stay.arrival
             guard refTime <= startDate.addingTimeInterval(600),
                   abs(refTime.timeIntervalSince(startDate)) <= 1800 else { return false }
@@ -1414,8 +1415,7 @@ private struct MoveDetailSheet: View {
     }
 
     private var arrivalStay: Stay? {
-        let candidates = store.stays(on: endDate)
-        let matching = candidates.filter { stay in
+        let matching = store.stays.filter { stay in
             guard stay.arrival >= endDate.addingTimeInterval(-600),
                   abs(stay.arrival.timeIntervalSince(endDate)) <= 1800 else { return false }
             if let lastLoc = lastPointLocation {

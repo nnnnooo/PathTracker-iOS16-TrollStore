@@ -87,8 +87,8 @@ struct StatsView: View {
         switch period {
         case .week:
             for offset in (0..<7).reversed() {
-                let day = cal.date(byAdding: .day, value: -offset, to: today)!
-                let next = cal.date(byAdding: .day, value: 1, to: day)!
+                guard let day = cal.date(byAdding: .day, value: -offset, to: today),
+                      let next = cal.date(byAdding: .day, value: 1, to: day) else { continue }
                 let wd = cal.component(.weekday, from: day)
                 let label = (wd >= 1 && wd <= 7) ? weekdayNames[wd] : "\(wd)"
                 let dayChunks = ground.filter { $0.startDate >= day && $0.startDate < next }
@@ -104,8 +104,8 @@ struct StatsView: View {
             }
         case .month:
             for offset in (0..<30).reversed() {
-                let day = cal.date(byAdding: .day, value: -offset, to: today)!
-                let next = cal.date(byAdding: .day, value: 1, to: day)!
+                guard let day = cal.date(byAdding: .day, value: -offset, to: today),
+                      let next = cal.date(byAdding: .day, value: 1, to: day) else { continue }
                 let label = "\(cal.component(.day, from: day))"
                 let dayChunks = ground.filter { $0.startDate >= day && $0.startDate < next }
                 let byMode = Dictionary(grouping: dayChunks) { $0.mode }
@@ -119,10 +119,10 @@ struct StatsView: View {
                 }
             }
         case .year:
-            let startOfMonth = cal.date(from: cal.dateComponents([.year, .month], from: today))!
+            let startOfMonth = cal.date(from: cal.dateComponents([.year, .month], from: today)) ?? today
             for offset in (0..<12).reversed() {
-                let m = cal.date(byAdding: .month, value: -offset, to: startOfMonth)!
-                let next = cal.date(byAdding: .month, value: 1, to: m)!
+                guard let m = cal.date(byAdding: .month, value: -offset, to: startOfMonth),
+                      let next = cal.date(byAdding: .month, value: 1, to: m) else { continue }
                 let label = "\(cal.component(.month, from: m))月"
                 let mChunks = ground.filter { $0.startDate >= m && $0.startDate < next }
                 let byMode = Dictionary(grouping: mChunks) { $0.mode }
@@ -511,7 +511,7 @@ struct StatsView: View {
                         .foregroundColor(.secondary)
                 }
                 if tagger.pendingCount > 0 {
-                    Text("⏳ 还有 \(Self.formattedInt(tagger.pendingCount)) 个地点正在识别，国家和城市的数字还会增加。")
+                    Label("还有 \(Self.formattedInt(tagger.pendingCount)) 个地点正在识别，国家和城市的数字还会增加。", systemImage: "hourglass")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
