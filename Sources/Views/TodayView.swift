@@ -41,6 +41,10 @@ struct TodayView: View {
     @State private var showNoTrackAlert = false
     /// 点击顶部状态胶囊展开详细状态说明（递增触发计数，保证每次点击必弹）
     @State private var statusPopoverTrigger = 0
+    /// 点击小屏地图右上角定位按钮时递增（用于休眠态单次飞回）
+    @State private var mapCenterUserToken = 0
+    /// 苹果地图同款蓝点跟随开关（拖动地图自动解除）
+    @State private var isFollowingUser = false
 
     private var isToday: Bool { Calendar.current.isDateInToday(selectedDate) }
     private var todayKey: String { LocationDiagnostics.currentDayKey() }
@@ -413,8 +417,9 @@ struct TodayView: View {
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
-                } else if let stay = engine.openStay {
-                    Label(stay.displayName, systemImage: "mappin.circle.fill")
+                } else if let open = engine.openStay {
+                    let liveStay = store.stays.first(where: { $0.id == open.id }) ?? open
+                    Label(liveStay.displayName, systemImage: "mappin.circle.fill")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                         .lineLimit(1)
@@ -584,7 +589,9 @@ struct TodayView: View {
                 stays: dayStays,
                 currentLocation: isToday ? engine.currentLocation : nil,
                 isSleeping: isToday && engine.isSleeping,
-                sleepingStayID: isToday ? engine.openStay?.id : nil
+                sleepingStayID: isToday ? engine.openStay?.id : nil,
+                isFollowingUser: $isFollowingUser,
+                centerOnUserToken: mapCenterUserToken
             )
             .id(Calendar.current.startOfDay(for: selectedDate))
 
@@ -617,19 +624,43 @@ struct TodayView: View {
                     Spacer(minLength: 8)
 
                     if isToday && engine.isSleeping {
+                        Label(engine.isShortRangePatrol ? "短距巡检" : (engine.isSettled ? "围栏休眠中" : "省电待机"), systemImage: engine.isShortRangePatrol ? "dot.radiowaves.left.and.right" : "moon.zzz.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(engine.isShortRangePatrol ? .teal : .indigo)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .allowsHitTesting(false)
+                    }
+                }
+                .padding(12)
+            }
+
+            if isToday && (engine.currentLocation != nil || engine.openStay != nil || !engine.pendingPoints.isEmpty) {
+                VStack {
+                    HStack {
+                        Spacer()
                         Button {
                             Haptics.selection()
-                            statusPopoverTrigger &+= 1
+                            isFollowingUser.toggle()
+                            if isFollowingUser {
+                                mapCenterUserToken &+= 1
+                            }
                         } label: {
-                            Label(engine.isSettled ? "围栏休眠中" : "省电待机", systemImage: "moon.zzz.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.indigo)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(.ultraThinMaterial, in: Capsule())
+                            Image(systemName: isFollowingUser ? "location.fill" : "location")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(isFollowingUser ? .white : .accentColor)
+                                .frame(width: 36, height: 36)
+                                .background(
+                                    isFollowingUser ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.ultraThinMaterial),
+                                    in: Circle()
+                                )
+                                .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(isFollowingUser ? "停止跟随当前位置" : "跟随当前位置")
                     }
+                    Spacer()
                 }
                 .padding(12)
             }

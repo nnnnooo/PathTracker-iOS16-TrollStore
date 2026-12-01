@@ -868,6 +868,11 @@ struct WayMilestonesDetailView: View {
             withAnimation(.spring(response: 0.55, dampingFraction: 0.8)) {
                 appeared = true
             }
+            // 进入里程碑页后在空闲时异步预热 Metal/SceneKit 渲染管线，避免首次点开奖牌卡顿
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                Medal3DViewPool.shared.warmUpIfNeeded()
+            }
         }
     }
 
@@ -1085,10 +1090,16 @@ private struct WaySheetMediumEnforcer: UIViewControllerRepresentable {
             var current: UIViewController? = self
             while let vc = current {
                 if let sheet = vc.sheetPresentationController {
-                    sheet.detents = [.medium()]
-                    sheet.selectedDetentIdentifier = .medium
-                    sheet.prefersGrabberVisible = true
-                    sheet.prefersScrollingExpandsWhenScrolledToEdge = false
+                    if sheet.selectedDetentIdentifier != .medium {
+                        sheet.detents = [.medium()]
+                        sheet.selectedDetentIdentifier = .medium
+                    }
+                    if !sheet.prefersGrabberVisible {
+                        sheet.prefersGrabberVisible = true
+                    }
+                    if sheet.prefersScrollingExpandsWhenScrolledToEdge {
+                        sheet.prefersScrollingExpandsWhenScrolledToEdge = false
+                    }
                     break
                 }
                 current = vc.parent
@@ -1113,6 +1124,56 @@ private final class MedalTexturePack: NSObject {
     }
 }
 
+/// 复用单个已预热的 SCNView，避免每次弹窗都销毁/重建 Metal 上下文并同步编译 PBR 着色器
+@MainActor
+private final class Medal3DViewPool {
+    static let shared = Medal3DViewPool()
+
+    private var cachedView: SCNView?
+    private var didWarmUp = false
+
+    func obtainView() -> SCNView {
+        if let existing = cachedView {
+            existing.removeFromSuperview()
+            existing.gestureRecognizers?.forEach { existing.removeGestureRecognizer($0) }
+            return existing
+        }
+        let view = SCNView(frame: CGRect(x: 0, y: 0, width: 230, height: 230))
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.antialiasingMode = .none
+        view.preferredFramesPerSecond = 60
+        view.allowsCameraControl = false
+        view.autoenablesDefaultLighting = false
+        cachedView = view
+        return view
+    }
+
+    func warmUpIfNeeded() {
+        guard !didWarmUp else { return }
+        didWarmUp = true
+        let view = obtainView()
+        let dummy = SCNScene()
+        let mat = SCNMaterial()
+        mat.lightingModel = .physicallyBased
+        mat.metalness.contents = 0.9
+        mat.roughness.contents = 0.2
+        let geo = SCNSphere(radius: 0.1)
+        geo.materials = [mat]
+        dummy.rootNode.addChildNode(SCNNode(geometry: geo))
+        view.prepare([dummy], completionHandler: nil)
+    }
+
+    func prepareScene(_ scene: SCNScene) async {
+        let view = obtainView()
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            view.prepare([scene]) { _ in
+                cont.resume()
+            }
+        }
+    }
+}
+
 private struct WayMedal3DSceneView: UIViewRepresentable {
     let status: WayMilestoneProgress.Status
     let prebuiltScene: SCNScene
@@ -1129,15 +1190,9 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> SCNView {
-        let view = SCNView(frame: .zero)
-        view.backgroundColor = .clear
-        view.isOpaque = false
-        view.antialiasingMode = .multisampling2X
-        view.preferredFramesPerSecond = 60
-        view.allowsCameraControl = false
-        view.autoenablesDefaultLighting = false
-
+        let view = Medal3DViewPool.shared.obtainView()
         view.scene = prebuiltScene
+        prebuiltRoot.eulerAngles = SCNVector3(0.04, 0, 0)
         context.coordinator.medalRoot = prebuiltRoot
         context.coordinator.currentMedalID = status.id
 
@@ -1148,20 +1203,15 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
         doubleTap.numberOfTapsRequired = 2
         view.addGestureRecognizer(doubleTap)
 
-        if status.isReached {
-            context.coordinator.playEntranceSpin()
-        }
         return view
     }
 
     func updateUIView(_ uiView: SCNView, context: Context) {
         guard context.coordinator.currentMedalID != status.id else { return }
         uiView.scene = prebuiltScene
+        prebuiltRoot.eulerAngles = SCNVector3(0.04, 0, 0)
         context.coordinator.medalRoot = prebuiltRoot
         context.coordinator.currentMedalID = status.id
-        if status.isReached {
-            context.coordinator.playEntranceSpin()
-        }
     }
 
     // MARK: - Coordinator (60fps Gesture + Inertia + Snap)
@@ -2016,10 +2066,16 @@ struct WayMilestoneDetailSheet: View {
             }
             .padding(.top, 14)
             .task(id: status.id) {
-                let built = await Task.detached(priority: .userInitiated) {
+                // 并行等待半屏弹窗滑出动画落稳（0.30s）与后台 3D 场景构建，避免弹窗中途抢占主线程掉帧
+                async let settleAnim: Void = { try? await Task.sleep(nanoseconds: 300_000_000) }()
+                async let builtTask = Task.detached(priority: .userInitiated) {
                     WayMedal3DSceneView.buildSceneOffMain(for: status)
                 }.value
-                withAnimation(.easeInOut(duration: 0.18)) {
+                let built = await builtTask
+                await Medal3DViewPool.shared.prepareScene(built.scene)
+                await settleAnim
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeInOut(duration: 0.22)) {
                     prepared3D = built
                 }
             }

@@ -19,6 +19,46 @@ final class StayAnnotation: NSObject, MKAnnotation {
     }
 }
 
+extension MKCoordinateRegion {
+    /// 计算防崩溃、支持跨太平洋/跨日界线的安全地图取景范围（绝不触发 MKMapView setRegion Invalid Region 异常）
+    static func safeFitting(
+        _ coordinates: [CLLocationCoordinate2D],
+        paddingFactor: Double = 1.55,
+        minDelta: Double = 0.008
+    ) -> MKCoordinateRegion? {
+        let valid = coordinates.filter { CLLocationCoordinate2DIsValid($0) && $0.latitude.isFinite && $0.longitude.isFinite }
+        guard !valid.isEmpty else { return nil }
+
+        let lats = valid.map(\.latitude)
+        guard let minLat = lats.min(), let maxLat = lats.max() else { return nil }
+        let centerLat = max(-85.0, min(85.0, (minLat + maxLat) / 2.0))
+        let latDelta = min(160.0, max(minDelta, (maxLat - minLat) * paddingFactor))
+
+        let lons = valid.map(\.longitude).sorted()
+        var widestGap = (lons[0] + 360.0) - lons[lons.count - 1]
+        var westLon = lons[0]
+        for i in 0..<(lons.count - 1) {
+            let gap = lons[i + 1] - lons[i]
+            if gap > widestGap {
+                widestGap = gap
+                westLon = lons[i + 1]
+            }
+        }
+        let coveredLon = max(0.0, 360.0 - widestGap)
+        var centerLon = westLon + coveredLon / 2.0
+        if centerLon > 180.0 { centerLon -= 360.0 }
+        if centerLon < -180.0 { centerLon += 360.0 }
+        // MapKit 在 longitudeDelta > 180° 时会出现相机缩放异常，跨洲时收敛系数并严格限制在 175° 以内
+        let effectiveLonPad = coveredLon > 60.0 ? 1.32 : paddingFactor
+        let lonDelta = min(175.0, max(minDelta, coveredLon * effectiveLonPad))
+
+        return MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
+            span: MKCoordinateSpan(latitudeDelta: latDelta, longitudeDelta: lonDelta)
+        )
+    }
+}
+
 struct DayRouteMapView: UIViewRepresentable {
     let chunks: [TrackChunk]
     let pendingPoints: [TrackPoint]
@@ -26,8 +66,10 @@ struct DayRouteMapView: UIViewRepresentable {
     let currentLocation: CLLocation?
     var isSleeping: Bool = false
     var sleepingStayID: UUID? = nil
+    var isFollowingUser: Binding<Bool> = .constant(false)
+    var centerOnUserToken: Int = 0
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
     func makeUIView(context: Context) -> MKMapView {
         let map = MKMapView()
@@ -41,6 +83,7 @@ struct DayRouteMapView: UIViewRepresentable {
     }
 
     func updateUIView(_ map: MKMapView, context: Context) {
+        context.coordinator.parent = self
         // 保持双指缩放与单指拖动始终可用
         map.isZoomEnabled = true
         map.isScrollEnabled = true
@@ -52,7 +95,8 @@ struct DayRouteMapView: UIViewRepresentable {
 
         let activeSleepID = isSleeping ? sleepingStayID : nil
         context.coordinator.sleepingStayID = activeSleepID
-        let signature = "\(chunks.map(\.id.uuidString).joined())|\(pendingPoints.count)|\(stays.map(\.id.uuidString).joined())|\(showLive)|\(activeSleepID?.uuidString ?? "")"
+        let staysSig = stays.map { "\($0.id.uuidString):\($0.displayName):\($0.categoryRaw ?? ""):\($0.isLandmark)" }.joined(separator: ",")
+        let signature = "\(chunks.map(\.id.uuidString).joined())|\(pendingPoints.count)|\(staysSig)|\(showLive)|\(activeSleepID?.uuidString ?? "")"
         var allCoords: [CLLocationCoordinate2D] = []
 
         // 轨迹/停留点/实时点有变化时，只刷新绘制内容，不动视角
@@ -124,25 +168,40 @@ struct DayRouteMapView: UIViewRepresentable {
             }
         }
 
+        // 苹果地图同款跟随模式：开启时使用 MKUserTrackingMode.follow 平滑跟随蓝点，手动拖动地图后自动解除
+        if isFollowingUser.wrappedValue {
+            if map.showsUserLocation {
+                if map.userTrackingMode != .follow {
+                    map.setUserTrackingMode(.follow, animated: true)
+                }
+                context.coordinator.hasFittedInitialRegion = true
+                return
+            } else if centerOnUserToken != context.coordinator.lastCenterUserToken {
+                // 休眠态蓝点已关闭：单次平滑飞到当前停留点后自动退出跟随态
+                context.coordinator.lastCenterUserToken = centerOnUserToken
+                if let target = currentLocation?.coordinate.onMap ?? pendingPoints.last?.coordinate.onMap ?? stays.last?.coordinate.onMap,
+                   CLLocationCoordinate2DIsValid(target) {
+                    let region = MKCoordinateRegion(center: target, latitudinalMeters: 1200, longitudinalMeters: 1200)
+                    map.setRegion(region, animated: true)
+                    context.coordinator.hasFittedInitialRegion = true
+                }
+                let binding = isFollowingUser
+                DispatchQueue.main.async { binding.wrappedValue = false }
+                return
+            }
+        } else if map.userTrackingMode != .none {
+            map.setUserTrackingMode(.none, animated: false)
+        }
+
         // 仅在首次加载（或外部通过 .id 重置 Coordinator）时自动取景一次。
         // 此后无论 pendingPoints / currentLocation 如何刷新，都不再重置用户视角。
         guard !context.coordinator.hasFittedInitialRegion else { return }
 
-        // Explicit padded MKCoordinateRegion (avoids iOS 16 bounds==.zero edgePadding bug that clips top/bottom pins)
-        if !allCoords.isEmpty {
-            let lats = allCoords.map(\.latitude)
-            let lons = allCoords.map(\.longitude)
-            let minLat = lats.min()!, maxLat = lats.max()!
-            let minLon = lons.min()!, maxLon = lons.max()!
-            let latDelta = max(0.008, (maxLat - minLat) * 1.55)
-            let lonDelta = max(0.008, (maxLon - minLon) * 1.55)
-            let region = MKCoordinateRegion(
-                center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2.0, longitude: (minLon + maxLon) / 2.0),
-                span: MKCoordinateSpan(latitudeDelta: latDelta, longitudeDelta: lonDelta)
-            )
+        // 使用支持跨日界线且严格限幅的安全区域计算，防止跨洲轨迹触发 MKMapView Invalid Region 闪退
+        if let region = MKCoordinateRegion.safeFitting(allCoords, paddingFactor: 1.55, minDelta: 0.008) {
             map.setRegion(region, animated: false)
             context.coordinator.hasFittedInitialRegion = true
-        } else if let loc = currentLocation {
+        } else if let loc = currentLocation, CLLocationCoordinate2DIsValid(loc.coordinate.onMap) {
             let region = MKCoordinateRegion(center: loc.coordinate.onMap, latitudinalMeters: 2000, longitudinalMeters: 2000)
             map.setRegion(region, animated: false)
             context.coordinator.hasFittedInitialRegion = true
@@ -150,13 +209,28 @@ struct DayRouteMapView: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
+        var parent: DayRouteMapView
         var lastSignature: String = ""
         /// 是否已经完成首次自动取景（只允许一次）
         var hasFittedInitialRegion = false
+        var lastCenterUserToken: Int = 0
         /// 用户是否手动拖动/缩放过地图
         var userHasInteracted = false
         /// 休眠态下需要挂 Zzz 睡眠动画的当前停留点 ID
         var sleepingStayID: UUID?
+
+        init(parent: DayRouteMapView) {
+            self.parent = parent
+        }
+
+        func mapView(_ mapView: MKMapView, didChange mode: MKUserTrackingMode, animated: Bool) {
+            if mode == .none, parent.isFollowingUser.wrappedValue {
+                let binding = parent.isFollowingUser
+                DispatchQueue.main.async {
+                    binding.wrappedValue = false
+                }
+            }
+        }
 
         private static let sleepLayerName = "waytrace.sleepZzz"
 
