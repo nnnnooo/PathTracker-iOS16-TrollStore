@@ -521,6 +521,11 @@ final class PlaceCategoryPreferences: ObservableObject {
         }
     }
 
+    func moveCustomCategories(from source: IndexSet, to destination: Int) {
+        customCategories.move(fromOffsets: source, toOffset: destination)
+        persistCustomCategories()
+    }
+
     // MARK: - 写入：内置类型自定义名称 / 图标 / 颜色
 
     func setOverride(for id: String, title: String, symbol: String, color: PlaceCategoryColor) {

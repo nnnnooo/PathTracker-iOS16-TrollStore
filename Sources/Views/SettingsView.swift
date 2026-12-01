@@ -918,19 +918,20 @@ private struct ProfileEditorSheet: View {
         NavigationStack {
             Form {
                 Section {
+                    let hasAvatar = avatarStore.avatarImage != nil
                     VStack(spacing: 12) {
                         ProfileAvatarView(size: 84, fontSize: 36)
                             .overlay(Circle().stroke(Color.primary.opacity(0.10), lineWidth: 1))
                             .shadow(color: .black.opacity(0.10), radius: 6, y: 3)
 
                         PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                            Label(avatarStore.avatarImage == nil ? "选择头像照片" : "更换头像照片", systemImage: "photo.on.rectangle")
+                            Label(hasAvatar ? "更换头像照片" : "选择头像照片", systemImage: "photo.on.rectangle")
                                 .font(.subheadline.weight(.semibold))
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
 
-                        if avatarStore.avatarImage != nil {
+                        if hasAvatar {
                             Button("恢复默认首字头像", role: .destructive) {
                                 Haptics.selection()
                                 avatarStore.removeAvatar()
@@ -1397,6 +1398,7 @@ private struct PendingCustomDelete: Identifiable {
 struct PlaceCategoryPreferencesView: View {
     @EnvironmentObject private var store: DataStore
     @ObservedObject private var prefs = PlaceCategoryPreferences.shared
+    @Environment(\.editMode) private var editMode
 
     @State private var editorTarget: CategoryEditorTarget?
     @State private var pendingDelete: PendingCustomDelete?
@@ -1444,9 +1446,11 @@ struct PlaceCategoryPreferencesView: View {
                         }
                         .buttonStyle(.plain)
 
-                        Image(systemName: "line.3.horizontal")
-                            .font(.caption)
-                            .foregroundColor(Color(.tertiaryLabel))
+                        if editMode?.wrappedValue.isEditing != true {
+                            Image(systemName: "line.3.horizontal")
+                                .font(.caption)
+                                .foregroundColor(Color(.tertiaryLabel))
+                        }
                     }
                 }
                 .onMove { source, destination in
@@ -1527,6 +1531,9 @@ struct PlaceCategoryPreferencesView: View {
                                 Label("删除", systemImage: "trash")
                             }
                         }
+                    }
+                    .onMove { source, destination in
+                        prefs.moveCustomCategories(from: source, to: destination)
                     }
 
                     Button {

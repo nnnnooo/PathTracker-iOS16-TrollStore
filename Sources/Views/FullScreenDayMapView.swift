@@ -58,6 +58,8 @@ struct FullScreenDayMapView: View {
     @State private var selectedIndex: Int?
     @State private var focusToken = 0
     @State private var resetToken = 0
+    @State private var locateUserToken = 0
+    @State private var isFollowingUser = false
     @State private var dragMode = false
     @State private var isDragging = false
     @State private var isOverCancel = false
@@ -201,6 +203,9 @@ struct FullScreenDayMapView: View {
             selectedIndex: isEditing ? selectedIndex : nil,
             focusToken: focusToken,
             resetToken: resetToken,
+            locateUserToken: locateUserToken,
+            isFollowingUser: $isFollowingUser,
+            currentLocation: currentLocation,
             isEditable: isEditing,
             showsDots: showsDots,
             dragModeEnabled: isEditing && dragMode,
@@ -263,7 +268,29 @@ struct FullScreenDayMapView: View {
                 ) {
                     showBrowseDots.toggle()
                 }
-                circleButton("viewfinder", label: "复位全景") { resetToken += 1 }
+                if currentLocation != nil {
+                    Button {
+                        Haptics.selection()
+                        isFollowingUser.toggle()
+                        if isFollowingUser {
+                            locateUserToken += 1
+                        }
+                    } label: {
+                        Image(systemName: isFollowingUser ? "location.fill" : "location")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundColor(isFollowingUser ? .white : .accentColor)
+                            .frame(width: 38, height: 38)
+                            .background(
+                                isFollowingUser ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.ultraThinMaterial),
+                                in: Circle()
+                            )
+                    }
+                    .accessibilityLabel(isFollowingUser ? "停止跟随当前位置" : "跟随当前位置")
+                }
+                circleButton("viewfinder", label: "复位全景") {
+                    isFollowingUser = false
+                    resetToken += 1
+                }
                 circleButton("xmark", label: "关闭") { onClose() }
             }
         }
@@ -905,15 +932,15 @@ final class DayTrackOverlayRenderer: MKOverlayRenderer {
 
         for line in track.lines where line.coords.count >= 2 {
             let path = CGMutablePath()
-            var started = false
+            var prevCoord: CLLocationCoordinate2D?
             for coord in line.coords {
                 let point = self.point(for: MKMapPoint(coord))
-                if started {
+                if let prev = prevCoord, abs(coord.longitude - prev.longitude) <= 180.0 {
                     path.addLine(to: point)
                 } else {
                     path.move(to: point)
-                    started = true
                 }
+                prevCoord = coord
             }
             context.addPath(path)
             context.setStrokeColor(line.color.cgColor)
@@ -1047,6 +1074,9 @@ struct EditableDayTrackMapView: UIViewRepresentable {
     let selectedIndex: Int?
     let focusToken: Int
     let resetToken: Int
+    let locateUserToken: Int
+    @Binding var isFollowingUser: Bool
+    let currentLocation: CLLocation?
     /// 浏览模式为 false 时，地图上任何选中/拖动交互都会被拒绝
     let isEditable: Bool
     /// 是否绘制原始落点
@@ -1127,11 +1157,30 @@ struct EditableDayTrackMapView: UIViewRepresentable {
 
         if !coordinator.didFitInitialRegion {
             coordinator.didFitInitialRegion = true
-            coordinator.fitAll(map: map, items: items, stays: stays, animated: false)
+            coordinator.fitAll(map: map, items: items, stays: stays, pendingPoints: pendingPoints, currentLocation: currentLocation, animated: false)
             coordinator.lastResetToken = resetToken
+            coordinator.lastLocateUserToken = locateUserToken
         } else if resetToken != coordinator.lastResetToken {
             coordinator.lastResetToken = resetToken
-            coordinator.fitAll(map: map, items: items, stays: stays, animated: true)
+            if map.userTrackingMode != .none {
+                map.setUserTrackingMode(.none, animated: false)
+            }
+            coordinator.fitAll(map: map, items: items, stays: stays, pendingPoints: pendingPoints, currentLocation: currentLocation, animated: true)
+        } else if isFollowingUser {
+            if map.showsUserLocation {
+                if map.userTrackingMode != .follow {
+                    map.setUserTrackingMode(.follow, animated: true)
+                }
+            } else if locateUserToken != coordinator.lastLocateUserToken {
+                coordinator.lastLocateUserToken = locateUserToken
+                if let loc = currentLocation, CLLocationCoordinate2DIsValid(loc.coordinate.onMap) {
+                    let region = MKCoordinateRegion(center: loc.coordinate.onMap, latitudinalMeters: 1000, longitudinalMeters: 1000)
+                    map.setRegion(region, animated: true)
+                }
+                DispatchQueue.main.async { isFollowingUser = false }
+            }
+        } else if map.userTrackingMode != .none {
+            map.setUserTrackingMode(.none, animated: false)
         }
 
         coordinator.syncSelection(map: map, selectedIndex: selectedIndex, items: items)
@@ -1172,6 +1221,7 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         var didFitInitialRegion = false
         var lastFocusToken = -1
         var lastResetToken = -1
+        var lastLocateUserToken = -1
         private(set) var draggingIndex: Int?
 
         private var draggingCoordinate: CLLocationCoordinate2D?
@@ -1449,22 +1499,14 @@ struct EditableDayTrackMapView: UIViewRepresentable {
             }
         }
 
-        func fitAll(map: MKMapView, items: [EditablePointItem], stays: [Stay], animated: Bool) {
+        func fitAll(map: MKMapView, items: [EditablePointItem], stays: [Stay], pendingPoints: [TrackPoint], currentLocation: CLLocation?, animated: Bool) {
             var coords = items.map { $0.coordinateOnMap }
+            coords.append(contentsOf: pendingPoints.map { $0.coordinate.onMap })
             coords.append(contentsOf: stays.map { $0.coordinate.onMap })
-            guard !coords.isEmpty else { return }
-
-            let lats = coords.map { $0.latitude }
-            let lons = coords.map { $0.longitude }
-            guard let minLat = lats.min(), let maxLat = lats.max(),
-                  let minLon = lons.min(), let maxLon = lons.max() else { return }
-
-            let latitudeDelta = max(0.006, (maxLat - minLat) * 1.6)
-            let longitudeDelta = max(0.006, (maxLon - minLon) * 1.6)
-            let region = MKCoordinateRegion(
-                center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2),
-                span: MKCoordinateSpan(latitudeDelta: latitudeDelta, longitudeDelta: longitudeDelta)
-            )
+            if let loc = currentLocation {
+                coords.append(loc.coordinate.onMap)
+            }
+            guard let region = MKCoordinateRegion.safeFitting(coords, paddingFactor: 1.5, minDelta: 0.006) else { return }
             map.setRegion(region, animated: animated)
         }
 
@@ -1575,6 +1617,14 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         }
 
         // MARK: MKMapViewDelegate
+
+        func mapView(_ mapView: MKMapView, didChange mode: MKUserTrackingMode, animated: Bool) {
+            if mode == .none, parent.isFollowingUser {
+                DispatchQueue.main.async {
+                    self.parent.isFollowingUser = false
+                }
+            }
+        }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             if let track = overlay as? DayTrackOverlay {
