@@ -159,6 +159,10 @@ struct StatsView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    AppStoreHeaderBar(title: "统计") {
+                        ProfileToolbarButton(showingSettings: $showingSettings, avatarSize: 34)
+                    }
+
                     Picker("周期", selection: $period) {
                         ForEach(Period.allCases) { p in
                             Text(p.rawValue).tag(p)
@@ -182,12 +186,7 @@ struct StatsView: View {
             }
             .scrollIndicators(.hidden)
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("统计")
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    ProfileToolbarButton(showingSettings: $showingSettings)
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
             .onChange(of: period) { _ in selectedMode = nil }
             .fullScreenCover(isPresented: $showAllRoutesMap) {
                 AllRoutesMapScreen()

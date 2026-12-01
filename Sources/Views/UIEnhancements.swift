@@ -8,7 +8,7 @@ struct GPSSignalBadge: View {
     let location: CLLocation?
     var showAccuracyText: Bool = false
 
-    @State private var showPopover = false
+    @State private var popoverTrigger = 0
     @State private var showHelp = false
 
     private var accuracy: Double? {
@@ -48,7 +48,7 @@ struct GPSSignalBadge: View {
         Button {
             Haptics.selection()
             showHelp = false
-            showPopover = true
+            popoverTrigger &+= 1
         } label: {
             HStack(spacing: 5) {
                 HStack(alignment: .bottom, spacing: 2.2) {
@@ -76,7 +76,7 @@ struct GPSSignalBadge: View {
         }
         .buttonStyle(.plain)
         .background(
-            AlwaysPopoverAnchor(isPresented: $showPopover, layoutTrigger: showHelp) {
+            AlwaysPopoverAnchor(trigger: popoverTrigger, layoutTrigger: showHelp) {
                 GPSSignalPopoverContent(
                     location: location,
                     level: level,
@@ -208,13 +208,122 @@ private struct GPSSignalPopoverContent: View {
     }
 }
 
+/// Tracks popover disappearance regardless of whether dismissal was interactive or programmatic.
+private final class PopoverHostingController<Content: View>: UIHostingController<Content> {
+    var onDisappear: (() -> Void)?
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || presentingViewController == nil {
+            onDisappear?()
+        }
+    }
+}
+
+/// Single shared popover presenter for iPhone on iOS 16+.
+/// Handles rapid taps, mid-dismissal transitions, and swapping between popovers without ever getting stuck.
+@MainActor
+private final class PopoverPresenter: NSObject, UIPopoverPresentationControllerDelegate {
+    static let shared = PopoverPresenter()
+
+    private(set) weak var activeController: UIViewController?
+    private(set) weak var activeAnchor: UIView?
+    private var requestID: Int = 0
+
+    func present<Content: View>(from anchor: UIView, width: CGFloat, content: Content) {
+        requestID &+= 1
+        let currentID = requestID
+
+        guard let window = anchor.window,
+              var presenter = anchor.nearestViewController ?? window.rootViewController else { return }
+        while let parent = presenter.presentingViewController,
+              (presenter.modalPresentationStyle == .popover || presenter.isBeingDismissed) {
+            presenter = parent
+        }
+
+        let doPresent: () -> Void = { [weak self, weak anchor, weak presenter] in
+            guard let self, self.requestID == currentID, let anchor, anchor.window != nil, let presenter else { return }
+            let host = PopoverHostingController(rootView: content)
+            host.modalPresentationStyle = .popover
+            host.view.backgroundColor = .clear
+            let fitted = host.sizeThatFits(in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
+            host.preferredContentSize = CGSize(width: width, height: max(44, ceil(fitted.height)))
+            host.onDisappear = { [weak self, weak host] in
+                guard let self else { return }
+                if self.activeController === host {
+                    self.activeController = nil
+                    self.activeAnchor = nil
+                }
+            }
+            if let pop = host.popoverPresentationController {
+                pop.sourceView = anchor
+                pop.sourceRect = anchor.bounds.isEmpty ? CGRect(x: 0, y: 0, width: 1, height: 1) : anchor.bounds
+                pop.permittedArrowDirections = [.up, .down]
+                pop.delegate = self
+            }
+            self.activeController = host
+            self.activeAnchor = anchor
+            presenter.present(host, animated: true)
+        }
+
+        if let existing = presenter.presentedViewController {
+            if existing.isBeingDismissed {
+                // Wait for UIKit's in-flight dismissal animation to complete before presenting.
+                if let tc = existing.transitionCoordinator {
+                    tc.animate(alongsideTransition: nil) { _ in
+                        DispatchQueue.main.async { doPresent() }
+                    }
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { doPresent() }
+                }
+            } else if existing.isBeingPresented {
+                if let tc = existing.transitionCoordinator {
+                    tc.animate(alongsideTransition: nil) { _ in
+                        DispatchQueue.main.async {
+                            guard self.requestID == currentID else { return }
+                            existing.dismiss(animated: false) { doPresent() }
+                        }
+                    }
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                        guard self.requestID == currentID else { return }
+                        existing.dismiss(animated: false) { doPresent() }
+                    }
+                }
+            } else {
+                existing.dismiss(animated: false) {
+                    doPresent()
+                }
+            }
+        } else {
+            doPresent()
+        }
+    }
+
+    func updateIfActive<Content: View>(anchor: UIView, width: CGFloat, content: Content, resize: Bool) {
+        guard activeAnchor === anchor, let host = activeController as? PopoverHostingController<Content> else { return }
+        host.rootView = content
+        if resize {
+            host.view.invalidateIntrinsicContentSize()
+            let fitted = host.sizeThatFits(in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
+            host.preferredContentSize = CGSize(width: width, height: max(44, ceil(fitted.height)))
+        }
+    }
+
+    func adaptivePresentationStyle(for controller: UIPresentationController) -> UIModalPresentationStyle {
+        .none
+    }
+}
+
 /// Presents a true floating popover bubble (with arrow) on iPhone on iOS 16+.
-private struct AlwaysPopoverAnchor<PopoverContent: View>: UIViewRepresentable {
-    @Binding var isPresented: Bool
+/// Driven by a monotonically increasing `trigger` counter so every tap is guaranteed to fire.
+struct AlwaysPopoverAnchor<PopoverContent: View>: UIViewRepresentable {
+    let trigger: Int
     var layoutTrigger: Bool = false
+    var width: CGFloat = 260
     let content: () -> PopoverContent
 
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeCoordinator() -> Coordinator { Coordinator(initialTrigger: trigger) }
 
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
@@ -223,60 +332,27 @@ private struct AlwaysPopoverAnchor<PopoverContent: View>: UIViewRepresentable {
         return view
     }
 
-    private func fitSize(for host: UIHostingController<PopoverContent>) -> CGSize {
-        host.view.invalidateIntrinsicContentSize()
-        let fitted = host.sizeThatFits(in: CGSize(width: 260, height: CGFloat.greatestFiniteMagnitude))
-        return CGSize(width: 260, height: ceil(fitted.height))
-    }
-
     func updateUIView(_ uiView: UIView, context: Context) {
-        context.coordinator.parent = self
-        if isPresented {
-            if context.coordinator.presentedVC == nil {
-                guard let presenter = uiView.nearestViewController else { return }
-                let host = UIHostingController(rootView: content())
-                host.modalPresentationStyle = .popover
-                host.view.backgroundColor = .clear
-                host.preferredContentSize = fitSize(for: host)
-                context.coordinator.lastLayoutTrigger = layoutTrigger
-
-                if let pop = host.popoverPresentationController {
-                    pop.sourceView = uiView
-                    pop.sourceRect = uiView.bounds
-                    pop.permittedArrowDirections = [.up, .down]
-                    pop.delegate = context.coordinator
-                }
-                context.coordinator.presentedVC = host
-                presenter.present(host, animated: true)
-            } else if let host = context.coordinator.presentedVC {
-                host.rootView = content()
-                if context.coordinator.lastLayoutTrigger != layoutTrigger {
-                    host.preferredContentSize = fitSize(for: host)
-                    context.coordinator.lastLayoutTrigger = layoutTrigger
-                }
+        if trigger != context.coordinator.lastTrigger {
+            context.coordinator.lastTrigger = trigger
+            context.coordinator.lastLayoutTrigger = layoutTrigger
+            let body = content()
+            DispatchQueue.main.async {
+                PopoverPresenter.shared.present(from: uiView, width: width, content: body)
             }
-        } else if let host = context.coordinator.presentedVC {
-            context.coordinator.presentedVC = nil
-            host.dismiss(animated: true)
+        } else {
+            let shouldResize = context.coordinator.lastLayoutTrigger != layoutTrigger
+            context.coordinator.lastLayoutTrigger = layoutTrigger
+            PopoverPresenter.shared.updateIfActive(anchor: uiView, width: width, content: content(), resize: shouldResize)
         }
     }
 
-    final class Coordinator: NSObject, UIPopoverPresentationControllerDelegate {
-        var parent: AlwaysPopoverAnchor
+    final class Coordinator {
+        var lastTrigger: Int
         var lastLayoutTrigger: Bool = false
-        weak var presentedVC: UIHostingController<PopoverContent>?
 
-        init(_ parent: AlwaysPopoverAnchor) {
-            self.parent = parent
-        }
-
-        func adaptivePresentationStyle(for controller: UIPresentationController) -> UIModalPresentationStyle {
-            .none
-        }
-
-        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-            presentedVC = nil
-            parent.isPresented = false
+        init(initialTrigger: Int) {
+            self.lastTrigger = initialTrigger
         }
     }
 }

@@ -6,14 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       build_target:
-        description: '构建类型 (test / release / both)'
+        description: '构建类型 (both / release / test)'
         required: true
-        default: 'test'
+        default: 'both'
         type: choice
         options:
-          - test
-          - release
           - both
+          - release
+          - test
 
 permissions:
   contents: write
@@ -25,25 +25,37 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Read Version from build_local_ipa.sh
+        id: meta
+        run: |
+          VERSION=$(grep -E '^APP_VERSION=' build_local_ipa.sh | sed -E 's/.*:-([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Detected version: v$VERSION"
+
+      - name: Build Release IPA (漫迹16)
+        if: github.event_name == 'push' || inputs.build_target == 'release' || inputs.build_target == 'both'
+        run: |
+          IPA_NAME="Waytrace-iOS16-v${{ steps.meta.outputs.version }}.ipa" \
+          bash build_local_ipa.sh
+
       - name: Build Test IPA (漫迹16测试)
         if: github.event_name == 'push' || inputs.build_target == 'test' || inputs.build_target == 'both'
         run: |
           BUNDLE_ID="com.waytrace.ios16.test" \
           APP_NAME="漫迹16测试" \
-          IPA_NAME="Waytrace-iOS16-Test.ipa" \
+          IPA_NAME="Waytrace-iOS16-Test-v${{ steps.meta.outputs.version }}.ipa" \
           bash build_local_ipa.sh
 
-      - name: Build Release IPA (漫迹16)
-        if: inputs.build_target == 'release' || inputs.build_target == 'both'
-        run: |
-          bash build_local_ipa.sh
-
-      - name: Publish Direct IPA to GitHub Release
+      - name: Publish Versioned GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="latest-build"
+          VERSION="${{ steps.meta.outputs.version }}"
+          TAG="v${VERSION}"
+          COMMIT_MSG=$(git log -1 --pretty=%s)
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "Latest Build" --notes "自动构建最新 IPA（直接下载无需解压）" --prerelease
+            gh release create "$TAG" \
+              --title "漫迹16 v${VERSION}" \
+              --notes "自动构建 **v${VERSION}**（正式版 + 测试共存版，可直接下载 IPA 通过 TrollStore 安装）。\n\n本次提交：${COMMIT_MSG}"
           fi
-          gh release upload "$TAG" *.ipa --clobber
+          gh release upload "$TAG" Waytrace-iOS16-*.ipa --clobber

@@ -39,20 +39,23 @@ struct ChinaLightUpTabView: View {
 
     var body: some View {
         NavigationStack {
-            ChinaLightUpSection(
-                isFullScreen: $isFullScreen,
-                hideChrome: $hideChrome
-            )
-            .background(Color(.systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle("省市县")
-            .navigationBarTitleDisplayMode(.large)
-            .toolbar(hideChrome ? .hidden : .automatic, for: .navigationBar)
-            .toolbar(hideChrome ? .hidden : .automatic, for: .tabBar)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    ProfileToolbarButton(showingSettings: $showingSettings)
+            VStack(spacing: 0) {
+                if !isFullScreen {
+                    AppStoreHeaderBar(title: "省市县") {
+                        ProfileToolbarButton(showingSettings: $showingSettings, avatarSize: 34)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 4)
+                    .transition(.opacity)
                 }
+                ChinaLightUpSection(
+                    isFullScreen: $isFullScreen,
+                    hideChrome: $hideChrome
+                )
             }
+            .background(Color(.systemGroupedBackground).ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
+            .toolbar(hideChrome ? .hidden : .automatic, for: .tabBar)
         }
     }
 }
@@ -889,11 +892,12 @@ struct ChinaGitHubSyncSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // 1. 顶部标题栏：📍 地区管理 + ⚙️ 折叠同步配置 + × 关闭
+            // 1. 顶部标题栏：地区管理 + 折叠同步配置 + 关闭（使用 SF Symbols 符合苹果 HIG）
             HStack(spacing: 10) {
                 HStack(spacing: 8) {
-                    Text("📍")
-                        .font(.title3)
+                    Image(systemName: "mappin.and.ellipse")
+                        .font(.title3.weight(.semibold))
+                        .foregroundColor(.accentColor)
                     Text("地区管理")
                         .font(.title3.bold())
                 }

@@ -1,18 +1,148 @@
 import SwiftUI
+import UIKit
 
-// MARK: - 常用地点类型（用户自定义菜单）
+// MARK: - 自定义颜色表（跨视图 & 备份统一）
 
-/// 第一层菜单里的一个类型条目。
+enum PlaceCategoryColor: String, CaseIterable, Codable, Identifiable, Sendable {
+    case blue, indigo, purple, pink, red, orange, yellow, green, mint, teal, cyan, brown, gray
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .blue: return "海蓝"
+        case .indigo: return "靛蓝"
+        case .purple: return "紫罗兰"
+        case .pink: return "樱花粉"
+        case .red: return "朱红"
+        case .orange: return "暖橙"
+        case .yellow: return "琥珀黄"
+        case .green: return "翠绿"
+        case .mint: return "薄荷绿"
+        case .teal: return "青绿"
+        case .cyan: return "天青"
+        case .brown: return "咖啡棕"
+        case .gray: return "石板灰"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .blue: return .blue
+        case .indigo: return .indigo
+        case .purple: return .purple
+        case .pink: return .pink
+        case .red: return .red
+        case .orange: return .orange
+        case .yellow: return .yellow
+        case .green: return .green
+        case .mint: return .mint
+        case .teal: return .teal
+        case .cyan: return .cyan
+        case .brown: return .brown
+        case .gray: return .gray
+        }
+    }
+
+    var uiColor: UIColor {
+        switch self {
+        case .blue: return .systemBlue
+        case .indigo: return .systemIndigo
+        case .purple: return .systemPurple
+        case .pink: return .systemPink
+        case .red: return .systemRed
+        case .orange: return .systemOrange
+        case .yellow: return .systemYellow
+        case .green: return .systemGreen
+        case .mint: return .systemMint
+        case .teal: return .systemTeal
+        case .cyan: return .systemCyan
+        case .brown: return .systemBrown
+        case .gray: return .systemGray
+        }
+    }
+
+    static var selectableCases: [PlaceCategoryColor] {
+        [.blue, .indigo, .purple, .pink, .red, .orange, .yellow, .green, .mint, .teal, .cyan, .brown]
+    }
+}
+
+// MARK: - 自定义地点类型与样式覆盖
+
+/// 用户新建的自定义地点类型
+struct CustomPlaceCategory: Identifiable, Codable, Hashable, Sendable {
+    var id: String
+    var title: String
+    var symbol: String
+    var colorRaw: String
+
+    init(id: String = "custom.\(UUID().uuidString)", title: String, symbol: String, color: PlaceCategoryColor) {
+        self.id = id
+        self.title = title
+        self.symbol = symbol
+        self.colorRaw = color.rawValue
+    }
+
+    var colorOption: PlaceCategoryColor {
+        PlaceCategoryColor(rawValue: colorRaw) ?? .blue
+    }
+
+    var tint: Color { colorOption.color }
+}
+
+/// 对任意内置类型的自定义覆盖（修改名称 / 图标 / 颜色，保留原 rawValue 不影响自动识别）
+struct PlaceCategoryStyleOverride: Codable, Equatable, Hashable, Sendable {
+    var title: String?
+    var symbol: String?
+    var colorRaw: String?
+
+    var colorOption: PlaceCategoryColor? {
+        colorRaw.flatMap(PlaceCategoryColor.init(rawValue:))
+    }
+
+    var isEmpty: Bool {
+        title == nil && symbol == nil && colorRaw == nil
+    }
+}
+
+/// 完整备份快照（写入 SQLite `app_backup_state`）
+struct PlaceCategoryBackupPayload: Codable, Equatable, Sendable {
+    var pinned: [String]
+    var customCategories: [CustomPlaceCategory]
+    var overrides: [String: PlaceCategoryStyleOverride]
+}
+
+// MARK: - 常用地点类型条目
+
+/// 菜单里的一个类型条目。
 /// `kindRawValue` 不为 nil 时表示这是内置的 `StayDetailSheet.PlaceKind`（家 / 公司 / 学校…），
-/// 选中后走「顺带改名」的旧逻辑；否则按苹果原生 rawValue 直接写入 `categoryRaw`。
+/// 选中后走「顺带改名」的旧逻辑；否则按 rawValue 直接写入 `categoryRaw`。
 struct PlaceTypeEntry: Identifiable, Equatable {
     let id: String
     let title: String
     let symbol: String
+    let tint: Color
     let kindRawValue: String?
+    let isCustom: Bool
+
+    init(
+        id: String,
+        title: String,
+        symbol: String,
+        tint: Color? = nil,
+        kindRawValue: String? = nil,
+        isCustom: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.symbol = symbol
+        let fallbackCat = PlaceCategory(rawValue: id)
+        self.tint = tint ?? (fallbackCat == .other ? .gray : fallbackCat.tint)
+        self.kindRawValue = kindRawValue
+        self.isCustom = isCustom
+    }
 
     var category: PlaceCategory { PlaceCategory(rawValue: id) }
-    var tint: Color { category == .other ? .gray : category.tint }
 }
 
 /// 类型菜单的选择结果
@@ -21,59 +151,221 @@ enum PlaceTypeSelection: Equatable {
     case raw(String)
 }
 
-/// 轻量持久化配置：用户置顶的常用地点类型（存 `[String]` rawValue）
+// MARK: - 线程安全的只读快照（供 PlaceCategory 全局样式解析随时读取）
+
+private final class CategoryStyleCache: @unchecked Sendable {
+    static let shared = CategoryStyleCache()
+    private let lock = NSLock()
+    private var customByID: [String: CustomPlaceCategory] = [:]
+    private var overridesByID: [String: PlaceCategoryStyleOverride] = [:]
+
+    func update(custom: [CustomPlaceCategory], overrides: [String: PlaceCategoryStyleOverride]) {
+        lock.lock()
+        customByID = Dictionary(uniqueKeysWithValues: custom.map { ($0.id, $0) })
+        overridesByID = overrides
+        lock.unlock()
+    }
+
+    func custom(for id: String) -> CustomPlaceCategory? {
+        lock.lock()
+        defer { lock.unlock() }
+        return customByID[id]
+    }
+
+    func override(for id: String) -> PlaceCategoryStyleOverride? {
+        lock.lock()
+        defer { lock.unlock() }
+        return overridesByID[id]
+    }
+}
+
+// MARK: - 地点类型配置中心
+
+/// 持久化配置：主菜单置顶类型 + 用户新建自定义类型 + 内置类型名称/图标/颜色自定义
 final class PlaceCategoryPreferences: ObservableObject {
     static let shared = PlaceCategoryPreferences()
 
     static let storageKey = "wt16.place.pinnedCategories"
+    static let customStorageKey = "wt16.place.customCategories"
+    static let overridesStorageKey = "wt16.place.categoryOverrides"
 
-    /// 默认 8 项，与 `PlaceCategory` / `PlaceKind` 的 rawValue 保持一致
     static let defaultPinned: [String] = [
         "home", "work", "school",
         "MKPOICategoryRestaurant", "MKPOICategoryCafe",
         "mall", "MKPOICategoryHotel", "sight",
     ]
 
-    /// 内置 PlaceKind 的展示表（与 StayDetailSheet.PlaceKind 一一对应）
-    static let kindEntries: [PlaceTypeEntry] = [
-        PlaceTypeEntry(id: "home", title: "家", symbol: "house.fill", kindRawValue: "home"),
-        PlaceTypeEntry(id: "work", title: "公司", symbol: "briefcase.fill", kindRawValue: "work"),
-        PlaceTypeEntry(id: "school", title: "学校", symbol: "graduationcap.fill", kindRawValue: "school"),
-        PlaceTypeEntry(id: "restaurant", title: "餐厅", symbol: "fork.knife", kindRawValue: "restaurant"),
-        PlaceTypeEntry(id: "cafe", title: "咖啡厅", symbol: "cup.and.saucer.fill", kindRawValue: "cafe"),
-        PlaceTypeEntry(id: "mall", title: "商场", symbol: "bag.fill", kindRawValue: "mall"),
-        PlaceTypeEntry(id: "hotel", title: "酒店", symbol: "bed.double.fill", kindRawValue: "hotel"),
-        PlaceTypeEntry(id: "sight", title: "景点", symbol: "binoculars.fill", kindRawValue: "sight"),
+    /// 内置 PlaceKind 的默认展示表
+    static let defaultKindEntries: [PlaceTypeEntry] = [
+        PlaceTypeEntry(id: "home", title: "家", symbol: "house.fill", tint: .blue, kindRawValue: "home"),
+        PlaceTypeEntry(id: "work", title: "公司", symbol: "briefcase.fill", tint: .indigo, kindRawValue: "work"),
+        PlaceTypeEntry(id: "school", title: "学校", symbol: "graduationcap.fill", tint: .indigo, kindRawValue: "school"),
+        PlaceTypeEntry(id: "restaurant", title: "餐厅", symbol: "fork.knife", tint: .orange, kindRawValue: "restaurant"),
+        PlaceTypeEntry(id: "cafe", title: "咖啡厅", symbol: "cup.and.saucer.fill", tint: .brown, kindRawValue: "cafe"),
+        PlaceTypeEntry(id: "mall", title: "商场", symbol: "bag.fill", tint: .pink, kindRawValue: "mall"),
+        PlaceTypeEntry(id: "hotel", title: "酒店", symbol: "bed.double.fill", tint: .cyan, kindRawValue: "hotel"),
+        PlaceTypeEntry(id: "sight", title: "景点", symbol: "binoculars.fill", tint: .yellow, kindRawValue: "sight"),
+    ]
+
+    /// 保持向后兼容的静态属性（读取时已叠加用户自定义名称/图标/颜色）
+    static var kindEntries: [PlaceTypeEntry] {
+        defaultKindEntries.map { shared.entry(for: $0.id) }
+    }
+
+    /// 精选 iOS 16 原生 SF Symbols 图标库（确保全部在 iOS 16.0+ 正常渲染）
+    static let symbolPalette: [(group: String, symbols: [String])] = [
+        ("生活与居住", [
+            "house.fill", "building.2.fill", "bed.double.fill", "sofa.fill",
+            "pawprint.fill", "heart.fill", "person.2.fill", "figure.2.and.child.holdinghands",
+            "scissors", "shippingbox.fill", "tshirt.fill", "wrench.and.screwdriver.fill"
+        ]),
+        ("餐饮与消费", [
+            "fork.knife", "cup.and.saucer.fill", "takeoutbag.and.cup.and.straw.fill", "birthday.cake.fill",
+            "wineglass.fill", "mug.fill", "cart.fill", "bag.fill",
+            "basket.fill", "gift.fill", "creditcard.fill", "storefront.fill"
+        ]),
+        ("工作与学习", [
+            "briefcase.fill", "laptopcomputer", "building.columns.fill", "graduationcap.fill",
+            "book.fill", "books.vertical.fill", "pencil.and.ruler.fill", "doc.text.fill",
+            "banknote.fill", "envelope.fill", "phone.fill", "calendar"
+        ]),
+        ("运动与娱乐", [
+            "dumbbell.fill", "figure.run", "figure.walk", "bicycle",
+            "sportscourt.fill", "gamecontroller.fill", "film.fill", "music.note",
+            "theatermasks.fill", "mic.fill", "camera.fill", "paintbrush.fill"
+        ]),
+        ("出行与自然", [
+            "car.fill", "bus.fill", "tram.fill", "airplane",
+            "ferry.fill", "fuelpump.fill", "bolt.car.fill", "parkingsign.circle.fill",
+            "tree.fill", "mountain.2.fill", "leaf.fill", "fish.fill",
+            "tent.fill", "binoculars.fill", "beach.umbrella.fill", "sun.max.fill"
+        ]),
+        ("健康与标记", [
+            "cross.case.fill", "pills.fill", "stethoscope", "star.fill",
+            "flag.fill", "mappin.circle.fill", "sparkles", "tag.fill"
+        ])
     ]
 
     @Published private(set) var pinned: [String]
+    @Published private(set) var customCategories: [CustomPlaceCategory]
+    @Published private(set) var overrides: [String: PlaceCategoryStyleOverride]
 
     private init() {
-        let stored = UserDefaults.standard.stringArray(forKey: Self.storageKey) ?? []
-        pinned = Self.normalized(stored)
-    }
-
-    // MARK: 解析
-
-    /// 把任意 rawValue 解析成可展示的条目（内置类型 → 原生 POI → 兜底大写）
-    static func entry(for id: String) -> PlaceTypeEntry {
-        if let kind = kindEntries.first(where: { $0.id == id }) { return kind }
-        if let option = PlaceCategory.option(forRawValue: id) {
-            return PlaceTypeEntry(id: id, title: option.title, symbol: option.symbol, kindRawValue: nil)
+        let ud = UserDefaults.standard
+        let loadedCustom: [CustomPlaceCategory]
+        if let data = ud.data(forKey: Self.customStorageKey),
+           let decoded = try? JSONDecoder().decode([CustomPlaceCategory].self, from: data) {
+            loadedCustom = decoded
+        } else {
+            loadedCustom = []
         }
-        let category = PlaceCategory(rawValue: id)
-        return PlaceTypeEntry(id: id, title: category.label, symbol: category.symbol, kindRawValue: nil)
+
+        let loadedOverrides: [String: PlaceCategoryStyleOverride]
+        if let data = ud.data(forKey: Self.overridesStorageKey),
+           let decoded = try? JSONDecoder().decode([String: PlaceCategoryStyleOverride].self, from: data) {
+            loadedOverrides = decoded
+        } else {
+            loadedOverrides = [:]
+        }
+
+        let stored = ud.stringArray(forKey: Self.storageKey) ?? []
+        self.customCategories = loadedCustom
+        self.overrides = loadedOverrides
+        self.pinned = Self.normalized(stored, custom: loadedCustom, overrides: loadedOverrides)
+        CategoryStyleCache.shared.update(custom: loadedCustom, overrides: loadedOverrides)
     }
 
-    /// 去重（同 id 与同中文名都只保留第一次出现），并保证至少 1 项
-    static func normalized(_ list: [String]) -> [String] {
+    private func syncCache() {
+        CategoryStyleCache.shared.update(custom: customCategories, overrides: overrides)
+    }
+
+    // MARK: - 全局解析（供 PlaceCategory 与各视图调用）
+
+    nonisolated static func resolvedCustom(for rawValue: String) -> CustomPlaceCategory? {
+        CategoryStyleCache.shared.custom(for: rawValue)
+    }
+
+    nonisolated static func resolvedOverride(for rawValue: String) -> PlaceCategoryStyleOverride? {
+        CategoryStyleCache.shared.override(for: rawValue)
+    }
+
+    /// 获取内置类型的原始默认样式（未叠加用户覆盖）
+    static func defaultStyle(for id: String) -> (title: String, symbol: String, color: PlaceCategoryColor, kindRawValue: String?) {
+        if let kind = defaultKindEntries.first(where: { $0.id == id }) {
+            return (kind.title, kind.symbol, colorOption(for: kind.category), kind.kindRawValue)
+        }
+        if let option = PlaceCategory.option(forRawValue: id) {
+            return (option.title, option.symbol, colorOption(for: option.category), nil)
+        }
+        let cat = PlaceCategory(rawValue: id)
+        return (cat.label, cat.symbol, colorOption(for: cat), nil)
+    }
+
+    static func colorOption(for category: PlaceCategory) -> PlaceCategoryColor {
+        switch category {
+        case .home: return .blue
+        case .school, .work: return .indigo
+        case .food, .express: return .orange
+        case .cafe: return .brown
+        case .nightlife, .entertainment, .arcade: return .purple
+        case .shopping, .hairSalon: return .pink
+        case .landmark, .museum: return .yellow
+        case .park, .nature, .wellness: return .green
+        case .sports, .supermarket: return .mint
+        case .transport, .airport, .carService: return .teal
+        case .hotel: return .cyan
+        case .health: return .red
+        case .other: return .gray
+        }
+    }
+
+    static func entry(for id: String) -> PlaceTypeEntry {
+        shared.entry(for: id)
+    }
+
+    func entry(for id: String) -> PlaceTypeEntry {
+        if let custom = customCategories.first(where: { $0.id == id }) {
+            return PlaceTypeEntry(
+                id: custom.id,
+                title: custom.title,
+                symbol: custom.symbol,
+                tint: custom.tint,
+                kindRawValue: nil,
+                isCustom: true
+            )
+        }
+        let def = Self.defaultStyle(for: id)
+        let ov = overrides[id]
+        return PlaceTypeEntry(
+            id: id,
+            title: ov?.title?.nilIfEmpty ?? def.title,
+            symbol: ov?.symbol?.nilIfEmpty ?? def.symbol,
+            tint: ov?.colorOption?.color ?? def.color.color,
+            kindRawValue: def.kindRawValue,
+            isCustom: false
+        )
+    }
+
+    static func normalized(
+        _ list: [String],
+        custom: [CustomPlaceCategory] = shared.customCategories,
+        overrides: [String: PlaceCategoryStyleOverride] = shared.overrides
+    ) -> [String] {
+        let validCustomIDs = Set(custom.map(\.id))
         var seenIDs = Set<String>()
         var seenTitles = Set<String>()
         var result: [String] = []
         for raw in list {
             let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !id.isEmpty, !seenIDs.contains(id) else { continue }
-            let title = entry(for: id).title
+            // 如果某个 custom.xxx 已经被删除，过滤掉避免出现空壳条目
+            if id.hasPrefix("custom."), !validCustomIDs.contains(id) { continue }
+            let title: String
+            if let c = custom.first(where: { $0.id == id }) {
+                title = c.title
+            } else {
+                title = overrides[id]?.title?.nilIfEmpty ?? defaultStyle(for: id).title
+            }
             guard !seenTitles.contains(title) else { continue }
             seenIDs.insert(id)
             seenTitles.insert(title)
@@ -82,28 +374,70 @@ final class PlaceCategoryPreferences: ObservableObject {
         return result.isEmpty ? defaultPinned : result
     }
 
-    // MARK: 读取
+    // MARK: - 读取
 
-    var pinnedEntries: [PlaceTypeEntry] { pinned.map { Self.entry(for: $0) } }
+    var pinnedEntries: [PlaceTypeEntry] { pinned.map { entry(for: $0) } }
 
-    /// 尚未置顶的内置类型（放进「更多类型 → 个人与常用」）；
-    /// 同中文名已被置顶时自动跳过，避免「餐厅」出现两次
-    var remainingKindEntries: [PlaceTypeEntry] {
-        let pinnedTitles = Set(pinnedEntries.map { $0.title })
-        return Self.kindEntries.filter { !pinned.contains($0.id) && !pinnedTitles.contains($0.title) }
+    var customEntries: [PlaceTypeEntry] {
+        customCategories.map { entry(for: $0.id) }
     }
 
-    /// 某个分组里尚未置顶的原生类型
+    /// 尚未置顶的自定义类型（放进「更多类型 → 自定义类型」）
+    var remainingCustomEntries: [PlaceTypeEntry] {
+        customEntries.filter { !pinned.contains($0.id) }
+    }
+
+    /// 尚未置顶的内置类型（放进「更多类型 → 个人与常用」）
+    var remainingKindEntries: [PlaceTypeEntry] {
+        let pinnedTitles = Set(pinnedEntries.map { $0.title })
+        return Self.defaultKindEntries
+            .map { entry(for: $0.id) }
+            .filter { !pinned.contains($0.id) && !pinnedTitles.contains($0.title) }
+    }
+
+    /// 某个分组里尚未置顶的原生类型（已叠加自定义名称/图标/颜色）
+    func remainingEntries(in group: PlaceCategoryGroup) -> [PlaceTypeEntry] {
+        let pinnedTitles = Set(pinnedEntries.map { $0.title })
+        return group.options
+            .map { entry(for: $0.id) }
+            .filter { !pinned.contains($0.id) && !pinnedTitles.contains($0.title) }
+    }
+
     func remainingOptions(in group: PlaceCategoryGroup) -> [PlaceCategoryOption] {
         group.options.filter { !pinned.contains($0.id) }
     }
 
     func isPinned(_ id: String) -> Bool { pinned.contains(id) }
 
-    // MARK: 写入
+    func isCustom(_ id: String) -> Bool {
+        customCategories.contains { $0.id == id }
+    }
+
+    func hasOverride(for id: String) -> Bool {
+        guard let ov = overrides[id] else { return false }
+        return !ov.isEmpty
+    }
+
+    /// 供删除自定义类型时迁移目标选择使用（全部可用类型，排除指定 id）
+    func allReassignCandidates(excluding excludedID: String) -> [PlaceTypeEntry] {
+        var seen = Set<String>()
+        var result: [PlaceTypeEntry] = []
+        let allIDs = customCategories.map(\.id)
+            + Self.defaultKindEntries.map(\.id)
+            + PlaceCategory.optionCatalog.map(\.id)
+        for id in allIDs where id != excludedID {
+            let e = entry(for: id)
+            if seen.insert(e.title).inserted {
+                result.append(e)
+            }
+        }
+        return result
+    }
+
+    // MARK: - 写入：置顶主菜单
 
     func setPinned(_ list: [String]) {
-        let cleaned = Self.normalized(list)
+        let cleaned = Self.normalized(list, custom: customCategories, overrides: overrides)
         guard cleaned != pinned else { return }
         pinned = cleaned
         UserDefaults.standard.set(cleaned, forKey: Self.storageKey)
@@ -111,15 +445,13 @@ final class PlaceCategoryPreferences: ObservableObject {
 
     func togglePin(_ id: String) {
         if let index = pinned.firstIndex(of: id) {
-            // 至少保留 1 项
             guard pinned.count > 1 else { return }
             var next = pinned
             next.remove(at: index)
             setPinned(next)
         } else {
-            // 同中文名的旧条目（如「餐厅」的两种 rawValue）直接替换，避免第一层出现重复项
-            let title = Self.entry(for: id).title
-            var next = pinned.filter { Self.entry(for: $0).title != title }
+            let title = entry(for: id).title
+            var next = pinned.filter { entry(for: $0).title != title }
             next.append(id)
             setPinned(next)
         }
@@ -143,5 +475,129 @@ final class PlaceCategoryPreferences: ObservableObject {
 
     func resetToDefault() {
         setPinned(Self.defaultPinned)
+    }
+
+    // MARK: - 写入：自定义类型 CRUD
+
+    @discardableResult
+    func addCustomCategory(
+        title: String,
+        symbol: String,
+        color: PlaceCategoryColor,
+        pinToMainMenu: Bool = true
+    ) -> CustomPlaceCategory {
+        let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cat = CustomPlaceCategory(
+            title: cleanedTitle.isEmpty ? "自定义类型" : cleanedTitle,
+            symbol: symbol.nilIfEmpty ?? "tag.fill",
+            color: color
+        )
+        customCategories.append(cat)
+        persistCustomCategories()
+        if pinToMainMenu {
+            var next = pinned
+            next.append(cat.id)
+            setPinned(next)
+        }
+        return cat
+    }
+
+    func updateCustomCategory(id: String, title: String, symbol: String, color: PlaceCategoryColor) {
+        guard let idx = customCategories.firstIndex(where: { $0.id == id }) else { return }
+        let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedTitle.isEmpty else { return }
+        customCategories[idx].title = cleanedTitle
+        customCategories[idx].symbol = symbol.nilIfEmpty ?? customCategories[idx].symbol
+        customCategories[idx].colorRaw = color.rawValue
+        persistCustomCategories()
+    }
+
+    func deleteCustomCategory(id: String) {
+        customCategories.removeAll { $0.id == id }
+        persistCustomCategories()
+        if pinned.contains(id) {
+            let next = pinned.filter { $0 != id }
+            setPinned(next)
+        }
+    }
+
+    // MARK: - 写入：内置类型自定义名称 / 图标 / 颜色
+
+    func setOverride(for id: String, title: String, symbol: String, color: PlaceCategoryColor) {
+        let def = Self.defaultStyle(for: id)
+        let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ov = PlaceCategoryStyleOverride(
+            title: (!cleanedTitle.isEmpty && cleanedTitle != def.title) ? cleanedTitle : nil,
+            symbol: (symbol != def.symbol) ? symbol : nil,
+            colorRaw: (color != def.color) ? color.rawValue : nil
+        )
+        if ov.isEmpty {
+            overrides.removeValue(forKey: id)
+        } else {
+            overrides[id] = ov
+        }
+        persistOverrides()
+    }
+
+    func clearOverride(for id: String) {
+        guard overrides.removeValue(forKey: id) != nil else { return }
+        persistOverrides()
+    }
+
+    func clearAllOverrides() {
+        guard !overrides.isEmpty else { return }
+        overrides.removeAll()
+        persistOverrides()
+    }
+
+    private func persistCustomCategories() {
+        syncCache()
+        if let data = try? JSONEncoder().encode(customCategories) {
+            UserDefaults.standard.set(data, forKey: Self.customStorageKey)
+        }
+        objectWillChange.send()
+    }
+
+    private func persistOverrides() {
+        syncCache()
+        if let data = try? JSONEncoder().encode(overrides) {
+            UserDefaults.standard.set(data, forKey: Self.overridesStorageKey)
+        }
+        objectWillChange.send()
+    }
+
+    // MARK: - 本地 SQLite 备份与恢复
+
+    func exportBackupSnapshot() -> PlaceCategoryBackupPayload {
+        PlaceCategoryBackupPayload(
+            pinned: pinned,
+            customCategories: customCategories,
+            overrides: overrides
+        )
+    }
+
+    func restoreFromBackup(_ payload: PlaceCategoryBackupPayload, merge: Bool) {
+        if merge {
+            // 合并自定义类型（保留本机，补充备份中缺失的）
+            var existingIDs = Set(customCategories.map(\.id))
+            for item in payload.customCategories where existingIDs.insert(item.id).inserted {
+                customCategories.append(item)
+            }
+            // 合并覆盖样式（本机优先，补充备份中缺失的）
+            for (k, v) in payload.overrides where overrides[k] == nil {
+                overrides[k] = v
+            }
+            persistCustomCategories()
+            persistOverrides()
+            // 合并主菜单置顶（本机顺序优先，追加备份中有但本机未置顶的）
+            let mergedPinned = pinned + payload.pinned.filter { !pinned.contains($0) }
+            setPinned(mergedPinned)
+        } else {
+            customCategories = payload.customCategories
+            overrides = payload.overrides
+            persistCustomCategories()
+            persistOverrides()
+            setPinned(payload.pinned)
+        }
     }
 }

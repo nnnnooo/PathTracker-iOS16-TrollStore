@@ -308,7 +308,7 @@ struct StayDetailSheet: View {
             // Floating circular category badge overlapping bottom-right of map (Rond signature)
             ZStack {
                 Circle()
-                    .fill(current.category == .other ? Color(.systemGray) : current.category.tint)
+                    .fill((current.categoryRaw == nil && !current.isLandmark) ? Color(.systemGray) : current.categoryDisplayTint)
                     .frame(width: 66, height: 66)
                     .shadow(color: .black.opacity(0.18), radius: 8, y: 4)
                 Image(systemName: current.isLandmark ? "star.fill" : PlaceCategory.displaySymbol(forRawValue: current.categoryRaw))
@@ -323,12 +323,10 @@ struct StayDetailSheet: View {
     // MARK: - Rond Core Directly-Editable Card (Category / Place Name / Time)
 
     private func rondCoreEditableCard(_ current: Stay) -> some View {
-        let currentKind = Self.resolveKind(of: current)
         let hasExplicitCategory = current.categoryRaw != nil || current.isLandmark
         let kindDisplayTitle: String = {
             if !hasExplicitCategory { return "无类型" }
-            if currentKind != .none { return currentKind.title }
-            return PlaceCategory.displayTitle(forRawValue: current.categoryRaw)
+            return current.categoryDisplayTitle
         }()
 
         return VStack(spacing: 0) {
@@ -1680,7 +1678,7 @@ private struct StayTimeAdjustSheet: View {
                             Circle()
                                 .fill(Color(.tertiarySystemFill))
                                 .frame(width: 40, height: 40)
-                            Image(systemName: stay.category.symbol)
+                            Image(systemName: stay.categoryDisplaySymbol)
                                 .font(.system(size: 17, weight: .semibold))
                                 .foregroundColor(.secondary)
                         }
@@ -1765,6 +1763,25 @@ struct PlaceCategoryMoreMenu: View {
 
     var body: some View {
         Menu {
+            if !prefs.remainingCustomEntries.isEmpty {
+                Menu {
+                    ForEach(prefs.remainingCustomEntries) { entry in
+                        Button {
+                            onSelect(.raw(entry.id))
+                        } label: {
+                            HStack {
+                                Label(entry.title, systemImage: entry.symbol)
+                                if currentRaw == entry.id {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("自定义类型", systemImage: "sparkles")
+                }
+            }
+
             if !prefs.remainingKindEntries.isEmpty {
                 Menu {
                     ForEach(prefs.remainingKindEntries) { entry in
@@ -1789,16 +1806,16 @@ struct PlaceCategoryMoreMenu: View {
             }
 
             ForEach(PlaceCategoryGroup.allCases) { group in
-                let options = prefs.remainingOptions(in: group)
-                if !options.isEmpty {
+                let entries = prefs.remainingEntries(in: group)
+                if !entries.isEmpty {
                     Menu {
-                        ForEach(options) { option in
+                        ForEach(entries) { entry in
                             Button {
-                                onSelect(.raw(option.id))
+                                onSelect(.raw(entry.id))
                             } label: {
                                 HStack {
-                                    Label(option.title, systemImage: option.symbol)
-                                    if currentRaw == option.id {
+                                    Label(entry.title, systemImage: entry.symbol)
+                                    if currentRaw == entry.id {
                                         Image(systemName: "checkmark")
                                     }
                                 }
@@ -2209,19 +2226,11 @@ struct PlaceRuleEditorSheet: View {
     }
 
     private var placeCategoryCard: some View {
-        let cat = PlaceCategory(rawValue: currentCategoryRaw)
         let hasExplicitCategory = currentCategoryRaw != nil || (!categoryModified && stay.isLandmark)
-        let displayTitle: String = {
-            if !hasExplicitCategory { return "无类型" }
-            if categoryModified, selectedKind != .none { return selectedKind.title }
-            return PlaceCategory.displayTitle(forRawValue: currentCategoryRaw)
-        }()
-        let tint: Color = hasExplicitCategory ? (cat == .other ? .gray : cat.tint) : .secondary
-        let iconSymbol: String = {
-            if !hasExplicitCategory { return "tag" }
-            if categoryModified, selectedKind != .none { return selectedKind.symbol }
-            return PlaceCategory.displaySymbol(forRawValue: currentCategoryRaw)
-        }()
+        let effectiveRaw = currentCategoryRaw ?? ((!categoryModified && stay.isLandmark) ? "sight" : nil)
+        let displayTitle: String = hasExplicitCategory ? PlaceCategory.displayTitle(forRawValue: effectiveRaw) : "无类型"
+        let tint: Color = hasExplicitCategory ? PlaceCategory.displayTint(forRawValue: effectiveRaw) : .secondary
+        let iconSymbol: String = hasExplicitCategory ? PlaceCategory.displaySymbol(forRawValue: effectiveRaw) : "tag"
 
         return Menu {
             // 第一层：用户自定义的常用类型
@@ -2887,11 +2896,11 @@ private struct StayNoteComposerSheet: View {
                     HStack(spacing: 12) {
                         ZStack {
                             Circle()
-                                .fill((stay.category == .other ? Color.gray : stay.category.tint).opacity(0.18))
+                                .fill(stay.categoryDisplayTint.opacity(0.18))
                                 .frame(width: 42, height: 42)
-                            Image(systemName: stay.isLandmark ? "star.fill" : stay.category.symbol)
+                            Image(systemName: stay.categoryDisplaySymbol)
                                 .font(.system(size: 17, weight: .semibold))
-                                .foregroundColor(stay.category == .other ? .secondary : stay.category.tint)
+                                .foregroundColor(stay.categoryRaw == nil && !stay.isLandmark ? .secondary : stay.categoryDisplayTint)
                         }
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 8) {

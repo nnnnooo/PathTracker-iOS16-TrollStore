@@ -313,11 +313,11 @@ struct PlacesManagementView: View {
 
             ZStack {
                 if item.hasExplicitCategory {
-                    let tint = item.isLandmark ? PlaceCategory.landmark.tint : item.category.tint
+                    let tint = item.isLandmark ? PlaceCategory.displayTint(forRawValue: "sight") : PlaceCategory.displayTint(forRawValue: item.categoryRaw)
                     Circle()
                         .fill(tint.opacity(0.16))
                         .frame(width: 36, height: 36)
-                    Image(systemName: item.isLandmark ? "star.fill" : item.category.symbol)
+                    Image(systemName: item.isLandmark ? "star.fill" : PlaceCategory.displaySymbol(forRawValue: item.categoryRaw))
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(tint)
                 } else {

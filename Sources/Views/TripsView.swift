@@ -80,6 +80,27 @@ struct TripsView: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
+                    AppStoreHeaderBar(title: "旅程") {
+                        Menu {
+                            Button { showNewTrip = true } label: {
+                                Label("新旅程", systemImage: "suitcase")
+                            }
+                            Button { showNewRecording = true } label: {
+                                Label("开始记录", systemImage: "record.circle")
+                            }
+                            .disabled(engine.activeTripID != nil)
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 19, weight: .semibold))
+                                .foregroundColor(.accentColor)
+                                .frame(width: 36, height: 36)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("新建旅程或开始记录")
+
+                        ProfileToolbarButton(showingSettings: $showingSettings, avatarSize: 34)
+                    }
+
                     if let active = engine.activeTrip {
                         activeRecordingBanner(active)
                     }
@@ -166,25 +187,8 @@ struct TripsView: View {
                 .padding(.bottom, 28)
             }
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("旅程")
             .scrollIndicators(.hidden)
-            .toolbar {
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Menu {
-                        Button { showNewTrip = true } label: {
-                            Label("新旅程", systemImage: "suitcase")
-                        }
-                        Button { showNewRecording = true } label: {
-                            Label("开始记录", systemImage: "record.circle")
-                        }
-                        .disabled(engine.activeTripID != nil)
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.body.weight(.semibold))
-                    }
-                    ProfileToolbarButton(showingSettings: $showingSettings)
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
             .onChange(of: tab) { _ in selectedYear = 0 }
             .sheet(isPresented: $showNewRecording) { NewRecordingSheet() }
             .sheet(isPresented: $showNewTrip) { NewTripSheet() }

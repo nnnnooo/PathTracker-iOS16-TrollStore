@@ -101,6 +101,7 @@ final class LocationEngine: ObservableObject {
     @Published private(set) var isAdaptiveCruise = false
     @Published private(set) var isMonitoringSignificant = false
     @Published private(set) var isMonitoringVisits = false
+    @Published private(set) var isShortRangePatrol = false
 
     @Published var isEnabled: Bool {
         didSet {
@@ -118,9 +119,66 @@ final class LocationEngine: ObservableObject {
         }
     }
 
+    /// 用户自定义的默认地理围栏半径（米）；0 表示自动（均衡 150m / 精细 80m）
+    @Published var defaultFenceRadius: Double {
+        didSet {
+            UserDefaults.standard.set(defaultFenceRadius, forKey: Keys.fenceRadius)
+            let label = defaultFenceRadius >= 30 ? "\(Int(defaultFenceRadius.rounded()))m" : "自动（\(Int(effectiveDefaultFenceRadius.rounded()))m）"
+            recordDiagnosticEvent(kind: "围栏设置", detail: "默认地理围栏半径改为 \(label)")
+            if isRecording, isSettled, let stay = openStay {
+                setStayFence(around: stay.coordinate)
+                if shortRangeWakeEnabled && usesContinuousGPS {
+                    startShortRangePatrol(for: stay)
+                }
+            }
+        }
+    }
+
+    /// 短距通勤保活：休眠期间维持 100m 低功耗距离过滤巡检，解决 100~200m 近距离两地后台不唤醒问题
+    @Published var shortRangeWakeEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(shortRangeWakeEnabled, forKey: Keys.shortRangeWake)
+            recordDiagnosticEvent(kind: "短距防漏", detail: shortRangeWakeEnabled ? "已开启后台短距巡检（休眠期保持低功耗监听）" : "已关闭后台短距巡检（休眠期完全关闭 GPS）")
+            guard isRecording, activeTripID == nil, usesContinuousGPS else { return }
+            if isSettled, let stay = openStay {
+                if shortRangeWakeEnabled {
+                    startShortRangePatrol(for: stay)
+                } else {
+                    stopShortRangePatrol()
+                }
+            } else if isUpdatingGPS {
+                let highPrecision = (activeTripID != nil || precision == .precise)
+                manager.pausesLocationUpdatesAutomatically = !(highPrecision || shortRangeWakeEnabled)
+            }
+        }
+    }
+
+    var effectiveDefaultFenceRadius: CLLocationDistance {
+        if defaultFenceRadius >= 30 {
+            return min(500, max(30, defaultFenceRadius))
+        }
+        return (precision == .precise) ? 80 : Tuning.fenceRadius
+    }
+
+    func effectiveFenceRadius(for location: CLLocation) -> CLLocationDistance {
+        let raw = store.activePlaceRule(containing: location)?.radius ?? effectiveDefaultFenceRadius
+        return min(500, max(10, raw))
+    }
+
+    var currentActiveFenceRadiusLabel: String {
+        if isSettled, let stay = openStay {
+            let r = Int(effectiveFenceRadius(for: stay.location).rounded())
+            let fromRule = store.activePlaceRule(containing: stay.location) != nil
+            return fromRule ? "\(r) 米（常用地点规则）" : "\(r) 米"
+        }
+        return "默认 \(Int(effectiveDefaultFenceRadius.rounded())) 米"
+    }
+
     var isPaused: Bool { pausedUntil.map { $0 > Date() } ?? false }
     var isPausedIndefinitely: Bool { pausedUntil == .distantFuture }
     var isRecording: Bool { (isEnabled && !isPaused) || activeTripID != nil }
+    /// 当前是否处于低功耗休眠/围栏守候态（连续 GPS 已关闭）
+    var isSleeping: Bool { isRecording && activeTripID == nil && (isSettled || !usesContinuousGPS) }
     var hasAlwaysPermission: Bool { authorization == .authorizedAlways }
     var hasAnyPermission: Bool { authorization == .authorizedAlways || authorization == .authorizedWhenInUse }
 
@@ -133,6 +191,7 @@ final class LocationEngine: ObservableObject {
     var pausesAutomaticallyEnabled: Bool { manager.pausesLocationUpdatesAutomatically }
 
     var currentAccuracyLabel: String {
+        if isShortRangePatrol { return "100 米级（短距防漏巡检）" }
         guard isUpdatingGPS else { return "已关闭（省电）" }
         switch manager.desiredAccuracy {
         case kCLLocationAccuracyBest, kCLLocationAccuracyBestForNavigation:
@@ -147,7 +206,7 @@ final class LocationEngine: ObservableObject {
     }
 
     var currentDistanceFilterLabel: String {
-        guard isUpdatingGPS else { return "—" }
+        guard isUpdatingGPS || isShortRangePatrol else { return "—" }
         return manager.distanceFilter == kCLDistanceFilterNone ? "无过滤" : "\(Int(manager.distanceFilter)) 米"
     }
 
@@ -160,6 +219,8 @@ final class LocationEngine: ObservableObject {
     private var anchor: (location: CLLocation, since: Date, latSum: Double, lonSum: Double, count: Int)?
     private var lastAcceptedLocation: CLLocation?
     private var lastSignificantMoveAt: Date?
+    private var lastWakeAt: Date?
+    private var lastFenceRadius: CLLocationDistance?
     private var cruiseFastSamples = 0
     private var rejectedJumps = 0
     private var dwellTask: Task<Void, Never>?
@@ -179,6 +240,8 @@ final class LocationEngine: ObservableObject {
     private enum Keys {
         static let enabled = "wt16.tracking.enabled"
         static let precision = "wt16.tracking.precision"
+        static let fenceRadius = "wt16.tracking.fenceRadius"
+        static let shortRangeWake = "wt16.tracking.shortRangeWake"
         static let pausedUntil = "wt16.tracking.pausedUntil"
         static let alwaysRequested = "wt16.location.alwaysRequested"
         static let activeTripID = "wt16.tracking.activeTripID"
@@ -220,6 +283,8 @@ final class LocationEngine: ObservableObject {
         self.isEnabled = UserDefaults.standard.bool(forKey: Keys.enabled)
         self.activeTripID = UserDefaults.standard.string(forKey: Keys.activeTripID).flatMap(UUID.init)
         self.precision = Precision(rawValue: UserDefaults.standard.string(forKey: Keys.precision) ?? "") ?? .balanced
+        self.defaultFenceRadius = UserDefaults.standard.double(forKey: Keys.fenceRadius)
+        self.shortRangeWakeEnabled = UserDefaults.standard.bool(forKey: Keys.shortRangeWake)
         let paused = UserDefaults.standard.object(forKey: Keys.pausedUntil) as? Date
         self.pausedUntil = paused.flatMap { $0 > Date() ? $0 : nil }
         self.diagnostics = Self.loadDiagnostics()
@@ -448,22 +513,9 @@ final class LocationEngine: ObservableObject {
     func requestWhenInUse() { manager.requestWhenInUseAuthorization() }
 
     func requestAlways() {
-        if UserDefaults.standard.bool(forKey: Keys.alwaysRequested) {
-            if let url = URL(string: UIApplication.openSettingsURLString) {
-                UIApplication.shared.open(url)
-            }
-            return
-        }
-        UserDefaults.standard.set(true, forKey: Keys.alwaysRequested)
+        // 直接调用系统弹窗升级为「始终允许」，不再通过 UserDefaults 拦截或自动跳转至设置页
+        // （TrollStore 应用在系统设置首页没有独立入口，跳转 openSettingsURLString 无效）
         manager.requestAlwaysAuthorization()
-        Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            guard let self, self.authorization == .authorizedWhenInUse,
-                  UIApplication.shared.applicationState == .active else { return }
-            if let url = URL(string: UIApplication.openSettingsURLString) {
-                await UIApplication.shared.open(url)
-            }
-        }
     }
 
     private func authorizationChanged(_ manager: CLLocationManager) {
@@ -495,7 +547,13 @@ final class LocationEngine: ObservableObject {
         syncPlaceRuleFences()
         manager.startMonitoringVisits()
         isMonitoringVisits = true
-        recordDiagnosticEvent(kind: "恢复休眠", detail: "冷启动检测到既有停留，直接保持围栏休眠")
+        let fenceR = Int(effectiveFenceRadius(for: stay.location).rounded())
+        if shortRangeWakeEnabled && usesContinuousGPS {
+            startShortRangePatrol(for: stay)
+            recordDiagnosticEvent(kind: "恢复休眠", detail: "冷启动检测到既有停留，保持 \(fenceR)m 围栏 + 短距巡检")
+        } else {
+            recordDiagnosticEvent(kind: "恢复休眠", detail: "冷启动检测到既有停留，直接保持 \(fenceR)m 围栏休眠")
+        }
     }
 
     func refreshPlaceRuleFences() {
@@ -573,14 +631,14 @@ final class LocationEngine: ObservableObject {
         manager.activityType = highPrecision ? .fitness : .other
         manager.desiredAccuracy = highPrecision ? kCLLocationAccuracyBest : kCLLocationAccuracyNearestTenMeters
         manager.distanceFilter = highPrecision ? 5 : 20
-        // 均衡模式允许系统硬件协处理器自动暂停（handleSystemPause 会立刻切 150m 地理围栏 + 显著位置保底）；
-        // 精细/手动模式保持 false 防止徒步中途停顿被提前暂停。
-        manager.pausesLocationUpdatesAutomatically = !highPrecision
+        // 均衡模式允许系统硬件协处理器自动暂停；精细/手动/短距防漏模式保持 false 防止提前暂停。
+        let allowAutoPause = !(highPrecision || shortRangeWakeEnabled)
+        manager.pausesLocationUpdatesAutomatically = allowAutoPause
         manager.startUpdatingLocation()
         markContinuousGPSStarted()
         recordDiagnosticEvent(
             kind: "启动 GPS",
-            detail: highPrecision ? "精细/手动模式（Best · 5m）" : "均衡模式（10m · 20m过滤 · 自动暂停）",
+            detail: highPrecision ? "精细/手动模式（Best · 5m）" : "均衡模式（10m · 20m过滤 · \(allowAutoPause ? "自动暂停" : "短距防漏")）",
             wake: true
         )
 
@@ -663,10 +721,36 @@ final class LocationEngine: ObservableObject {
         commitRunningDurations(now: now)
         manager.stopUpdatingLocation()
         isUpdatingGPS = false
+        isShortRangePatrol = false
         isAdaptiveCruise = false
         cruiseFastSamples = 0
         gpsSessionStartedAt = nil
         gpsSessionModeKey = nil
+    }
+
+    private func startShortRangePatrol(for stay: Stay) {
+        guard isRecording, isSettled, usesContinuousGPS, activeTripID == nil, shortRangeWakeEnabled else {
+            stopShortRangePatrol()
+            return
+        }
+        let activeRadius = effectiveFenceRadius(for: stay.location)
+        let patrolFilter = min(80, max(25, (activeRadius * 0.75).rounded()))
+        manager.allowsBackgroundLocationUpdates = true
+        manager.showsBackgroundLocationIndicator = !hasAlwaysPermission
+        manager.activityType = .other
+        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        manager.distanceFilter = patrolFilter
+        manager.pausesLocationUpdatesAutomatically = false
+        manager.startUpdatingLocation()
+        isShortRangePatrol = true
+    }
+
+    private func stopShortRangePatrol() {
+        guard isShortRangePatrol else { return }
+        isShortRangePatrol = false
+        if !isUpdatingGPS {
+            manager.stopUpdatingLocation()
+        }
     }
 
     private func releaseAllMonitoring() {
@@ -753,8 +837,8 @@ final class LocationEngine: ObservableObject {
         if let loc = lastAcceptedLocation { promoteAnchorIfStill(at: loc) }
         flushChunk(carryOver: true)
         if openStay != nil, precision == .balanced {
-            // 均衡模式收到系统硬件静止暂停后，立即切换 150m 围栏休眠（显著位置同步保底）
-            recordDiagnosticEvent(kind: "系统暂停", detail: "硬件判定静止，立即关闭 GPS 切 150m 围栏")
+            let fenceR = openStay.map { Int(effectiveFenceRadius(for: $0.location).rounded()) } ?? Int(effectiveDefaultFenceRadius.rounded())
+            recordDiagnosticEvent(kind: "系统暂停", detail: "硬件判定静止，立即切换 \(fenceR)m 围栏休眠")
             settle()
         } else {
             recordDiagnosticEvent(kind: "系统暂停", detail: "已排期进入地理围栏休眠")
@@ -801,13 +885,26 @@ final class LocationEngine: ObservableObject {
         diagnostics.modeStats[currentModeKey, default: LocationModeUsage()].locationCallbacks += locations.count
 
         if isSettled, let stay = openStay, let last = locations.last {
-            let activeRadius = effectiveStayRadius(for: stay.location)
+            currentLocation = last
+            let activeRadius = effectiveFenceRadius(for: stay.location)
             let dist = last.distance(from: stay.location)
-            if dist > activeRadius + min(last.horizontalAccuracy, 35) {
+            // 过滤室内极粗基站漂移（>100m），防止短距巡检误唤醒；确认超出围栏后先关闭旧停留再唤醒，避免 1 秒内秒睡
+            if last.horizontalAccuracy > 0, last.horizontalAccuracy <= 100,
+               dist > activeRadius + min(last.horizontalAccuracy, 35) {
                 recordDiagnosticEvent(kind: "超出围栏", detail: "实测距停留点 \(Int(dist))m（阈值 \(Int(activeRadius))m），唤醒 GPS", wake: true)
+                if pendingPoints.isEmpty {
+                    pendingPoints = [TrackPoint(CLLocation(coordinate: stay.coordinate, altitude: 0, horizontalAccuracy: 10,
+                                                           verticalAccuracy: -1, timestamp: last.timestamp))]
+                }
+                lastSignificantMoveAt = last.timestamp
+                close(stay, at: last.timestamp)
                 leftFence()
-                return
+            } else {
+                // 仍在围栏内休眠：保持静止态直接返回，避免穿透后因单次定位 speed == -1 被误判为移动中
+                activity = .stationary
             }
+            persistDiagnostics(force: false)
+            return
         }
 
         if !usesContinuousGPS {
@@ -1179,7 +1276,10 @@ final class LocationEngine: ObservableObject {
     }
 
     private func effectiveStayRadius(for location: CLLocation) -> CLLocationDistance {
-        store.activePlaceRule(containing: location)?.radius ?? Tuning.stayRadius
+        if let ruleRadius = store.activePlaceRule(containing: location)?.radius {
+            return ruleRadius
+        }
+        return min(Tuning.stayRadius, effectiveDefaultFenceRadius)
     }
 
     private func effectiveMinDwellDuration(for location: CLLocation) -> TimeInterval {
@@ -1202,7 +1302,11 @@ final class LocationEngine: ObservableObject {
         guard let stay = openStay, activeTripID == nil, usesContinuousGPS, !isSettled else { return }
         settleTask?.cancel()
         let targetDelay = currentSettleDelay
-        let wait = max(0, targetDelay - Date().timeIntervalSince(stay.arrival))
+        let waitFromArrival = max(0, targetDelay - Date().timeIntervalSince(stay.arrival))
+        // 刚被围栏/到访唤醒后至少给 2 分钟保护期，防止旧停留 arrival 早已超期导致 1 秒内秒睡
+        let wakeGrace = min(targetDelay, 120)
+        let waitFromWake = lastWakeAt.map { max(0, wakeGrace - Date().timeIntervalSince($0)) } ?? 0
+        let wait = max(waitFromArrival, waitFromWake)
         settleTask = Task { [weak self] in
             if wait > 0 {
                 try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
@@ -1240,13 +1344,21 @@ final class LocationEngine: ObservableObject {
         manager.startMonitoringVisits()
         isMonitoringVisits = true
         activity = .stationary
-        recordDiagnosticEvent(kind: "进入休眠", detail: "已关闭连续 GPS，切入 150m 围栏休眠")
+        let fenceR = Int(effectiveFenceRadius(for: stay.location).rounded())
+        if shortRangeWakeEnabled {
+            startShortRangePatrol(for: stay)
+            let patrolFilter = Int(min(80, max(25, (Double(fenceR) * 0.75).rounded())))
+            recordDiagnosticEvent(kind: "进入休眠", detail: "切入 \(fenceR)m 围栏 + 短距巡检（100m / \(patrolFilter)m过滤）")
+        } else {
+            recordDiagnosticEvent(kind: "进入休眠", detail: "已关闭连续 GPS，切入 \(fenceR)m 围栏休眠")
+        }
         persistDiagnostics(force: true)
     }
 
     private func unsettle() {
         settleTask?.cancel()
         settleTask = nil
+        stopShortRangePatrol()
         if isSettled {
             commitRunningDurations()
             isSettled = false
@@ -1257,6 +1369,7 @@ final class LocationEngine: ObservableObject {
 
     private func leftFence() {
         guard isSettled || !usesContinuousGPS else { return }
+        lastWakeAt = Date()
         ensureDiagnosticsDay()
         diagnostics.fenceExitCount += 1
         if isRecording, let stay = openStay, pendingPoints.isEmpty {
@@ -1272,7 +1385,8 @@ final class LocationEngine: ObservableObject {
             recordDiagnosticEvent(kind: "离开围栏", detail: "省电模式离开停留点围栏", wake: true)
             return
         }
-        recordDiagnosticEvent(kind: "离开围栏", detail: "走出 150m 围栏，重新唤醒连续定位", wake: true)
+        let fenceR = lastFenceRadius.map { Int($0.rounded()) } ?? Int(effectiveDefaultFenceRadius.rounded())
+        recordDiagnosticEvent(kind: "离开围栏", detail: "走出 \(fenceR)m 围栏，重新唤醒连续定位", wake: true)
         if isRecording { start() } else { unsettle() }
     }
 
@@ -1280,9 +1394,9 @@ final class LocationEngine: ObservableObject {
         clearStayFence()
         guard CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self) else { return }
         let centerLoc = CLLocation(latitude: center.latitude, longitude: center.longitude)
-        let defaultFence: CLLocationDistance = (precision == .precise) ? 80 : Tuning.fenceRadius
-        let fenceRadius = store.activePlaceRule(containing: centerLoc)?.radius ?? defaultFence
-        let region = CLCircularRegion(center: center, radius: min(500, max(10, fenceRadius)), identifier: Self.fenceID)
+        let fenceRadius = effectiveFenceRadius(for: centerLoc)
+        lastFenceRadius = fenceRadius
+        let region = CLCircularRegion(center: center, radius: fenceRadius, identifier: Self.fenceID)
         region.notifyOnEntry = false
         region.notifyOnExit = true
         manager.startMonitoring(for: region)
