@@ -207,6 +207,9 @@ final class DataStore: ObservableObject {
         if let blindBoxData = try? encoder.encode(BlindBoxStore.shared.savedPasses) {
             writeBackupStateBlob(key: "blind_box", data: blindBoxData)
         }
+        if let categoryPrefsData = try? encoder.encode(PlaceCategoryPreferences.shared.exportBackupSnapshot()) {
+            writeBackupStateBlob(key: "place_category_prefs", data: categoryPrefsData)
+        }
         let ud = UserDefaults.standard
         let prefs = UserPrefsBackupPayload(
             profileName: ud.string(forKey: "wt16.profile.name"),
@@ -351,6 +354,17 @@ final class DataStore: ObservableObject {
            let passes = try? decoder.decode([BoardingPass].self, from: data) {
             BlindBoxStore.shared.replaceAll(passes)
         }
+        var restoredCategoryPrefs = false
+        if let data = readBackupStateBlob(key: "place_category_prefs", from: targetDB),
+           let catPayload = try? decoder.decode(PlaceCategoryBackupPayload.self, from: data) {
+            PlaceCategoryPreferences.shared.restoreFromBackup(catPayload, merge: merge)
+            restoredCategoryPrefs = true
+            let customCount = catPayload.customCategories.count
+            let overrideCount = catPayload.overrides.count
+            if customCount > 0 || overrideCount > 0 {
+                summary.append("地点类型配置（\(customCount) 个自定义）")
+            }
+        }
         if let data = readBackupStateBlob(key: "calendar_exported_ids", from: targetDB),
            let calendarIDs = try? decoder.decode([String].self, from: data) {
             CalendarExportService.shared.restoreFromBackup(calendarIDs, merge: merge)
@@ -367,7 +381,7 @@ final class DataStore: ObservableObject {
             if let v = prefs.photosLocatedOnly { ud.set(v, forKey: StintPhotoFetcher.locatedOnlyKey) }
             if let v = prefs.journeyRoute { ud.set(v, forKey: "wt16.journey.route") }
             if let v = prefs.hapticsEnabled { ud.set(v, forKey: Haptics.enabledKey) }
-            if let v = prefs.pinnedCategories { PlaceCategoryPreferences.shared.setPinned(v) }
+            if !restoredCategoryPrefs, let v = prefs.pinnedCategories { PlaceCategoryPreferences.shared.setPinned(v) }
             if let v = prefs.showOnThisDay { ud.set(v, forKey: "wt16.onThisDay.enabled") }
         }
         return summary
@@ -1181,6 +1195,26 @@ final class DataStore: ObservableObject {
             if let raw = match.categoryRaw, PlaceCategory.chosenRawValues.contains(raw) {
                 stay.categoryRaw = raw
             }
+        }
+    }
+
+    /// 删除自定义地点类型时，批量迁移或清除所有关联停留记录与地点规则的 categoryRaw
+    func reassignCategory(from oldRaw: String, to newRaw: String?) {
+        let updatedStays: [Stay] = stays.compactMap { stay in
+            guard stay.categoryRaw == oldRaw else { return nil }
+            var copy = stay
+            copy.categoryRaw = newRaw
+            copy.isLandmark = (newRaw == "sight" || newRaw == "MKPOICategoryLandmark")
+            return copy
+        }
+        if !updatedStays.isEmpty {
+            updateStaysBatch(updatedStays)
+        }
+
+        let affectedRules = placeRules.filter { $0.categoryRaw == oldRaw }
+        for var rule in affectedRules {
+            rule.categoryRaw = newRaw
+            upsertPlaceRule(rule)
         }
     }
 

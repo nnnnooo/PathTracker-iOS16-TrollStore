@@ -10,8 +10,10 @@ struct TodayView: View {
 
     @AppStorage("wt16.timeline.newestFirst") private var newestFirst = true
     @AppStorage("wt16.reunion.dismissedKey") private var dismissedReunionKey = ""
-    /// 「那年今日」总开关（关闭后可在设置里重新打开）
+    /// 「那年今日」总开关（关闭入口统一放在设置页）
     @AppStorage("wt16.onThisDay.enabled") private var showOnThisDay = true
+    /// 「那年今日」折叠状态（使用 @State 保证展开/收起事务内丝滑动画，同时持久化到 UserDefaults）
+    @State private var onThisDayCollapsed: Bool = UserDefaults.standard.bool(forKey: "wt16.onThisDay.collapsed")
     private enum ActiveSheet: Identifiable {
         case datePicker
         case newRecording
@@ -37,9 +39,8 @@ struct TodayView: View {
     @State private var daySteps: Int?
     @State private var dayGPXShareItem: GPXShareItem?
     @State private var showNoTrackAlert = false
-    /// 关闭「那年今日」后的底部轻提示
-    @State private var showOnThisDayNotice = false
-    @State private var onThisDayNoticeToken = 0
+    /// 点击顶部状态胶囊展开详细状态说明（递增触发计数，保证每次点击必弹）
+    @State private var statusPopoverTrigger = 0
 
     private var isToday: Bool { Calendar.current.isDateInToday(selectedDate) }
     private var todayKey: String { LocationDiagnostics.currentDayKey() }
@@ -110,21 +111,6 @@ struct TodayView: View {
                             .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
                     }
                     .padding(.bottom, 12)
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if showOnThisDayNotice {
-                    Text("已关闭「那年今日」，可随时在「设置」中重新打开。")
-                        .font(.footnote.weight(.medium))
-                        .multilineTextAlignment(.center)
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 11)
-                        .background(Color.black.opacity(0.82), in: Capsule())
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 24)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                        .accessibilityAddTraits(.isStaticText)
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
@@ -362,12 +348,36 @@ struct TodayView: View {
             .padding(14)
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         } else {
-            // Upstream compact recording capsule with inline mode badge
+            let status = currentStatusPresentation
             HStack(spacing: 8) {
-                PulsingDot(color: .green)
-                Text(engine.activity == .moving ? "正在记录 · 移动中" : "正在记录")
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
+                Button {
+                    Haptics.selection()
+                    statusPopoverTrigger &+= 1
+                } label: {
+                    HStack(spacing: 6) {
+                        if status.isSleeping {
+                            Image(systemName: "moon.zzz.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(status.tint)
+                        } else {
+                            PulsingDot(color: status.tint)
+                        }
+                        Text(status.shortTitle)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .background(
+                    AlwaysPopoverAnchor(trigger: statusPopoverTrigger, width: 268) {
+                        statusPopoverContent(status)
+                    }
+                )
+
                 Menu {
                     Section("记录模式") {
                         ForEach(LocationEngine.Precision.allCases) { mode in
@@ -391,9 +401,12 @@ struct TodayView: View {
                         .padding(.vertical, 3)
                         .background(Color(.tertiarySystemFill), in: Capsule())
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
+
                 GPSSignalBadge(location: engine.currentLocation)
                 Spacer(minLength: 4)
+
                 if tagger.isTagging {
                     Text(tagger.progressText ?? "识别地点(\(tagger.pendingCount))")
                         .font(.caption)
@@ -406,6 +419,7 @@ struct TodayView: View {
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                 }
+
                 Menu {
                     Section("暂停记录") {
                         Button("暂停，直到我继续") {
@@ -434,11 +448,130 @@ struct TodayView: View {
                         .frame(width: 30, height: 30)
                 }
             }
-            .padding(.leading, 16)
+            .padding(.leading, 14)
             .padding(.trailing, 8)
             .padding(.vertical, 8)
             .background(Color(.secondarySystemGroupedBackground), in: Capsule())
         }
+    }
+
+    private func statusPopoverContent(_ status: TrackingStatusPresentation) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: status.symbol)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(status.tint)
+                Text(status.fullTitle)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.primary)
+                Spacer(minLength: 4)
+                Text(engine.currentAccuracyLabel)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color(.tertiarySystemFill), in: Capsule())
+            }
+            Text(status.detail)
+                .font(.system(size: 12))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if engine.activeFenceCount > 0 {
+                HStack(spacing: 5) {
+                    Image(systemName: "circle.dashed")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(status.tint)
+                    Text("已挂载 \(engine.activeFenceCount) 个地理围栏")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(width: 268, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private struct TrackingStatusPresentation {
+        let shortTitle: String
+        let fullTitle: String
+        let detail: String
+        let symbol: String
+        let tint: Color
+        let isSleeping: Bool
+    }
+
+    private var currentStatusPresentation: TrackingStatusPresentation {
+        if engine.isSettled {
+            if engine.isShortRangePatrol {
+                return TrackingStatusPresentation(
+                    shortTitle: "短距巡检",
+                    fullTitle: "围栏休眠 · 短距防漏",
+                    detail: "正在 \(engine.currentActiveFenceRadiusLabel) 内保持 100m 低功耗巡检，走出近距离范围会自动唤醒连续定位。",
+                    symbol: "dot.radiowaves.left.and.right",
+                    tint: .teal,
+                    isSleeping: true
+                )
+            }
+            return TrackingStatusPresentation(
+                shortTitle: "休眠中",
+                fullTitle: "围栏休眠中",
+                detail: "连续 GPS 已关闭，正在 \(engine.currentActiveFenceRadiusLabel) 地理围栏内低功耗守候，离开当前范围后会自动唤醒记录。",
+                symbol: "moon.zzz.fill",
+                tint: .indigo,
+                isSleeping: true
+            )
+        }
+        if engine.precision == .battery {
+            return TrackingStatusPresentation(
+                shortTitle: "省电待机",
+                fullTitle: "省电模式 · 待机守候",
+                detail: "不常驻连续 GPS，仅靠系统到访、活跃地点围栏与显著位置变化低功耗记录。",
+                symbol: "moon.zzz.fill",
+                tint: .indigo,
+                isSleeping: true
+            )
+        }
+        if engine.activity == .starting {
+            return TrackingStatusPresentation(
+                shortTitle: "定位中",
+                fullTitle: "正在获取定位",
+                detail: "已启动定位服务，正在等待首个有效位置信号。",
+                symbol: "location.fill",
+                tint: .teal,
+                isSleeping: false
+            )
+        }
+        if engine.activity == .moving && engine.isAdaptiveCruise {
+            return TrackingStatusPresentation(
+                shortTitle: "巡航中",
+                fullTitle: "正在记录 · 巡航省电",
+                detail: "检测到稳定移动，均衡模式已自动降为百米级精度以节省电量。",
+                symbol: "figure.walk.motion",
+                tint: .green,
+                isSleeping: false
+            )
+        }
+        if engine.activity == .moving {
+            return TrackingStatusPresentation(
+                shortTitle: "移动中",
+                fullTitle: "正在记录 · 移动中",
+                detail: "连续 GPS 运行中，正在实时记录你的移动轨迹。",
+                symbol: "location.north.line.fill",
+                tint: .green,
+                isSleeping: false
+            )
+        }
+        let settleMins = engine.precision == .precise ? 8 : 4
+        return TrackingStatusPresentation(
+            shortTitle: "已停留",
+            fullTitle: "已停留 · 等待休眠",
+            detail: "检测到你已停下，持续静止约 \(settleMins) 分钟后将自动关闭 GPS 进入围栏休眠。",
+            symbol: "mappin.circle.fill",
+            tint: .green,
+            isSleeping: false
+        )
     }
 
     // MARK: - Map Card
@@ -449,7 +582,9 @@ struct TodayView: View {
                 chunks: dayChunks,
                 pendingPoints: isToday ? engine.pendingPoints : [],
                 stays: dayStays,
-                currentLocation: isToday ? engine.currentLocation : nil
+                currentLocation: isToday ? engine.currentLocation : nil,
+                isSleeping: isToday && engine.isSleeping,
+                sleepingStayID: isToday ? engine.openStay?.id : nil
             )
             .id(Calendar.current.startOfDay(for: selectedDate))
 
@@ -466,18 +601,37 @@ struct TodayView: View {
                 }
                 .buttonStyle(.plain)
             } else {
-                Button {
-                    showFullScreenMap = true
-                } label: {
-                    Label("查看地图", systemImage: "arrow.up.left.and.arrow.down.right")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundColor(.primary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(12)
+                HStack {
+                    Button {
+                        showFullScreenMap = true
+                    } label: {
+                        Label("查看地图", systemImage: "arrow.up.left.and.arrow.down.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer(minLength: 8)
+
+                    if isToday && engine.isSleeping {
+                        Button {
+                            Haptics.selection()
+                            statusPopoverTrigger &+= 1
+                        } label: {
+                            Label(engine.isSettled ? "围栏休眠中" : "省电待机", systemImage: "moon.zzz.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.indigo)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .buttonStyle(.plain)
+                .padding(12)
             }
         }
         .frame(height: 250)
@@ -722,42 +876,52 @@ struct TodayView: View {
 
     private var onThisDaySection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("那年今日").font(.headline)
-                Spacer()
-                Button {
-                    Haptics.selection()
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        showOnThisDay = false
+            Button {
+                Haptics.selection()
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.84)) {
+                    onThisDayCollapsed.toggle()
+                }
+                UserDefaults.standard.set(onThisDayCollapsed, forKey: "wt16.onThisDay.collapsed")
+            } label: {
+                HStack(spacing: 8) {
+                    Text("那年今日")
+                        .font(.headline)
+                        .foregroundColor(.primary)
+                    if onThisDayCollapsed {
+                        Text("\(onThisDayMemories.count) 条回忆")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .transition(.opacity)
                     }
-                    showOnThisDayNotice = true
-                    onThisDayNoticeToken += 1
-                    let token = onThisDayNoticeToken
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) {
-                        guard token == onThisDayNoticeToken else { return }
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            showOnThisDayNotice = false
-                        }
-                    }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
+                    Spacer()
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(.secondary)
+                        .rotationEffect(.degrees(onThisDayCollapsed ? 180 : 0))
                         .frame(width: 26, height: 26)
                         .background(Color(.tertiarySystemFill), in: Circle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭那年今日")
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 4)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    ForEach(onThisDayMemories) { mem in
-                        OnThisDayMemoryCard(memory: mem)
+            .buttonStyle(.plain)
+            .accessibilityLabel(onThisDayCollapsed ? "展开那年今日" : "折叠那年今日")
+
+            if !onThisDayCollapsed {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(onThisDayMemories) { mem in
+                            OnThisDayMemoryCard(memory: mem)
+                        }
                     }
                 }
+                .transition(.asymmetric(
+                    insertion: .opacity.combined(with: .move(edge: .top)),
+                    removal: .opacity.combined(with: .move(edge: .top))
+                ))
             }
         }
+        .clipped()
     }
 
     private var shareDaySection: some View {
@@ -869,11 +1033,13 @@ private struct TimelineStayRow: View {
     var nextIsMove: Bool = false
 
     @State private var photos: [PhotoPreviewItem] = []
+    @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
     private var isHere: Bool { stay.departure == nil }
-    private var tint: Color { stay.isLandmark ? PlaceCategory.landmark.tint : stay.category.tint }
+    private var tint: Color { stay.categoryDisplayTint }
 
     private var kindLabel: String? {
-        stay.isLandmark ? PlaceCategory.landmark.label : stay.category.label
+        let _ = categoryPrefs.overrides.count + categoryPrefs.customCategories.count
+        return stay.categoryDisplayTitle
     }
 
     private func dayOffset(of target: Date) -> Int {
@@ -932,7 +1098,7 @@ private struct TimelineStayRow: View {
                             .fill(Color(.systemGroupedBackground))
                             .frame(width: 32, height: 32)
                     }
-                    PlaceIcon(category: stay.category, isLandmark: stay.isLandmark, size: 26)
+                    PlaceIcon(category: stay.category, categoryRaw: stay.categoryRaw, isLandmark: stay.isLandmark, size: 26)
                         .shadow(color: isHere ? tint.opacity(0.24) : .clear, radius: 5, x: 0, y: 0)
                 }
                 .frame(width: 32, height: 32)
@@ -1369,7 +1535,7 @@ private struct MoveDetailSheet: View {
                             HStack(spacing: 12) {
                                 Image(systemName: "trash")
                                     .font(.body)
-                                    .foregroundColor(.blue)
+                                    .foregroundColor(.red)
                                 Text("删除这组轨迹")
                                     .font(.body)
                                     .foregroundColor(.red)
@@ -1555,8 +1721,8 @@ private struct TodayCalendarSheet: View {
             let clampedStart = max(cal.startOfDay(for: stay.arrival), displayedMonth)
             let clampedEnd = min(cal.startOfDay(for: dep), cal.date(byAdding: .day, value: -1, to: monthEnd) ?? displayedMonth)
             var day = clampedStart
-            let key = stay.isLandmark ? "landmark" : "cat_\(stay.category)"
-            let color = stay.isLandmark ? PlaceCategory.landmark.tint : stay.category.tint
+            let key = stay.isLandmark ? "landmark" : "cat_\(stay.categoryRaw ?? "other")"
+            let color = stay.categoryDisplayTint
             while day <= clampedEnd {
                 var list = stayCatsByDay[day, default: []]
                 if !list.contains(where: { $0.key == key }) {

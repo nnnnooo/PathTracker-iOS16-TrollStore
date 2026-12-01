@@ -314,7 +314,7 @@ final class CalendarExportService: ObservableObject {
     func title(for stay: Stay) -> String {
         let place = stay.displayName
         let hasCategory = stay.categoryRaw != nil || stay.isLandmark
-        let category = hasCategory ? stay.category.label : nil
+        let category = hasCategory ? stay.categoryDisplayTitle : nil
 
         switch titleFormat {
         case .categoryDashPlace:

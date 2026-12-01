@@ -98,6 +98,46 @@ struct WorldView: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
+                    AppStoreHeaderBar(title: "足迹") {
+                        Button {
+                            Haptics.selection()
+                            showPhotoImport = true
+                        } label: {
+                            Image(systemName: "photo.on.rectangle.angled")
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundColor(.accentColor)
+                                .frame(width: 36, height: 36)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("从相册导入历史足迹")
+
+                        ProfileToolbarButton(showingSettings: $showingSettings, avatarSize: 34)
+                    }
+
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.secondary)
+                        TextField("搜索地点、城市或国家", text: $searchText)
+                            .font(.body)
+                            .submitLabel(.search)
+                        if !searchText.isEmpty {
+                            Button {
+                                Haptics.selection()
+                                searchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("清除搜索内容")
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
                     if !searchText.isEmpty {
                         searchResultsSection
                     } else {
@@ -119,19 +159,9 @@ struct WorldView: View {
                 .padding(.bottom, 28)
             }
             .scrollIndicators(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("足迹")
-            .searchable(text: $searchText, prompt: "搜索地点、城市或国家")
-            .toolbar {
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Button {
-                        showPhotoImport = true
-                    } label: {
-                        Image(systemName: "photo.on.rectangle.angled")
-                    }
-                    ProfileToolbarButton(showingSettings: $showingSettings)
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showPhotoImport) { PhotoImportSheet() }
             .sheet(isPresented: $showAllFrequent) {
                 FrequentPlacesListSheet(places: frequentPlaces)
@@ -800,6 +830,7 @@ private struct FrequentPlacesListSheet: View {
                 }
             }
         }
+        .presentationDragIndicator(.visible)
     }
 }
 
@@ -885,6 +916,7 @@ struct PhotoImportSheet: View {
                 }
             }
         }
+        .presentationDragIndicator(.visible)
     }
 
     private func startImport() {

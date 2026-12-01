@@ -146,6 +146,18 @@ struct Stay: Identifiable, Hashable, Sendable {
         PlaceCategory(rawValue: categoryRaw)
     }
 
+    var categoryDisplayTitle: String {
+        isLandmark ? PlaceCategory.displayTitle(forRawValue: "sight") : PlaceCategory.displayTitle(forRawValue: categoryRaw)
+    }
+
+    var categoryDisplaySymbol: String {
+        isLandmark ? "star.fill" : PlaceCategory.displaySymbol(forRawValue: categoryRaw)
+    }
+
+    var categoryDisplayTint: Color {
+        isLandmark ? PlaceCategory.displayTint(forRawValue: "sight") : PlaceCategory.displayTint(forRawValue: categoryRaw)
+    }
+
     var isFromPhotos: Bool {
         sourceRaw == PhotoFootprints.source
     }
@@ -556,16 +568,46 @@ enum PlaceCategory: Equatable, Sendable {
         return optionCatalog.first { $0.id == rawValue }
     }
 
-    /// 具体类型的中文名（如「面包甜点」「银行」），未知时退回大类名称
+    /// 具体类型的中文名（优先自定义类型与用户自定义覆盖名，其次原生 POI 中文名，最后退回大类名称）
     static func displayTitle(forRawValue rawValue: String?) -> String {
+        if let rawValue, !rawValue.isEmpty {
+            if let custom = PlaceCategoryPreferences.resolvedCustom(for: rawValue) {
+                return custom.title
+            }
+            if let ovTitle = PlaceCategoryPreferences.resolvedOverride(for: rawValue)?.title, !ovTitle.isEmpty {
+                return ovTitle
+            }
+        }
         if let match = option(forRawValue: rawValue) { return match.title }
         return PlaceCategory(rawValue: rawValue).label
     }
 
-    /// 具体类型的图标，未知时退回大类图标
+    /// 具体类型的图标（优先自定义类型与用户自定义覆盖图标，其次原生 POI 图标，最后退回大类图标）
     static func displaySymbol(forRawValue rawValue: String?) -> String {
+        if let rawValue, !rawValue.isEmpty {
+            if let custom = PlaceCategoryPreferences.resolvedCustom(for: rawValue) {
+                return custom.symbol
+            }
+            if let ovSymbol = PlaceCategoryPreferences.resolvedOverride(for: rawValue)?.symbol, !ovSymbol.isEmpty {
+                return ovSymbol
+            }
+        }
         if let match = option(forRawValue: rawValue) { return match.symbol }
         return PlaceCategory(rawValue: rawValue).symbol
+    }
+
+    /// 具体类型的主题色（优先自定义类型与用户自定义覆盖色，否则退回大类主题色）
+    static func displayTint(forRawValue rawValue: String?) -> Color {
+        if let rawValue, !rawValue.isEmpty {
+            if let custom = PlaceCategoryPreferences.resolvedCustom(for: rawValue) {
+                return custom.tint
+            }
+            if let ovColor = PlaceCategoryPreferences.resolvedOverride(for: rawValue)?.colorOption {
+                return ovColor.color
+            }
+        }
+        let cat = PlaceCategory(rawValue: rawValue)
+        return cat == .other ? .gray : cat.tint
     }
 }
 
