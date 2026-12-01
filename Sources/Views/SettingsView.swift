@@ -1366,7 +1366,13 @@ private struct LocationDiagnosticsView: View {
 
 // MARK: - 地点类型管理页（自定义类型 + 自定义名称/图标/颜色 + 主菜单排序 + 安全删除迁移）
 
+private enum PlaceCategorySectionKind: Equatable {
+    case kind
+    case group(PlaceCategoryGroup)
+}
+
 private struct PlaceCategoryPrefsSection: Identifiable {
+    let kind: PlaceCategorySectionKind
     let title: String
     let entries: [PlaceTypeEntry]
     var id: String { title }
@@ -1394,32 +1400,31 @@ private struct PendingCustomDelete: Identifiable {
     var isInUse: Bool { stayCount > 0 || ruleCount > 0 }
 }
 
-/// 自定义「地点类型」管理页：支持新建自定义类型、修改任意类型名称/图标/颜色、置顶主菜单与拖动排序，并纳入本地 SQLite 备份
+/// 自定义「地点类型」管理页：支持新建自定义类型、修改任意类型名称/图标/颜色、无需点编辑直接拖动原生三道杠排序（主菜单/自定义/全部内置类型），并纳入本地 SQLite 备份
 struct PlaceCategoryPreferencesView: View {
     @EnvironmentObject private var store: DataStore
     @ObservedObject private var prefs = PlaceCategoryPreferences.shared
-    @Environment(\.editMode) private var editMode
 
     @State private var editorTarget: CategoryEditorTarget?
     @State private var pendingDelete: PendingCustomDelete?
     @State private var reassigningCategory: CustomPlaceCategory?
     @State private var showResetPinnedConfirm = false
     @State private var showResetStylesConfirm = false
+    @State private var showResetOrderConfirm = false
 
     private var allSections: [PlaceCategoryPrefsSection] {
         var sections: [PlaceCategoryPrefsSection] = [
-            PlaceCategoryPrefsSection(title: "个人与常用", entries: PlaceCategoryPreferences.kindEntries),
+            PlaceCategoryPrefsSection(kind: .kind, title: "个人与常用", entries: prefs.orderedKindEntries),
         ]
         for group in PlaceCategoryGroup.allCases {
-            let entries = group.options.map { prefs.entry(for: $0.id) }
-            sections.append(PlaceCategoryPrefsSection(title: group.title, entries: entries))
+            sections.append(PlaceCategoryPrefsSection(kind: .group(group), title: group.title, entries: prefs.orderedEntries(in: group)))
         }
         return sections
     }
 
     var body: some View {
         Form {
-            // 1. 主菜单置顶区（拖动排序 / 左滑取消置顶 / 点击编辑样式）
+            // 1. 主菜单置顶区（原生三道杠直接拖动排序 / 点击编辑样式 / 点减号取消置顶）
             Section {
                 ForEach(prefs.pinnedEntries) { entry in
                     HStack(spacing: 12) {
@@ -1446,26 +1451,31 @@ struct PlaceCategoryPreferencesView: View {
                         }
                         .buttonStyle(.plain)
 
-                        if editMode?.wrappedValue.isEditing != true {
-                            Image(systemName: "line.3.horizontal")
-                                .font(.caption)
-                                .foregroundColor(Color(.tertiaryLabel))
+                        if prefs.pinned.count > 1 {
+                            Button {
+                                Haptics.selection()
+                                prefs.togglePin(entry.id)
+                            } label: {
+                                Image(systemName: "minus.circle")
+                                    .font(.body)
+                                    .foregroundColor(Color(.tertiaryLabel))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("取消置顶")
                         }
                     }
                 }
                 .onMove { source, destination in
                     prefs.move(from: source, to: destination)
                 }
-                .onDelete { offsets in
-                    prefs.remove(at: offsets)
-                }
+                .deleteDisabled(true)
             } header: {
                 Text("主菜单常用类型（\(prefs.pinned.count)）")
             } footer: {
-                Text("点击任意类型可自定义名称、图标和颜色；点右上角「编辑」可拖动排序，左滑取消置顶（至少保留 1 项）。所有配置都会随本地数据库一起备份。")
+                Text("按住右侧三道杠可直接拖动排序，点击名称可改名/图标/颜色，点减号取消置顶（至少保留 1 项）。所有配置都会随本地数据库一起备份。")
             }
 
-            // 2. 我的自定义类型区（支持新建、编辑、置顶、左滑安全删除）
+            // 2. 我的自定义类型区（支持新建、直接拖动排序、编辑、置顶、长按或进入详情安全删除）
             Section {
                 if prefs.customCategories.isEmpty {
                     Button {
@@ -1523,7 +1533,12 @@ struct PlaceCategoryPreferencesView: View {
                             }
                             .buttonStyle(.plain)
                         }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        .contextMenu {
+                            Button {
+                                editorTarget = .editCustom(custom)
+                            } label: {
+                                Label("编辑", systemImage: "pencil")
+                            }
                             Button(role: .destructive) {
                                 Haptics.warning()
                                 requestDelete(custom)
@@ -1535,6 +1550,7 @@ struct PlaceCategoryPreferencesView: View {
                     .onMove { source, destination in
                         prefs.moveCustomCategories(from: source, to: destination)
                     }
+                    .deleteDisabled(true)
 
                     Button {
                         Haptics.selection()
@@ -1546,10 +1562,10 @@ struct PlaceCategoryPreferencesView: View {
             } header: {
                 Text("我的自定义类型（\(prefs.customCategories.count)）")
             } footer: {
-                Text("点击左侧可修改名称、图标或配色，点右侧圆圈置顶到主菜单；左滑删除时若已有地点使用，可选择迁移到其他类型或清除标记。")
+                Text("按住三道杠可直接调整顺序，点击左侧可修改样式或删除，点右侧圆圈置顶到主菜单；删除时若已有地点使用，可选择迁移到其他类型或清除标记。")
             }
 
-            // 3. 内置类型全列表（点左侧改样式，点右侧置顶）
+            // 3. 内置类型全列表（原生三道杠直接拖动排序 + 点左侧改样式 + 点右侧置顶）
             ForEach(allSections) { section in
                 Section {
                     ForEach(section.entries) { entry in
@@ -1582,6 +1598,15 @@ struct PlaceCategoryPreferencesView: View {
                             .buttonStyle(.plain)
                         }
                     }
+                    .onMove { source, destination in
+                        switch section.kind {
+                        case .kind:
+                            prefs.moveKindEntries(from: source, to: destination)
+                        case .group(let group):
+                            prefs.moveEntries(in: group, from: source, to: destination)
+                        }
+                    }
+                    .deleteDisabled(true)
                 } header: {
                     Text(section.title)
                 }
@@ -1589,9 +1614,10 @@ struct PlaceCategoryPreferencesView: View {
 
             Section {
             } footer: {
-                Text("点击左侧可自定义内置类型的名称、图标与配色（保留苹果地图自动识别），点右侧圆圈勾选或取消置顶。")
+                Text("每个分组都可直接拖动三道杠自定义排序（选择地点类型时同步生效）；点击左侧可改名/图标/配色，点右侧圆圈置顶到主菜单。")
             }
         }
+        .environment(\.editMode, .constant(.active))
         .navigationTitle("类型管理")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -1604,14 +1630,16 @@ struct PlaceCategoryPreferencesView: View {
                 }
             }
             ToolbarItem(placement: .navigationBarTrailing) {
-                EditButton()
-            }
-            ToolbarItem(placement: .navigationBarTrailing) {
                 Menu {
                     Button("恢复默认主菜单") {
                         Haptics.selection()
                         showResetPinnedConfirm = true
                     }
+                    Button("恢复内置类型默认排序") {
+                        Haptics.selection()
+                        showResetOrderConfirm = true
+                    }
+                    .disabled(prefs.sectionOrders.isEmpty)
                     Button("恢复内置类型默认样式") {
                         Haptics.selection()
                         showResetStylesConfirm = true
@@ -1678,6 +1706,15 @@ struct PlaceCategoryPreferencesView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("将主菜单恢复为默认 8 项，不会删除你的自定义类型。")
+        }
+        .confirmationDialog("恢复内置类型默认排序？", isPresented: $showResetOrderConfirm, titleVisibility: .visible) {
+            Button("恢复默认排序", role: .destructive) {
+                prefs.resetSectionOrders()
+                Haptics.success()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将「个人与常用」及各内置分组的类型顺序恢复为默认排列，不影响主菜单置顶和自定义样式。")
         }
         .confirmationDialog("恢复内置类型默认样式？", isPresented: $showResetStylesConfirm, titleVisibility: .visible) {
             Button("恢复默认样式", role: .destructive) {
