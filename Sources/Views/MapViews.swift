@@ -405,34 +405,37 @@ struct WorldFootprintMapView: UIViewRepresentable {
         if !coords.isEmpty {
             let lats = coords.map(\.latitude).sorted()
             let lons = coords.map(\.longitude).sorted()
-            let rawLonSpan = lons.last! - lons.first!
-            if rawLonSpan > 150 {
-                let medLat = lats[lats.count / 2]
-                let medLon = lons[lons.count / 2]
-                let localCoords = coords.filter { abs($0.longitude - medLon) < 60 }
-                let localLats = localCoords.map(\.latitude)
-                let localLons = localCoords.map(\.longitude)
-                let minLat = localLats.min() ?? medLat - 15
-                let maxLat = localLats.max() ?? medLat + 15
-                let minLon = localLons.min() ?? medLon - 20
-                let maxLon = localLons.max() ?? medLon + 20
-                let region = MKCoordinateRegion(
-                    center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2),
-                    span: MKCoordinateSpan(
-                        latitudeDelta: min(75, max(24, (maxLat - minLat) * 1.4)),
-                        longitudeDelta: min(95, max(30, (maxLon - minLon) * 1.4))
+            if let firstLat = lats.first, let lastLat = lats.last,
+               let firstLon = lons.first, let lastLon = lons.last {
+                let rawLonSpan = lastLon - firstLon
+                if rawLonSpan > 150 {
+                    let medLat = lats[lats.count / 2]
+                    let medLon = lons[lons.count / 2]
+                    let localCoords = coords.filter { abs($0.longitude - medLon) < 60 }
+                    let localLats = localCoords.map(\.latitude)
+                    let localLons = localCoords.map(\.longitude)
+                    let minLat = localLats.min() ?? medLat - 15
+                    let maxLat = localLats.max() ?? medLat + 15
+                    let minLon = localLons.min() ?? medLon - 20
+                    let maxLon = localLons.max() ?? medLon + 20
+                    let region = MKCoordinateRegion(
+                        center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2),
+                        span: MKCoordinateSpan(
+                            latitudeDelta: min(75, max(24, (maxLat - minLat) * 1.4)),
+                            longitudeDelta: min(95, max(30, (maxLon - minLon) * 1.4))
+                        )
                     )
-                )
-                map.setRegion(region, animated: false)
-            } else {
-                let region = MKCoordinateRegion(
-                    center: CLLocationCoordinate2D(latitude: (lats.first! + lats.last!) / 2, longitude: (lons.first! + lons.last!) / 2),
-                    span: MKCoordinateSpan(
-                        latitudeDelta: min(120, max(12, (lats.last! - lats.first!) * 1.4)),
-                        longitudeDelta: min(180, max(16, rawLonSpan * 1.4))
+                    map.setRegion(region, animated: false)
+                } else {
+                    let region = MKCoordinateRegion(
+                        center: CLLocationCoordinate2D(latitude: (firstLat + lastLat) / 2, longitude: (firstLon + lastLon) / 2),
+                        span: MKCoordinateSpan(
+                            latitudeDelta: min(120, max(12, (lastLat - firstLat) * 1.4)),
+                            longitudeDelta: min(175, max(16, rawLonSpan * 1.4))
+                        )
                     )
-                )
-                map.setRegion(region, animated: false)
+                    map.setRegion(region, animated: false)
+                }
             }
         }
     }

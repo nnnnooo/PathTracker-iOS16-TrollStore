@@ -354,3 +354,38 @@ struct AppStoreHeaderBar<Trailing: View>: View {
         .padding(.bottom, 2)
     }
 }
+
+/// Apple iOS Settings HIG style 28x28 rounded-square colored icon badge.
+struct SettingsIconBadge: View {
+    let symbol: String
+    let color: Color
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(color.gradient)
+                .frame(width: 28, height: 28)
+            Image(systemName: symbol)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(.white)
+        }
+        .frame(width: 28, height: 28)
+    }
+}
+
+/// Uniform Settings row label combining `SettingsIconBadge` with primary title so every row aligns cleanly.
+struct SettingsRowLabel: View {
+    let title: String
+    let symbol: String
+    let color: Color
+    var titleColor: Color = .primary
+
+    var body: some View {
+        HStack(spacing: 12) {
+            SettingsIconBadge(symbol: symbol, color: color)
+            Text(title)
+                .foregroundColor(titleColor)
+        }
+    }
+}
+

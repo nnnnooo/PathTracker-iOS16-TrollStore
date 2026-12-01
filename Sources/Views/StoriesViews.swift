@@ -733,9 +733,11 @@ struct WayClassicRoute: Identifiable, Hashable {
     }
 
     func layout(aspect: CGFloat, margin: CGFloat = 0.12) -> [CGPoint] {
+        guard !stops.isEmpty else { return [] }
         let midLat = stops.map(\.latitude).reduce(0, +) / Double(stops.count)
         let raw = stops.map { CGPoint(x: $0.longitude * cos(midLat * .pi / 180), y: -$0.latitude) }
-        let minX = raw.map(\.x).min()!, maxX = raw.map(\.x).max()!, minY = raw.map(\.y).min()!, maxY = raw.map(\.y).max()!
+        guard let minX = raw.map(\.x).min(), let maxX = raw.map(\.x).max(),
+              let minY = raw.map(\.y).min(), let maxY = raw.map(\.y).max() else { return [] }
         let spanX = max(maxX - minX, 0.01), spanY = max(maxY - minY, 0.01)
         let fitX = (1 - 2 * margin) / spanX, fitY = (1 - 2 * margin) * aspect / spanY
         let scale = min(fitX, fitY)
@@ -2098,7 +2100,7 @@ struct WayFirstsDetailView: View {
     private var years: [(year: Int, items: [WayLifeFirst])] {
         let cal = Calendar.current
         let grouped = Dictionary(grouping: firsts) { cal.component(.year, from: $0.date) }
-        return grouped.keys.sorted(by: >).map { y in (y, grouped[y]!.sorted { $0.date > $1.date }) }
+        return grouped.keys.sorted(by: >).map { y in (y, (grouped[y] ?? []).sorted { $0.date > $1.date }) }
     }
 
     var body: some View {

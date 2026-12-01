@@ -1482,27 +1482,18 @@ private struct MustSeeStarMap: UIViewRepresentable {
                     )
                 } else if !litPlaces.isEmpty {
                     let coords = litPlaces.map { $0.coordinate.onMap }
-                    let lats = coords.map(\.latitude).sorted()
-                    let lons = coords.map(\.longitude).sorted()
-                    let lonSpan = lons.last! - lons.first!
-                    if lonSpan > 160 {
-                        region = MKCoordinateRegion(
-                            center: CLLocationCoordinate2D(latitude: lats[lats.count / 2], longitude: lons[lons.count / 2]),
-                            span: MKCoordinateSpan(latitudeDelta: 95, longitudeDelta: 150)
-                        )
+                    if let fitted = MKCoordinateRegion.safeFitting(coords, paddingFactor: 1.55, minDelta: 45.0) {
+                        region = fitted
                     } else {
                         region = MKCoordinateRegion(
-                            center: CLLocationCoordinate2D(latitude: (lats.first! + lats.last!) / 2, longitude: (lons.first! + lons.last!) / 2),
-                            span: MKCoordinateSpan(
-                                latitudeDelta: min(120, max(55, (lats.last! - lats.first!) * 1.6)),
-                                longitudeDelta: min(240, max(85, lonSpan * 1.6))
-                            )
+                            center: CLLocationCoordinate2D(latitude: 20, longitude: 40),
+                            span: MKCoordinateSpan(latitudeDelta: 120, longitudeDelta: 175)
                         )
                     }
                 } else {
                     region = MKCoordinateRegion(
                         center: CLLocationCoordinate2D(latitude: 20, longitude: 40),
-                        span: MKCoordinateSpan(latitudeDelta: 120, longitudeDelta: 260)
+                        span: MKCoordinateSpan(latitudeDelta: 120, longitudeDelta: 175)
                     )
                 }
             }
