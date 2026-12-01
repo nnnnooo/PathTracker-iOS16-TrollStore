@@ -570,7 +570,11 @@ final class LocationEngine: ObservableObject {
             manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
             manager.requestLocation()
             recordDiagnosticEvent(kind: "位置复核", detail: "休眠期单次拉取定位，校验是否已离开围栏")
-        } else if !isUpdatingGPS, usesContinuousGPS {
+        } else if !usesContinuousGPS {
+            manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+            manager.requestLocation()
+            recordDiagnosticEvent(kind: "位置复核", detail: "省电模式手动单次拉取定位")
+        } else if !isUpdatingGPS {
             start()
         }
     }
@@ -945,6 +949,8 @@ final class LocationEngine: ObservableObject {
     private func handleCoarse(_ locations: [CLLocation]) {
         var added = 0
         for location in locations where location.horizontalAccuracy > 0 && location.horizontalAccuracy <= Tuning.coarseAccuracy {
+            // 过滤冷启动时系统下发的过期缓存定位（>5分钟前），防止旧坐标把当前正在进行的停留点误关误删
+            guard abs(location.timestamp.timeIntervalSinceNow) < 5 * 60 else { continue }
             currentLocation = location
             noteFlight(to: location)
             lastAcceptedLocation = nil
@@ -957,6 +963,7 @@ final class LocationEngine: ObservableObject {
                 continue
             }
             if let stay = openStay,
+               location.timestamp > stay.arrival,
                location.distance(from: stay.location) > effectiveStayRadius(for: stay.location) + location.horizontalAccuracy {
                 close(stay, at: location.timestamp)
                 clearStayFence()
@@ -1188,18 +1195,19 @@ final class LocationEngine: ObservableObject {
     }
 
     private func detectStay(with location: CLLocation) {
-        if var stay = openStay {
+        if let stay = openStay {
             let stayRadius = effectiveStayRadius(for: stay.location)
             if location.distance(from: stay.location) <= stayRadius + min(location.horizontalAccuracy, 35) {
                 // 降低停留期 SQLite 写盘频率：仅收敛前 40 个高精度样本，且每 10 个样本落盘一次
                 if location.horizontalAccuracy <= 30, stay.sampleCount < 40 {
                     let n = Double(stay.sampleCount)
-                    stay.latitude = (stay.latitude * n + location.coordinate.latitude) / (n + 1)
-                    stay.longitude = (stay.longitude * n + location.coordinate.longitude) / (n + 1)
-                    stay.sampleCount += 1
-                    openStay = stay
-                    if stay.sampleCount % 10 == 0 || stay.sampleCount == 40 {
-                        store.upsertStay(stay, notify: false)
+                    var merged = syncedStay(stay)
+                    merged.latitude = (merged.latitude * n + location.coordinate.latitude) / (n + 1)
+                    merged.longitude = (merged.longitude * n + location.coordinate.longitude) / (n + 1)
+                    merged.sampleCount += 1
+                    openStay = merged
+                    if merged.sampleCount % 10 == 0 || merged.sampleCount == 40 {
+                        store.upsertStay(merged, notify: false)
                     }
                 }
                 // 防御性修复：确保静止在既有停留点内时一定有休眠任务在排期
@@ -1286,14 +1294,26 @@ final class LocationEngine: ObservableObject {
         store.activePlaceRule(containing: location)?.minDwellSeconds ?? Tuning.stayMinimumDuration
     }
 
+    /// 回写数据库前合并 DataStore 中已由 PlaceTagger 或用户更新的地点名称/类型/心情/备注，避免旧 openStay 覆盖新识别结果
+    private func syncedStay(_ stay: Stay) -> Stay {
+        guard var latest = store.stays.first(where: { $0.id == stay.id }) else { return stay }
+        latest.latitude = stay.latitude
+        latest.longitude = stay.longitude
+        latest.sampleCount = stay.sampleCount
+        return latest
+    }
+
     private func close(_ stay: Stay, at date: Date) {
+        // 绝不用早于到达时间的乱序/过期缓存时间戳关闭或误删既有停留
+        guard date >= stay.arrival else { return }
         openStay = nil
         let minDuration = effectiveMinDwellDuration(for: stay.location)
-        if date.timeIntervalSince(stay.arrival) < minDuration {
+        let effectiveDuration = max(date.timeIntervalSince(stay.arrival), Date().timeIntervalSince(stay.arrival))
+        if effectiveDuration < minDuration {
             store.deleteStay(id: stay.id)
         } else {
-            var closed = stay
-            closed.departure = date
+            var closed = syncedStay(stay)
+            closed.departure = max(date, stay.arrival.addingTimeInterval(minDuration))
             store.upsertStay(closed)
         }
     }
@@ -1333,8 +1353,10 @@ final class LocationEngine: ObservableObject {
         settleTask = nil
         idleGuardTask?.cancel()
         idleGuardTask = nil
-        // 休眠前把内存中收敛后的中心点落盘一次
-        store.upsertStay(stay, notify: false)
+        // 休眠前把内存中收敛后的中心点落盘一次（保留 PlaceTagger 已识别的名称与用户修改）
+        let merged = syncedStay(stay)
+        openStay = merged
+        store.upsertStay(merged, notify: false)
         commitRunningDurations()
         isSettled = true
         settledSessionStartedAt = Date()

@@ -159,6 +159,7 @@ struct PlaceIcon: View {
     var categoryRaw: String? = nil
     var isLandmark = false
     var size: CGFloat = 36
+    @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
 
     private var resolvedSymbol: String {
         if isLandmark { return "star.fill" }
@@ -323,8 +324,8 @@ struct ProfileToolbarButton: View {
                     Circle()
                         .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
                 )
-                .frame(minWidth: 36, minHeight: 36)
-                .contentShape(Circle())
+                .frame(width: avatarSize, height: avatarSize)
+                .contentShape(Circle().inset(by: -6))
         }
         .buttonStyle(.plain)
         .accessibilityLabel("设置与个人资料")
@@ -344,11 +345,12 @@ struct AppStoreHeaderBar<Trailing: View>: View {
                 .foregroundColor(.primary)
                 .lineLimit(1)
             Spacer(minLength: 8)
-            HStack(spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
                 trailing
             }
         }
-        .padding(.top, 8)
+        .frame(minHeight: 44)
+        .padding(.top, 12)
         .padding(.bottom, 2)
     }
 }
