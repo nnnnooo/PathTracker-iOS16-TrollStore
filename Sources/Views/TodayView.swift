@@ -772,7 +772,11 @@ struct TodayView: View {
                case .move(let previous) = last,
                let previousMode = previous.first?.mode,
                let currentMode = chunks.first?.mode,
-               previousMode == currentMode {
+               previousMode == currentMode,
+               let prevEnd = previous.last?.endDate,
+               let currStart = chunks.first?.startDate,
+               currStart.timeIntervalSince(prevEnd) >= -60,
+               currStart.timeIntervalSince(prevEnd) <= 15 * 60 {
                 merged[merged.count - 1] = .move(previous + chunks)
             } else {
                 merged.append(entry)
@@ -1367,51 +1371,89 @@ private struct MoveDetailSheet: View {
         _selectedMode = State(initialValue: chunks.first?.mode ?? .unknown)
     }
 
-    private var startDate: Date { chunks.first?.startDate ?? Date() }
-    private var endDate: Date { chunks.last?.endDate ?? startDate }
-    private var totalDistance: Double { chunks.reduce(0) { $0 + $1.distance } }
-    private var totalDuration: TimeInterval { chunks.reduce(0) { $0 + $1.duration } }
+    private var orderedChunks: [TrackChunk] {
+        chunks.sorted { $0.startDate < $1.startDate }
+    }
+    private var startDate: Date { orderedChunks.first?.startDate ?? Date() }
+    private var endDate: Date { orderedChunks.last?.endDate ?? startDate }
+    private var totalDistance: Double { orderedChunks.reduce(0) { $0 + $1.distance } }
+    private var totalDuration: TimeInterval { orderedChunks.reduce(0) { $0 + $1.duration } }
     private var averageSpeed: Double { totalDuration > 0 ? totalDistance / totalDuration : 0 }
-    private var maxSpeed: Double { chunks.map(\.maxSpeed).max() ?? averageSpeed }
+    private var maxSpeed: Double { orderedChunks.map(\.maxSpeed).max() ?? averageSpeed }
     private var previewChunks: [TrackChunk] {
-        chunks.map { chunk in
+        orderedChunks.map { chunk in
             var copy = chunk
             copy.modeRaw = selectedMode.rawValue
             return copy
         }
     }
 
-    private var departurePlaceName: String {
-        let candidates = store.stays(on: startDate)
-        let prev = candidates
-            .filter { ($0.departure ?? $0.arrival) <= startDate.addingTimeInterval(600) }
-            .min { abs(($0.departure ?? $0.arrival).timeIntervalSince(startDate)) < abs(($1.departure ?? $1.arrival).timeIntervalSince(startDate)) }
-        if let prev, abs((prev.departure ?? prev.arrival).timeIntervalSince(startDate)) <= 1800 {
-            return prev.displayName
-        }
-        return "出发"
+    private var firstPointLocation: CLLocation? {
+        orderedChunks.first?.points.first?.location
     }
 
-    private var arrivalPlaceName: String {
-        let candidates = store.stays(on: endDate)
-        let next = candidates
-            .filter { $0.arrival >= endDate.addingTimeInterval(-600) }
-            .min { abs($0.arrival.timeIntervalSince(endDate)) < abs($1.arrival.timeIntervalSince(endDate)) }
-        if let next, abs(next.arrival.timeIntervalSince(endDate)) <= 1800 {
-            return next.displayName
+    private var lastPointLocation: CLLocation? {
+        orderedChunks.last?.points.last?.location
+    }
+
+    private var departureStay: Stay? {
+        let candidates = store.stays(on: startDate)
+        let matching = candidates.filter { stay in
+            let refTime = stay.departure ?? stay.arrival
+            guard refTime <= startDate.addingTimeInterval(600),
+                  abs(refTime.timeIntervalSince(startDate)) <= 1800 else { return false }
+            if let firstLoc = firstPointLocation {
+                let maxDist = max(store.placeRule(for: stay)?.radius ?? 150, 350)
+                guard stay.location.distance(from: firstLoc) <= maxDist else { return false }
+            }
+            return true
         }
-        return "到达"
+        return matching.min { lhs, rhs in
+            abs((lhs.departure ?? lhs.arrival).timeIntervalSince(startDate)) < abs((rhs.departure ?? rhs.arrival).timeIntervalSince(startDate))
+        }
     }
 
     private var arrivalStay: Stay? {
         let candidates = store.stays(on: endDate)
-        let next = candidates
-            .filter { $0.arrival >= endDate.addingTimeInterval(-600) }
-            .min { abs($0.arrival.timeIntervalSince(endDate)) < abs($1.arrival.timeIntervalSince(endDate)) }
-        if let next, abs(next.arrival.timeIntervalSince(endDate)) <= 1800 {
-            return next
+        let matching = candidates.filter { stay in
+            guard stay.arrival >= endDate.addingTimeInterval(-600),
+                  abs(stay.arrival.timeIntervalSince(endDate)) <= 1800 else { return false }
+            if let lastLoc = lastPointLocation {
+                let maxDist = max(store.placeRule(for: stay)?.radius ?? 150, 350)
+                guard stay.location.distance(from: lastLoc) <= maxDist else { return false }
+            }
+            return true
         }
-        return nil
+        return matching.min { lhs, rhs in
+            abs(lhs.arrival.timeIntervalSince(endDate)) < abs(rhs.arrival.timeIntervalSince(endDate))
+        }
+    }
+
+    private var mapEndpointStays: [Stay] {
+        var result: [Stay] = []
+        if let dep = departureStay { result.append(dep) }
+        if let arr = arrivalStay, !result.contains(where: { $0.id == arr.id }) { result.append(arr) }
+        return result
+    }
+
+    private var departurePlaceName: String {
+        departureStay?.displayName ?? "出发"
+    }
+
+    private var arrivalPlaceName: String {
+        arrivalStay?.displayName ?? "到达"
+    }
+
+    private var isCrossDay: Bool {
+        !Calendar.current.isDate(startDate, inSameDayAs: endDate)
+    }
+
+    private func formattedEndpointTime(_ date: Date) -> String {
+        guard isCrossDay else { return Formatters.timeHM(date) }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日 HH:mm"
+        return f.string(from: date)
     }
 
     private static func cnDistance(_ meters: Double) -> String {
@@ -1447,7 +1489,7 @@ private struct MoveDetailSheet: View {
                         DayRouteMapView(
                             chunks: previewChunks,
                             pendingPoints: [],
-                            stays: arrivalStay.map { [$0] } ?? [],
+                            stays: mapEndpointStays,
                             currentLocation: nil
                         )
                         .id("\(selectedMode.rawValue)-\(mapResetToken)")
@@ -1488,7 +1530,7 @@ private struct MoveDetailSheet: View {
                                 Text(departurePlaceName)
                                     .font(.headline)
                                     .foregroundColor(.primary)
-                                Text(Formatters.timeHM(startDate))
+                                Text(formattedEndpointTime(startDate))
                                     .font(.subheadline.monospacedDigit())
                                     .foregroundColor(.secondary)
                             }
@@ -1497,7 +1539,7 @@ private struct MoveDetailSheet: View {
                                 Text(arrivalPlaceName)
                                     .font(.headline)
                                     .foregroundColor(.primary)
-                                Text(Formatters.timeHM(endDate))
+                                Text(formattedEndpointTime(endDate))
                                     .font(.subheadline.monospacedDigit())
                                     .foregroundColor(.secondary)
                             }

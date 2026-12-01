@@ -969,10 +969,15 @@ final class LocationEngine: ObservableObject {
                 clearStayFence()
                 activity = .moving
             }
-            if let last = pendingPoints.last?.location,
-               location.distance(from: last) < Tuning.coarseMinStepDistance,
-               abs(location.timestamp.timeIntervalSince(last.timestamp)) < 5 * 60 {
-                continue
+            if let last = pendingPoints.last?.location {
+                let gap = location.timestamp.timeIntervalSince(last.timestamp)
+                // 过滤乱序旧点；若距上一个待落盘点超过 10 分钟（如隔夜残留点），先清空/切片，避免把 18:26 与次日 07:37 拼进同一段轨迹
+                if gap < 0 { continue }
+                if gap > Tuning.gapBreak {
+                    flushChunk(carryOver: false)
+                } else if location.distance(from: last) < Tuning.coarseMinStepDistance && gap < 5 * 60 {
+                    continue
+                }
             }
             pendingPoints.append(TrackPoint(location))
             added += 1
