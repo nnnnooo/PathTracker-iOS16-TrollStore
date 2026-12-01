@@ -1606,8 +1606,8 @@ struct EditableDayTrackMapView: UIViewRepresentable {
                 let view = (mapView.dequeueReusableAnnotationView(withIdentifier: identifier) as? MKMarkerAnnotationView)
                     ?? MKMarkerAnnotationView(annotation: stayAnnotation, reuseIdentifier: identifier)
                 view.annotation = stayAnnotation
-                view.markerTintColor = UIColor(stayAnnotation.stay.category.tint)
-                view.glyphImage = UIImage(systemName: stayAnnotation.stay.category.symbol)
+                view.markerTintColor = UIColor(stayAnnotation.stay.categoryDisplayTint)
+                view.glyphImage = UIImage(systemName: stayAnnotation.stay.categoryDisplaySymbol)
                 view.canShowCallout = true
                 view.displayPriority = .defaultHigh
                 return view

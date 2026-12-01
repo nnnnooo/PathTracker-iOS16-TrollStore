@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import Photos
+import PhotosUI
 import CoreMotion
 import UniformTypeIdentifiers
 
@@ -69,16 +70,11 @@ struct SettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button {
+                    Button("完成") {
                         Haptics.selection()
                         dismiss()
-                    } label: {
-                        Image(systemName: "checkmark")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundColor(.white)
-                            .frame(width: 30, height: 30)
-                            .background(Color.blue, in: Circle())
                     }
+                    .fontWeight(.semibold)
                 }
             }
             .sheet(isPresented: $showProfileEdit) {
@@ -183,20 +179,8 @@ struct SettingsView: View {
                 showProfileEdit = true
             } label: {
                 HStack(spacing: 14) {
-                    ZStack {
-                        Circle()
-                            .fill(
-                                LinearGradient(
-                                    colors: [Color(red: 0.14, green: 0.62, blue: 1.0), Color.blue],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                        Text(String(profileName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)).uppercased().nilIfEmpty ?? "F")
-                            .font(.system(size: 26, weight: .bold, design: .rounded))
-                            .foregroundColor(.white)
-                    }
-                    .frame(width: 58, height: 58)
+                    ProfileAvatarView(size: 58, fontSize: 26)
+                        .overlay(Circle().stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text(profileName.nilIfEmpty ?? "漫迹旅人")
@@ -245,7 +229,7 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 2.5 Memory (On This Day)
+    // MARK: - 2.5 Memory & Place Categories
 
     private var memorySection: some View {
         Section {
@@ -255,8 +239,13 @@ struct SettingsView: View {
             .onChange(of: showOnThisDay) { enabled in
                 if enabled { Haptics.selection() }
             }
+            NavigationLink {
+                PlaceCategoryPreferencesView()
+            } label: {
+                Label("地点类型管理", systemImage: "tag.fill")
+            }
         } footer: {
-            Text("在「今天」页顶部展示往年今日的足迹回忆。")
+            Text("在「今天」页顶部展示往年今日的足迹回忆，并可自定义地点类型名称、图标、配色与主菜单顺序（支持本地备份恢复）。")
         }
     }
 
@@ -384,6 +373,40 @@ struct SettingsView: View {
                 .onChange(of: engine.precision) { _ in
                     Haptics.selection()
                 }
+
+                Picker(selection: $engine.defaultFenceRadius) {
+                    Text("自动（均衡150m/精细80m）").tag(0.0)
+                    Text("50 米").tag(50.0)
+                    Text("80 米").tag(80.0)
+                    Text("100 米").tag(100.0)
+                    Text("150 米").tag(150.0)
+                    Text("200 米").tag(200.0)
+                    Text("300 米").tag(300.0)
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "circle.dashed")
+                            .foregroundColor(.indigo)
+                            .frame(width: 24)
+                        Text("默认围栏半径")
+                    }
+                }
+                .onChange(of: engine.defaultFenceRadius) { _ in
+                    Haptics.selection()
+                }
+
+                if engine.precision != .battery {
+                    Toggle(isOn: $engine.shortRangeWakeEnabled) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "dot.radiowaves.left.and.right")
+                                .foregroundColor(.teal)
+                                .frame(width: 24)
+                            Text("近距离地点防漏")
+                        }
+                    }
+                    .onChange(of: engine.shortRangeWakeEnabled) { enabled in
+                        if enabled { Haptics.selection() }
+                    }
+                }
             }
 
             if engine.isPaused {
@@ -408,9 +431,9 @@ struct SettingsView: View {
                         .frame(width: 24)
                     Text("定位与耗电诊断")
                     Spacer()
-                    Text(engine.isUpdatingGPS ? "GPS 运行中" : (engine.isSettled ? "围栏休眠中" : "低功耗"))
+                    Text(engine.isUpdatingGPS ? "GPS 运行中" : (engine.isShortRangePatrol ? "短距巡检中" : (engine.isSettled ? "围栏休眠中" : "低功耗")))
                         .font(.caption)
-                        .foregroundColor(engine.isUpdatingGPS ? .orange : .secondary)
+                        .foregroundColor(engine.isUpdatingGPS ? .orange : (engine.isShortRangePatrol ? .teal : .secondary))
                 }
             }
         } header: {
@@ -805,7 +828,15 @@ struct SettingsView: View {
         guard engine.isEnabled else {
             return "仅手动：只在你从“今天”页开始记录时使用位置，结束后完全不定位。不需要“始终允许”位置权限。"
         }
-        return engine.precision.subtitle + "也可以随时在“今天”页右上角手动记录一段。"
+        var text = engine.precision.subtitle
+        if engine.precision != .battery {
+            if engine.shortRangeWakeEnabled {
+                text += " 已开启「近距离地点防漏」：休眠期保持 100m 低功耗巡检，适合相距 100~200 米的近距离通勤。"
+            } else {
+                text += " 若两个常用地点相距小于 200 米且后台不唤醒，可开启「近距离地点防漏」。"
+            }
+        }
+        return text
     }
 
     private var locationText: String {
@@ -880,12 +911,40 @@ private struct ProfileEditorSheet: View {
     @Binding var subtitle: String
     @Binding var nationalityCode: String
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var avatarStore = ProfileAvatarStore.shared
+    @State private var selectedPhotoItem: PhotosPickerItem?
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    VStack(spacing: 12) {
+                        ProfileAvatarView(size: 84, fontSize: 36)
+                            .overlay(Circle().stroke(Color.primary.opacity(0.10), lineWidth: 1))
+                            .shadow(color: .black.opacity(0.10), radius: 6, y: 3)
+
+                        PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                            Label(avatarStore.avatarImage == nil ? "选择头像照片" : "更换头像照片", systemImage: "photo.on.rectangle")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        if avatarStore.avatarImage != nil {
+                            Button("恢复默认首字头像", role: .destructive) {
+                                Haptics.selection()
+                                avatarStore.removeAvatar()
+                            }
+                            .font(.footnote)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                }
+                .listRowBackground(Color.clear)
+
                 Section("个人资料") {
-                    TextField("昵称（用于右上角头像首字）", text: $name)
+                    TextField("昵称（未设照片时显示首字）", text: $name)
                     TextField("个人简介 / 签名", text: $subtitle)
                 }
                 Section {
@@ -906,10 +965,23 @@ private struct ProfileEditorSheet: View {
                         Haptics.selection()
                         dismiss()
                     }
+                    .fontWeight(.semibold)
+                }
+            }
+            .onChange(of: selectedPhotoItem) { newItem in
+                guard let newItem else { return }
+                Task {
+                    if let data = try? await newItem.loadTransferable(type: Data.self) {
+                        await MainActor.run {
+                            avatarStore.save(imageData: data)
+                            Haptics.success()
+                        }
+                    }
                 }
             }
         }
         .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 }
 
@@ -1148,12 +1220,13 @@ private struct LocationDiagnosticsView: View {
             LabeledContent("GPS 芯片状态") {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(engine.isUpdatingGPS ? Color.orange : (engine.isSettled ? Color.green : Color.secondary))
+                        .fill(engine.isUpdatingGPS ? Color.orange : (engine.isShortRangePatrol ? Color.teal : (engine.isSettled ? Color.green : Color.secondary)))
                         .frame(width: 8, height: 8)
-                    Text(engine.isUpdatingGPS ? "连续定位中" : (engine.isSettled ? "已关闭（围栏休眠）" : "已关闭"))
-                        .foregroundColor(engine.isUpdatingGPS ? .orange : .primary)
+                    Text(engine.isUpdatingGPS ? "连续定位中" : (engine.isShortRangePatrol ? "短距巡检中（低功耗）" : (engine.isSettled ? "已关闭（围栏休眠）" : "已关闭")))
+                        .foregroundColor(engine.isUpdatingGPS ? .orange : (engine.isShortRangePatrol ? .teal : .primary))
                 }
             }
+            LabeledContent("当前围栏半径", value: engine.currentActiveFenceRadiusLabel)
             LabeledContent("当前期望精度", value: engine.currentAccuracyLabel)
             LabeledContent("距离过滤阈值", value: engine.currentDistanceFilterLabel)
             LabeledContent("系统自动暂停", value: engine.pausesAutomaticallyEnabled ? "已开启" : "已关闭")
@@ -1290,7 +1363,7 @@ private struct LocationDiagnosticsView: View {
     }
 }
 
-// MARK: - 常用地点类型配置页
+// MARK: - 地点类型管理页（自定义类型 + 自定义名称/图标/颜色 + 主菜单排序 + 安全删除迁移）
 
 private struct PlaceCategoryPrefsSection: Identifiable {
     let title: String
@@ -1298,19 +1371,45 @@ private struct PlaceCategoryPrefsSection: Identifiable {
     var id: String { title }
 }
 
-/// 自定义「地点类型」菜单第一层显示哪些类型，并支持拖动排序
+private enum CategoryEditorTarget: Identifiable {
+    case create
+    case editCustom(CustomPlaceCategory)
+    case editBuiltIn(String)
+
+    var id: String {
+        switch self {
+        case .create: return "create"
+        case .editCustom(let c): return "custom.\(c.id)"
+        case .editBuiltIn(let raw): return "builtin.\(raw)"
+        }
+    }
+}
+
+private struct PendingCustomDelete: Identifiable {
+    let category: CustomPlaceCategory
+    let stayCount: Int
+    let ruleCount: Int
+    var id: String { category.id }
+    var isInUse: Bool { stayCount > 0 || ruleCount > 0 }
+}
+
+/// 自定义「地点类型」管理页：支持新建自定义类型、修改任意类型名称/图标/颜色、置顶主菜单与拖动排序，并纳入本地 SQLite 备份
 struct PlaceCategoryPreferencesView: View {
+    @EnvironmentObject private var store: DataStore
     @ObservedObject private var prefs = PlaceCategoryPreferences.shared
-    @State private var showResetConfirm = false
+
+    @State private var editorTarget: CategoryEditorTarget?
+    @State private var pendingDelete: PendingCustomDelete?
+    @State private var reassigningCategory: CustomPlaceCategory?
+    @State private var showResetPinnedConfirm = false
+    @State private var showResetStylesConfirm = false
 
     private var allSections: [PlaceCategoryPrefsSection] {
         var sections: [PlaceCategoryPrefsSection] = [
             PlaceCategoryPrefsSection(title: "个人与常用", entries: PlaceCategoryPreferences.kindEntries),
         ]
         for group in PlaceCategoryGroup.allCases {
-            let entries = group.options.map { option in
-                PlaceTypeEntry(id: option.id, title: option.title, symbol: option.symbol, kindRawValue: nil)
-            }
+            let entries = group.options.map { prefs.entry(for: $0.id) }
             sections.append(PlaceCategoryPrefsSection(title: group.title, entries: entries))
         }
         return sections
@@ -1318,16 +1417,33 @@ struct PlaceCategoryPreferencesView: View {
 
     var body: some View {
         Form {
+            // 1. 主菜单置顶区（拖动排序 / 左滑取消置顶 / 点击编辑样式）
             Section {
                 ForEach(prefs.pinnedEntries) { entry in
                     HStack(spacing: 12) {
-                        Image(systemName: entry.symbol)
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(entry.tint)
-                            .frame(width: 24)
-                        Text(entry.title)
-                            .foregroundColor(.primary)
-                        Spacer(minLength: 0)
+                        Button {
+                            Haptics.selection()
+                            openEditor(for: entry.id)
+                        } label: {
+                            HStack(spacing: 12) {
+                                categoryBadge(symbol: entry.symbol, tint: entry.tint)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(entry.title)
+                                            .foregroundColor(.primary)
+                                        if entry.isCustom {
+                                            tagPill("自定义", color: .accentColor)
+                                        } else if prefs.hasOverride(for: entry.id) {
+                                            tagPill("已改", color: .orange)
+                                        }
+                                    }
+                                }
+                                Spacer(minLength: 4)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
                         Image(systemName: "line.3.horizontal")
                             .font(.caption)
                             .foregroundColor(Color(.tertiaryLabel))
@@ -1342,30 +1458,122 @@ struct PlaceCategoryPreferencesView: View {
             } header: {
                 Text("主菜单常用类型（\(prefs.pinned.count)）")
             } footer: {
-                Text("开启「编辑」后可拖动排序，向左滑动可取消置顶。第一层菜单直接显示这些类型，建议保留 4–10 项。")
+                Text("点击任意类型可自定义名称、图标和颜色；点右上角「编辑」可拖动排序，左滑取消置顶（至少保留 1 项）。所有配置都会随本地数据库一起备份。")
             }
 
+            // 2. 我的自定义类型区（支持新建、编辑、置顶、左滑安全删除）
+            Section {
+                if prefs.customCategories.isEmpty {
+                    Button {
+                        Haptics.selection()
+                        editorTarget = .create
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.title3)
+                                .foregroundColor(.accentColor)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("新建自定义类型")
+                                    .font(.body.weight(.medium))
+                                    .foregroundColor(.primary)
+                                Text("比如「老家」「健身房」「钓点」「客户公司」")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    ForEach(prefs.customCategories) { custom in
+                        HStack(spacing: 12) {
+                            Button {
+                                Haptics.selection()
+                                editorTarget = .editCustom(custom)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    categoryBadge(symbol: custom.symbol, tint: custom.tint)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(custom.title)
+                                            .foregroundColor(.primary)
+                                        let used = usageCount(for: custom.id)
+                                        if used.stays > 0 || used.rules > 0 {
+                                            Text("已用于 \(used.stays) 条记录")
+                                                .font(.caption2)
+                                                .foregroundColor(.secondary)
+                                        }
+                                    }
+                                    Spacer(minLength: 4)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                Haptics.selection()
+                                prefs.togglePin(custom.id)
+                            } label: {
+                                Image(systemName: prefs.isPinned(custom.id) ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundColor(prefs.isPinned(custom.id) ? .accentColor : Color(.tertiaryLabel))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                Haptics.warning()
+                                requestDelete(custom)
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                        }
+                    }
+
+                    Button {
+                        Haptics.selection()
+                        editorTarget = .create
+                    } label: {
+                        Label("新建自定义类型", systemImage: "plus")
+                    }
+                }
+            } header: {
+                Text("我的自定义类型（\(prefs.customCategories.count)）")
+            } footer: {
+                Text("点击左侧可修改名称、图标或配色，点右侧圆圈置顶到主菜单；左滑删除时若已有地点使用，可选择迁移到其他类型或清除标记。")
+            }
+
+            // 3. 内置类型全列表（点左侧改样式，点右侧置顶）
             ForEach(allSections) { section in
                 Section {
                     ForEach(section.entries) { entry in
-                        Button {
-                            Haptics.selection()
-                            prefs.togglePin(entry.id)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: entry.symbol)
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundColor(entry.tint)
-                                    .frame(width: 24)
-                                Text(entry.title)
-                                    .foregroundColor(.primary)
-                                Spacer(minLength: 0)
+                        HStack(spacing: 12) {
+                            Button {
+                                Haptics.selection()
+                                editorTarget = .editBuiltIn(entry.id)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    categoryBadge(symbol: entry.symbol, tint: entry.tint)
+                                    Text(entry.title)
+                                        .foregroundColor(.primary)
+                                    if prefs.hasOverride(for: entry.id) {
+                                        tagPill("已改", color: .orange)
+                                    }
+                                    Spacer(minLength: 4)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                Haptics.selection()
+                                prefs.togglePin(entry.id)
+                            } label: {
                                 Image(systemName: prefs.isPinned(entry.id) ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
                                     .foregroundColor(prefs.isPinned(entry.id) ? .accentColor : Color(.tertiaryLabel))
                             }
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 } header: {
                     Text(section.title)
@@ -1374,30 +1582,387 @@ struct PlaceCategoryPreferencesView: View {
 
             Section {
             } footer: {
-                Text("点一下即可勾选 / 取消置顶，至少保留 1 项。置顶后该类型会从「更多类型」子菜单中移除，避免重复。")
+                Text("点击左侧可自定义内置类型的名称、图标与配色（保留苹果地图自动识别），点右侧圆圈勾选或取消置顶。")
             }
         }
-        .navigationTitle("常用地点类型")
+        .navigationTitle("类型管理")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    Haptics.selection()
+                    editorTarget = .create
+                } label: {
+                    Image(systemName: "plus")
+                }
+            }
             ToolbarItem(placement: .navigationBarTrailing) {
                 EditButton()
             }
             ToolbarItem(placement: .navigationBarTrailing) {
-                Button("恢复默认") {
-                    Haptics.selection()
-                    showResetConfirm = true
+                Menu {
+                    Button("恢复默认主菜单") {
+                        Haptics.selection()
+                        showResetPinnedConfirm = true
+                    }
+                    Button("恢复内置类型默认样式") {
+                        Haptics.selection()
+                        showResetStylesConfirm = true
+                    }
+                    .disabled(prefs.overrides.isEmpty)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
                 }
             }
         }
-        .confirmationDialog("恢复默认的常用类型？", isPresented: $showResetConfirm, titleVisibility: .visible) {
+        .sheet(item: $editorTarget) { target in
+            PlaceCategoryEditorSheet(target: target) { customToDelete in
+                editorTarget = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    requestDelete(customToDelete)
+                }
+            }
+        }
+        .sheet(item: $reassigningCategory) { custom in
+            ReassignCategorySheet(deleting: custom) { targetID in
+                store.reassignCategory(from: custom.id, to: targetID)
+                prefs.deleteCustomCategory(id: custom.id)
+                Haptics.success()
+            }
+        }
+        .confirmationDialog(
+            pendingDelete.map { "删除「\($0.category.title)」？" } ?? "",
+            isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingDelete
+        ) { item in
+            if item.isInUse {
+                Button("迁移到其他类型并删除") {
+                    let cat = item.category
+                    pendingDelete = nil
+                    reassigningCategory = cat
+                }
+                Button("清除这些地点的类型并删除", role: .destructive) {
+                    store.reassignCategory(from: item.category.id, to: nil)
+                    prefs.deleteCustomCategory(id: item.category.id)
+                    pendingDelete = nil
+                    Haptics.success()
+                }
+            } else {
+                Button("删除", role: .destructive) {
+                    prefs.deleteCustomCategory(id: item.category.id)
+                    pendingDelete = nil
+                    Haptics.success()
+                }
+            }
+            Button("取消", role: .cancel) { pendingDelete = nil }
+        } message: { item in
+            if item.isInUse {
+                Text("当前有 \(item.stayCount) 条停留记录、\(item.ruleCount) 个地点规则正在使用此类型。你可以把它们批量迁移到另一个类型，或直接清除类型标记。")
+            } else {
+                Text("尚无地点使用此自定义类型，删除后不会影响现有记录。")
+            }
+        }
+        .confirmationDialog("恢复默认主菜单？", isPresented: $showResetPinnedConfirm, titleVisibility: .visible) {
             Button("恢复默认", role: .destructive) {
                 prefs.resetToDefault()
                 Haptics.success()
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将主菜单恢复为：家、公司、学校、餐厅、咖啡厅、商场、酒店、景点。")
+            Text("将主菜单恢复为默认 8 项，不会删除你的自定义类型。")
+        }
+        .confirmationDialog("恢复内置类型默认样式？", isPresented: $showResetStylesConfirm, titleVisibility: .visible) {
+            Button("恢复默认样式", role: .destructive) {
+                prefs.clearAllOverrides()
+                Haptics.success()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("清除所有内置类型的自定义名称、图标和颜色，自定义类型不受影响。")
+        }
+    }
+
+    private func categoryBadge(symbol: String, tint: Color) -> some View {
+        ZStack {
+            Circle()
+                .fill(tint.opacity(0.16))
+                .frame(width: 30, height: 30)
+            Image(systemName: symbol)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundColor(tint)
+        }
+    }
+
+    private func tagPill(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .foregroundColor(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(color.opacity(0.14), in: Capsule())
+    }
+
+    private func openEditor(for id: String) {
+        if let custom = prefs.customCategories.first(where: { $0.id == id }) {
+            editorTarget = .editCustom(custom)
+        } else {
+            editorTarget = .editBuiltIn(id)
+        }
+    }
+
+    private func usageCount(for categoryID: String) -> (stays: Int, rules: Int) {
+        let stays = store.stays.filter { $0.categoryRaw == categoryID }.count
+        let rules = store.placeRules.filter { $0.categoryRaw == categoryID }.count
+        return (stays, rules)
+    }
+
+    private func requestDelete(_ custom: CustomPlaceCategory) {
+        let used = usageCount(for: custom.id)
+        pendingDelete = PendingCustomDelete(category: custom, stayCount: used.stays, ruleCount: used.rules)
+    }
+}
+
+// MARK: - 新建 / 编辑地点类型弹窗
+
+private struct PlaceCategoryEditorSheet: View {
+    @ObservedObject private var prefs = PlaceCategoryPreferences.shared
+    @Environment(\.dismiss) private var dismiss
+
+    let target: CategoryEditorTarget
+    let onRequestDeleteCustom: (CustomPlaceCategory) -> Void
+
+    @State private var title: String = ""
+    @State private var symbol: String = "tag.fill"
+    @State private var color: PlaceCategoryColor = .blue
+    @State private var pinToMainMenu: Bool = true
+    @State private var hasLoaded = false
+
+    private var navTitle: String {
+        switch target {
+        case .create: return "新建自定义类型"
+        case .editCustom: return "编辑自定义类型"
+        case .editBuiltIn: return "自定义类型样式"
+        }
+    }
+
+    private var canSave: Bool {
+        !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 14) {
+                        ZStack {
+                            Circle()
+                                .fill(color.color.gradient)
+                                .frame(width: 52, height: 52)
+                                .shadow(color: color.color.opacity(0.28), radius: 6, y: 3)
+                            Image(systemName: symbol)
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundColor(.white)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(title.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "类型名称")
+                                .font(.headline)
+                            Text("将在时间线、地图大头针与地点详情中生效")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(.vertical, 6)
+                }
+
+                Section("名称") {
+                    TextField("输入类型名称（如：健身房、老家、钓点）", text: $title)
+                    if case .create = target {
+                        Toggle("创建后同时置顶到主菜单", isOn: $pinToMainMenu)
+                    }
+                }
+
+                Section("颜色") {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 6), spacing: 12) {
+                        ForEach(PlaceCategoryColor.selectableCases) { item in
+                            let selected = item == color
+                            Button {
+                                Haptics.selection()
+                                color = item
+                            } label: {
+                                ZStack {
+                                    Circle()
+                                        .fill(item.color.gradient)
+                                        .frame(width: 34, height: 34)
+                                    if selected {
+                                        Circle()
+                                            .strokeBorder(Color.primary, lineWidth: 2.5)
+                                            .frame(width: 42, height: 42)
+                                        Image(systemName: "checkmark")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundColor(.white)
+                                    }
+                                }
+                                .frame(height: 44)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                ForEach(PlaceCategoryPreferences.symbolPalette, id: \.group) { group in
+                    Section(group.group) {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 6), spacing: 10) {
+                            ForEach(group.symbols, id: \.self) { sym in
+                                let selected = sym == symbol
+                                Button {
+                                    Haptics.selection()
+                                    symbol = sym
+                                } label: {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(selected ? color.color.opacity(0.18) : Color(.tertiarySystemFill))
+                                            .frame(height: 40)
+                                        Image(systemName: sym)
+                                            .font(.system(size: 17, weight: .semibold))
+                                            .foregroundColor(selected ? color.color : .primary)
+                                    }
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(selected ? color.color : .clear, lineWidth: 1.5)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                if case .editBuiltIn(let rawID) = target, prefs.hasOverride(for: rawID) {
+                    Section {
+                        Button("恢复此类型的默认名称与图标", role: .destructive) {
+                            prefs.clearOverride(for: rawID)
+                            Haptics.success()
+                            dismiss()
+                        }
+                    }
+                }
+
+                if case .editCustom(let custom) = target {
+                    Section {
+                        Button("删除此自定义类型", role: .destructive) {
+                            onRequestDeleteCustom(custom)
+                        }
+                    }
+                }
+            }
+            .navigationTitle(navTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        save()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(!canSave)
+                }
+            }
+            .onAppear {
+                guard !hasLoaded else { return }
+                hasLoaded = true
+                switch target {
+                case .create:
+                    title = ""
+                    symbol = "star.fill"
+                    color = .blue
+                    pinToMainMenu = true
+                case .editCustom(let c):
+                    title = c.title
+                    symbol = c.symbol
+                    color = c.colorOption
+                case .editBuiltIn(let id):
+                    let entry = prefs.entry(for: id)
+                    let def = PlaceCategoryPreferences.defaultStyle(for: id)
+                    let ov = prefs.overrides[id]
+                    title = entry.title
+                    symbol = entry.symbol
+                    color = ov?.colorOption ?? def.color
+                }
+            }
+        }
+    }
+
+    private func save() {
+        switch target {
+        case .create:
+            prefs.addCustomCategory(title: title, symbol: symbol, color: color, pinToMainMenu: pinToMainMenu)
+        case .editCustom(let c):
+            prefs.updateCustomCategory(id: c.id, title: title, symbol: symbol, color: color)
+        case .editBuiltIn(let id):
+            prefs.setOverride(for: id, title: title, symbol: symbol, color: color)
+        }
+        Haptics.success()
+        dismiss()
+    }
+}
+
+// MARK: - 删除自定义类型时的迁移目标选择器
+
+private struct ReassignCategorySheet: View {
+    @ObservedObject private var prefs = PlaceCategoryPreferences.shared
+    @Environment(\.dismiss) private var dismiss
+
+    let deleting: CustomPlaceCategory
+    let onSelectTarget: (String) -> Void
+
+    @State private var searchText = ""
+
+    private var candidates: [PlaceTypeEntry] {
+        let all = prefs.allReassignCandidates(excluding: deleting.id)
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return all }
+        return all.filter { $0.title.localizedCaseInsensitiveContains(q) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List(candidates) { entry in
+                Button {
+                    onSelectTarget(entry.id)
+                    dismiss()
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            Circle()
+                                .fill(entry.tint.opacity(0.16))
+                                .frame(width: 30, height: 30)
+                            Image(systemName: entry.symbol)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(entry.tint)
+                        }
+                        Text(entry.title)
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(Color(.tertiaryLabel))
+                    }
+                }
+            }
+            .navigationTitle("迁移「\(deleting.title)」到…")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $searchText, prompt: "搜索目标类型")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
         }
     }
 }

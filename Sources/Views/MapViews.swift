@@ -24,6 +24,8 @@ struct DayRouteMapView: UIViewRepresentable {
     let pendingPoints: [TrackPoint]
     let stays: [Stay]
     let currentLocation: CLLocation?
+    var isSleeping: Bool = false
+    var sleepingStayID: UUID? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -33,7 +35,7 @@ struct DayRouteMapView: UIViewRepresentable {
         config.pointOfInterestFilter = .excludingAll
         map.preferredConfiguration = config
         map.delegate = context.coordinator
-        map.showsUserLocation = (currentLocation != nil)
+        map.showsUserLocation = (currentLocation != nil && !isSleeping)
         map.showsCompass = true
         return map
     }
@@ -43,12 +45,14 @@ struct DayRouteMapView: UIViewRepresentable {
         map.isZoomEnabled = true
         map.isScrollEnabled = true
 
-        let showLive = (currentLocation != nil)
+        let showLive = (currentLocation != nil && !isSleeping)
         if map.showsUserLocation != showLive {
             map.showsUserLocation = showLive
         }
 
-        let signature = "\(chunks.map(\.id.uuidString).joined())|\(pendingPoints.count)|\(stays.map(\.id.uuidString).joined())|\(showLive)"
+        let activeSleepID = isSleeping ? sleepingStayID : nil
+        context.coordinator.sleepingStayID = activeSleepID
+        let signature = "\(chunks.map(\.id.uuidString).joined())|\(pendingPoints.count)|\(stays.map(\.id.uuidString).joined())|\(showLive)|\(activeSleepID?.uuidString ?? "")"
         var allCoords: [CLLocationCoordinate2D] = []
 
         // 轨迹/停留点/实时点有变化时，只刷新绘制内容，不动视角
@@ -151,6 +155,10 @@ struct DayRouteMapView: UIViewRepresentable {
         var hasFittedInitialRegion = false
         /// 用户是否手动拖动/缩放过地图
         var userHasInteracted = false
+        /// 休眠态下需要挂 Zzz 睡眠动画的当前停留点 ID
+        var sleepingStayID: UUID?
+
+        private static let sleepLayerName = "waytrace.sleepZzz"
 
         /// 判断地图（含子视图）当前是否有手势正在进行，用来区分「用户操作」与「代码 setRegion」
         private static func hasActiveGesture(in view: UIView, depth: Int = 0) -> Bool {
@@ -191,10 +199,69 @@ struct DayRouteMapView: UIViewRepresentable {
             let view = (mapView.dequeueReusableAnnotationView(withIdentifier: id) as? MKMarkerAnnotationView)
                 ?? MKMarkerAnnotationView(annotation: stayAnn, reuseIdentifier: id)
             view.annotation = stayAnn
-            view.markerTintColor = UIColor(stayAnn.stay.category.tint)
-            view.glyphImage = UIImage(systemName: stayAnn.stay.category.symbol)
+            view.markerTintColor = UIColor(stayAnn.stay.categoryDisplayTint)
+            view.glyphImage = UIImage(systemName: stayAnn.stay.categoryDisplaySymbol)
             view.canShowCallout = true
+            let shouldSleep = (sleepingStayID != nil && stayAnn.stay.id == sleepingStayID)
+            Self.applySleepZzz(on: view, enabled: shouldSleep)
             return view
+        }
+
+        /// 在休眠中的当前停留点上方挂轻柔漂浮的 Zzz 动画（纯 CoreAnimation，零额外耗电）
+        private static func applySleepZzz(on view: MKMarkerAnnotationView, enabled: Bool) {
+            view.layer.sublayers?.removeAll(where: { $0.name == sleepLayerName })
+            guard enabled else { return }
+            let container = CALayer()
+            container.name = sleepLayerName
+            container.frame = CGRect(x: 0, y: 0, width: 32, height: 32)
+            container.zPosition = 10
+
+            let specs: [(text: String, fontSize: CGFloat, delay: CFTimeInterval, startX: CGFloat)] = [
+                ("z", 10, 0.0, 22),
+                ("z", 12, 0.75, 25),
+                ("Z", 14, 1.5, 28)
+            ]
+            let now = CACurrentMediaTime()
+            let scale = UIScreen.main.scale
+            for spec in specs {
+                let textLayer = CATextLayer()
+                textLayer.string = spec.text
+                textLayer.font = UIFont.systemFont(ofSize: spec.fontSize, weight: .bold)
+                textLayer.fontSize = spec.fontSize
+                textLayer.foregroundColor = UIColor.systemIndigo.cgColor
+                textLayer.alignmentMode = .center
+                textLayer.contentsScale = scale
+                textLayer.frame = CGRect(x: spec.startX, y: -4, width: 16, height: 18)
+                textLayer.opacity = 0
+
+                let moveY = CABasicAnimation(keyPath: "transform.translation.y")
+                moveY.fromValue = 0
+                moveY.toValue = -18
+
+                let moveX = CABasicAnimation(keyPath: "transform.translation.x")
+                moveX.fromValue = 0
+                moveX.toValue = 7
+
+                let pop = CABasicAnimation(keyPath: "transform.scale")
+                pop.fromValue = 0.72
+                pop.toValue = 1.08
+
+                let fade = CAKeyframeAnimation(keyPath: "opacity")
+                fade.values = [0.0, 0.92, 0.75, 0.0]
+                fade.keyTimes = [0.0, 0.25, 0.68, 1.0]
+
+                let group = CAAnimationGroup()
+                group.animations = [moveY, moveX, pop, fade]
+                group.duration = 2.4
+                group.beginTime = now + spec.delay
+                group.repeatCount = .infinity
+                group.isRemovedOnCompletion = false
+                group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+
+                textLayer.add(group, forKey: "sleepFloat")
+                container.addSublayer(textLayer)
+            }
+            view.layer.addSublayer(container)
         }
     }
 }
