@@ -155,7 +155,7 @@ struct WorldView: View {
                         }
                     }
                 }
-                .padding(.horizontal)
+                .padding(.horizontal, 16)
                 .padding(.bottom, 28)
             }
             .scrollIndicators(.hidden)

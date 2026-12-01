@@ -110,6 +110,7 @@ struct PlaceCategoryBackupPayload: Codable, Equatable, Sendable {
     var pinned: [String]
     var customCategories: [CustomPlaceCategory]
     var overrides: [String: PlaceCategoryStyleOverride]
+    var sectionOrders: [String: [String]]? = nil
 }
 
 // MARK: - 常用地点类型条目
@@ -188,6 +189,8 @@ final class PlaceCategoryPreferences: ObservableObject {
     static let storageKey = "wt16.place.pinnedCategories"
     static let customStorageKey = "wt16.place.customCategories"
     static let overridesStorageKey = "wt16.place.categoryOverrides"
+    static let sectionOrderStorageKey = "wt16.place.sectionOrders"
+    static let kindSectionKey = "kind"
 
     static let defaultPinned: [String] = [
         "home", "work", "school",
@@ -207,9 +210,9 @@ final class PlaceCategoryPreferences: ObservableObject {
         PlaceTypeEntry(id: "sight", title: "景点", symbol: "binoculars.fill", tint: .yellow, kindRawValue: "sight"),
     ]
 
-    /// 保持向后兼容的静态属性（读取时已叠加用户自定义名称/图标/颜色）
+    /// 保持向后兼容的静态属性（读取时已叠加用户自定义排序与名称/图标/颜色）
     static var kindEntries: [PlaceTypeEntry] {
-        defaultKindEntries.map { shared.entry(for: $0.id) }
+        shared.orderedKindEntries
     }
 
     /// 精选 iOS 16 原生 SF Symbols 图标库（确保全部在 iOS 16.0+ 正常渲染）
@@ -249,6 +252,8 @@ final class PlaceCategoryPreferences: ObservableObject {
     @Published private(set) var pinned: [String]
     @Published private(set) var customCategories: [CustomPlaceCategory]
     @Published private(set) var overrides: [String: PlaceCategoryStyleOverride]
+    /// 内置分组的自定义排序（key 为 "kind" 或 PlaceCategoryGroup.rawValue）
+    @Published private(set) var sectionOrders: [String: [String]]
 
     private init() {
         let ud = UserDefaults.standard
@@ -268,9 +273,18 @@ final class PlaceCategoryPreferences: ObservableObject {
             loadedOverrides = [:]
         }
 
+        let loadedOrders: [String: [String]]
+        if let data = ud.data(forKey: Self.sectionOrderStorageKey),
+           let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
+            loadedOrders = decoded
+        } else {
+            loadedOrders = [:]
+        }
+
         let stored = ud.stringArray(forKey: Self.storageKey) ?? []
         self.customCategories = loadedCustom
         self.overrides = loadedOverrides
+        self.sectionOrders = loadedOrders
         self.pinned = Self.normalized(stored, custom: loadedCustom, overrides: loadedOverrides)
         CategoryStyleCache.shared.update(custom: loadedCustom, overrides: loadedOverrides)
     }
@@ -387,19 +401,43 @@ final class PlaceCategoryPreferences: ObservableObject {
         customEntries.filter { !pinned.contains($0.id) }
     }
 
-    /// 尚未置顶的内置类型（放进「更多类型 → 个人与常用」）
+    /// 按用户自定义顺序排列的「个人与常用」内置类型
+    var orderedKindEntries: [PlaceTypeEntry] {
+        let defaultIDs = Self.defaultKindEntries.map(\.id)
+        return orderedIDs(forSectionKey: Self.kindSectionKey, defaultIDs: defaultIDs).map { entry(for: $0) }
+    }
+
+    /// 按用户自定义顺序排列的指定分组内置类型
+    func orderedEntries(in group: PlaceCategoryGroup) -> [PlaceTypeEntry] {
+        let defaultIDs = group.options.map(\.id)
+        return orderedIDs(forSectionKey: group.rawValue, defaultIDs: defaultIDs).map { entry(for: $0) }
+    }
+
+    private func orderedIDs(forSectionKey key: String, defaultIDs: [String]) -> [String] {
+        guard let saved = sectionOrders[key], !saved.isEmpty else { return defaultIDs }
+        let allowed = Set(defaultIDs)
+        var seen = Set<String>()
+        var result: [String] = []
+        for id in saved where allowed.contains(id) && seen.insert(id).inserted {
+            result.append(id)
+        }
+        for id in defaultIDs where seen.insert(id).inserted {
+            result.append(id)
+        }
+        return result
+    }
+
+    /// 尚未置顶的内置类型（放进「更多类型 → 个人与常用」，按自定义顺序排列）
     var remainingKindEntries: [PlaceTypeEntry] {
         let pinnedTitles = Set(pinnedEntries.map { $0.title })
-        return Self.defaultKindEntries
-            .map { entry(for: $0.id) }
+        return orderedKindEntries
             .filter { !pinned.contains($0.id) && !pinnedTitles.contains($0.title) }
     }
 
-    /// 某个分组里尚未置顶的原生类型（已叠加自定义名称/图标/颜色）
+    /// 某个分组里尚未置顶的原生类型（已叠加自定义排序与名称/图标/颜色）
     func remainingEntries(in group: PlaceCategoryGroup) -> [PlaceTypeEntry] {
         let pinnedTitles = Set(pinnedEntries.map { $0.title })
-        return group.options
-            .map { entry(for: $0.id) }
+        return orderedEntries(in: group)
             .filter { !pinned.contains($0.id) && !pinnedTitles.contains($0.title) }
     }
 
@@ -418,13 +456,13 @@ final class PlaceCategoryPreferences: ObservableObject {
         return !ov.isEmpty
     }
 
-    /// 供删除自定义类型时迁移目标选择使用（全部可用类型，排除指定 id）
+    /// 供删除自定义类型时迁移目标选择使用（全部可用类型，排除指定 id，按自定义顺序排列）
     func allReassignCandidates(excluding excludedID: String) -> [PlaceTypeEntry] {
         var seen = Set<String>()
         var result: [PlaceTypeEntry] = []
         let allIDs = customCategories.map(\.id)
-            + Self.defaultKindEntries.map(\.id)
-            + PlaceCategory.optionCatalog.map(\.id)
+            + orderedKindEntries.map(\.id)
+            + PlaceCategoryGroup.allCases.flatMap { orderedEntries(in: $0).map(\.id) }
         for id in allIDs where id != excludedID {
             let e = entry(for: id)
             if seen.insert(e.title).inserted {
@@ -526,6 +564,28 @@ final class PlaceCategoryPreferences: ObservableObject {
         persistCustomCategories()
     }
 
+    // MARK: - 写入：内置类型分组自定义排序
+
+    func moveKindEntries(from source: IndexSet, to destination: Int) {
+        var ids = orderedKindEntries.map(\.id)
+        ids.move(fromOffsets: source, toOffset: destination)
+        sectionOrders[Self.kindSectionKey] = ids
+        persistSectionOrders()
+    }
+
+    func moveEntries(in group: PlaceCategoryGroup, from source: IndexSet, to destination: Int) {
+        var ids = orderedEntries(in: group).map(\.id)
+        ids.move(fromOffsets: source, toOffset: destination)
+        sectionOrders[group.rawValue] = ids
+        persistSectionOrders()
+    }
+
+    func resetSectionOrders() {
+        guard !sectionOrders.isEmpty else { return }
+        sectionOrders.removeAll()
+        persistSectionOrders()
+    }
+
     // MARK: - 写入：内置类型自定义名称 / 图标 / 颜色
 
     func setOverride(for id: String, title: String, symbol: String, color: PlaceCategoryColor) {
@@ -571,13 +631,21 @@ final class PlaceCategoryPreferences: ObservableObject {
         objectWillChange.send()
     }
 
+    private func persistSectionOrders() {
+        if let data = try? JSONEncoder().encode(sectionOrders) {
+            UserDefaults.standard.set(data, forKey: Self.sectionOrderStorageKey)
+        }
+        objectWillChange.send()
+    }
+
     // MARK: - 本地 SQLite 备份与恢复
 
     func exportBackupSnapshot() -> PlaceCategoryBackupPayload {
         PlaceCategoryBackupPayload(
             pinned: pinned,
             customCategories: customCategories,
-            overrides: overrides
+            overrides: overrides,
+            sectionOrders: sectionOrders.isEmpty ? nil : sectionOrders
         )
     }
 
@@ -592,6 +660,13 @@ final class PlaceCategoryPreferences: ObservableObject {
             for (k, v) in payload.overrides where overrides[k] == nil {
                 overrides[k] = v
             }
+            // 合并内置分组排序（本机优先，补充备份中缺失的）
+            if let backupOrders = payload.sectionOrders {
+                for (k, v) in backupOrders where sectionOrders[k] == nil {
+                    sectionOrders[k] = v
+                }
+                persistSectionOrders()
+            }
             persistCustomCategories()
             persistOverrides()
             // 合并主菜单置顶（本机顺序优先，追加备份中有但本机未置顶的）
@@ -600,8 +675,10 @@ final class PlaceCategoryPreferences: ObservableObject {
         } else {
             customCategories = payload.customCategories
             overrides = payload.overrides
+            sectionOrders = payload.sectionOrders ?? [:]
             persistCustomCategories()
             persistOverrides()
+            persistSectionOrders()
             setPinned(payload.pinned)
         }
     }

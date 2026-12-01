@@ -639,19 +639,22 @@ struct CalendarExportDateRangeSheet: View {
 
 struct CalendarExportExcludeSheet: View {
     @ObservedObject private var service = CalendarExportService.shared
+    @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var selection: Set<String> = []
 
-    private static let personalExcludeEntries: [PlaceTypeEntry] = PlaceCategoryPreferences.kindEntries.filter {
-        ["home", "work", "school", "mall", "sight"].contains($0.id)
+    private var personalExcludeEntries: [PlaceTypeEntry] {
+        categoryPrefs.orderedKindEntries.filter {
+            ["home", "work", "school", "mall", "sight"].contains($0.id)
+        }
     }
 
     var body: some View {
         NavigationStack {
             List {
                 Section("个人与常用") {
-                    ForEach(Self.personalExcludeEntries) { entry in
+                    ForEach(personalExcludeEntries) { entry in
                         Button {
                             Haptics.selection()
                             if selection.contains(entry.id) {
@@ -678,7 +681,7 @@ struct CalendarExportExcludeSheet: View {
                 }
                 ForEach(PlaceCategoryGroup.allCases) { group in
                     Section(group.title) {
-                        ForEach(group.options) { option in
+                        ForEach(categoryPrefs.orderedEntries(in: group)) { option in
                             Button {
                                 Haptics.selection()
                                 if selection.contains(option.id) {
