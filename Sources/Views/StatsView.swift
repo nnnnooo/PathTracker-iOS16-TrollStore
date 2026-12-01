@@ -158,7 +158,7 @@ struct StatsView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                LazyVStack(alignment: .leading, spacing: 16) {
                     AppStoreHeaderBar(title: "统计") {
                         ProfileToolbarButton(showingSettings: $showingSettings, avatarSize: 34)
                     }
