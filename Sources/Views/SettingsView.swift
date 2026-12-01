@@ -216,10 +216,10 @@ struct SettingsView: View {
                 Text("简体中文").tag("zh-Hans")
                 Text("English").tag("en")
             } label: {
-                Label("语言", systemImage: "globe")
+                SettingsRowLabel(title: "语言", symbol: "globe", color: .blue)
             }
             Toggle(isOn: $hapticsEnabled) {
-                Label("触感反馈", systemImage: "iphone.radiowaves.left.and.right")
+                SettingsRowLabel(title: "触感反馈", symbol: "iphone.radiowaves.left.and.right", color: .pink)
             }
             .onChange(of: hapticsEnabled) { enabled in
                 if enabled { Haptics.selection() }
@@ -234,7 +234,7 @@ struct SettingsView: View {
     private var memorySection: some View {
         Section {
             Toggle(isOn: $showOnThisDay) {
-                Label("显示「那年今日」", systemImage: "clock.arrow.circlepath")
+                SettingsRowLabel(title: "显示「那年今日」", symbol: "clock.arrow.circlepath", color: .orange)
             }
             .onChange(of: showOnThisDay) { enabled in
                 if enabled { Haptics.selection() }
@@ -242,7 +242,7 @@ struct SettingsView: View {
             NavigationLink {
                 PlaceCategoryPreferencesView()
             } label: {
-                Label("地点类型管理", systemImage: "tag.fill")
+                SettingsRowLabel(title: "地点类型管理", symbol: "tag.fill", color: .indigo)
             }
         } footer: {
             Text("在「今天」页顶部展示往年今日的足迹回忆，并可自定义地点类型名称、图标、配色与主菜单顺序（支持本地备份恢复）。")
@@ -330,12 +330,7 @@ struct SettingsView: View {
                 Text("全天自动").tag(true)
                 Text("仅手动").tag(false)
             } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "location.fill")
-                        .foregroundColor(.blue)
-                        .frame(width: 24)
-                    Text("记录方式")
-                }
+                SettingsRowLabel(title: "记录方式", symbol: "location.fill", color: .blue)
             }
             .onChange(of: engine.isEnabled) { _ in
                 Haptics.medium()
@@ -349,12 +344,7 @@ struct SettingsView: View {
                     Text(statusText).foregroundColor(.secondary)
                 }
             } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "waveform.path.ecg")
-                        .foregroundColor(.blue)
-                        .frame(width: 24)
-                    Text("当前状态")
-                }
+                SettingsRowLabel(title: "当前状态", symbol: "waveform.path.ecg", color: .cyan)
             }
 
             if engine.isEnabled {
@@ -363,12 +353,7 @@ struct SettingsView: View {
                         Text(p.title).tag(p)
                     }
                 } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "scope")
-                            .foregroundColor(.blue)
-                            .frame(width: 24)
-                        Text("记录精度")
-                    }
+                    SettingsRowLabel(title: "记录精度", symbol: "scope", color: .blue)
                 }
                 .onChange(of: engine.precision) { _ in
                     Haptics.selection()
@@ -383,12 +368,7 @@ struct SettingsView: View {
                     Text("200 米").tag(200.0)
                     Text("300 米").tag(300.0)
                 } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "circle.dashed")
-                            .foregroundColor(.indigo)
-                            .frame(width: 24)
-                        Text("默认围栏半径")
-                    }
+                    SettingsRowLabel(title: "默认围栏半径", symbol: "circle.dashed", color: .indigo)
                 }
                 .onChange(of: engine.defaultFenceRadius) { _ in
                     Haptics.selection()
@@ -396,12 +376,7 @@ struct SettingsView: View {
 
                 if engine.precision != .battery {
                     Toggle(isOn: $engine.shortRangeWakeEnabled) {
-                        HStack(spacing: 12) {
-                            Image(systemName: "dot.radiowaves.left.and.right")
-                                .foregroundColor(.teal)
-                                .frame(width: 24)
-                            Text("近距离地点防漏")
-                        }
+                        SettingsRowLabel(title: "近距离地点防漏", symbol: "dot.radiowaves.left.and.right", color: .teal)
                     }
                     .onChange(of: engine.shortRangeWakeEnabled) { enabled in
                         if enabled { Haptics.selection() }
@@ -413,22 +388,19 @@ struct SettingsView: View {
                 Button {
                     engine.resume()
                 } label: {
-                    Label(engine.isPausedIndefinitely ? "继续记录" : "恢复记录", systemImage: "play.circle")
+                    SettingsRowLabel(title: engine.isPausedIndefinitely ? "继续记录" : "恢复记录", symbol: "play.fill", color: .green, titleColor: .accentColor)
                 }
             }
 
             if engine.activeTrip != nil {
-                Label("手动记录进行中，使用高精度定位", systemImage: "record.circle")
-                    .foregroundColor(.orange)
+                SettingsRowLabel(title: "手动记录进行中，使用高精度定位", symbol: "record.circle", color: .orange, titleColor: .orange)
             }
 
             NavigationLink {
                 LocationDiagnosticsView()
             } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: "bolt.batteryblock.fill")
-                        .foregroundColor(.green)
-                        .frame(width: 24)
+                    SettingsIconBadge(symbol: "bolt.batteryblock.fill", color: .green)
                     Text("定位与耗电诊断")
                     Spacer()
                     Text(engine.isUpdatingGPS ? "GPS 运行中" : (engine.isShortRangePatrol ? "短距巡检中" : (engine.isSettled ? "围栏休眠中" : "低功耗")))
@@ -448,13 +420,13 @@ struct SettingsView: View {
     private var notificationsSection: some View {
         Section {
             Toggle(isOn: $notifyArrivals) {
-                Label("第一次到达新地方", systemImage: "mappin.and.ellipse")
+                SettingsRowLabel(title: "第一次到达新地方", symbol: "mappin.and.ellipse", color: .red)
             }
             Toggle(isOn: $notifyMilestones) {
-                Label("达成里程碑", systemImage: "flag.checkered")
+                SettingsRowLabel(title: "达成里程碑", symbol: "flag.checkered", color: .orange)
             }
             Toggle(isOn: $notifyWeekly) {
-                Label("每周一回顾上周", systemImage: "calendar")
+                SettingsRowLabel(title: "每周一回顾上周", symbol: "calendar", color: .red)
             }
         } header: {
             Text("通知")
@@ -469,7 +441,7 @@ struct SettingsView: View {
         Section("权限与备份") {
             permissionRow(
                 title: "位置",
-                symbol: "location.circle.fill",
+                symbol: "location.fill",
                 tint: .blue,
                 value: locationText,
                 needsAction: !engine.hasAnyPermission || (engine.isEnabled && !engine.hasAlwaysPermission) || !engine.isPreciseLocation
@@ -477,14 +449,14 @@ struct SettingsView: View {
                 switch engine.authorization {
                 case .notDetermined: engine.requestWhenInUse()
                 case .authorizedWhenInUse: engine.requestAlways()
-                default: openSystemSettings()
+                default: openSystemSettings(permissionName: "定位服务")
                 }
             }
 
             permissionRow(
                 title: "运动与步数",
-                symbol: "figure.walk.circle.fill",
-                tint: .pink,
+                symbol: "figure.walk",
+                tint: .green,
                 value: motionAuthText,
                 needsAction: motionAuthStatus != .authorized
             ) {
@@ -493,7 +465,7 @@ struct SettingsView: View {
 
             permissionRow(
                 title: "照片（时间线）",
-                symbol: "photo.circle.fill",
+                symbol: "photo.fill",
                 tint: .orange,
                 value: photosAuthText,
                 needsAction: PHPhotoLibrary.authorizationStatus(for: .readWrite) == .denied
@@ -501,7 +473,7 @@ struct SettingsView: View {
                 if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
                     Task { _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite) }
                 } else {
-                    openSystemSettings()
+                    openSystemSettings(permissionName: "照片")
                 }
             }
 
@@ -514,11 +486,7 @@ struct SettingsView: View {
                 }
             } label: {
                 HStack {
-                    Label {
-                        Text("本地数据库备份").foregroundColor(.primary)
-                    } icon: {
-                        Image(systemName: "icloud.fill").foregroundColor(.blue)
-                    }
+                    SettingsRowLabel(title: "本地数据库备份", symbol: "icloud.and.arrow.up.fill", color: .blue)
                     Spacer()
                     Text("导出 .sqlite")
                         .font(.subheadline)
@@ -529,7 +497,7 @@ struct SettingsView: View {
             Button {
                 activePicker = .backup
             } label: {
-                Label("从备份文件恢复数据库", systemImage: "arrow.triangle.2.circlepath.icloud")
+                SettingsRowLabel(title: "从备份文件恢复数据库", symbol: "arrow.triangle.2.circlepath", color: .teal, titleColor: .accentColor)
             }
         }
     }
@@ -539,7 +507,7 @@ struct SettingsView: View {
     private var photosSection: some View {
         Section {
             Toggle(isOn: $photosLocatedOnly) {
-                Label("只显示带位置信息的照片", systemImage: "mappin.circle.fill")
+                SettingsRowLabel(title: "只显示带位置信息的照片", symbol: "mappin", color: .orange)
             }
             .onChange(of: photosLocatedOnly) { _ in
                 Task { await StintPhotoFetcher.shared.invalidateCaches() }
@@ -593,34 +561,19 @@ struct SettingsView: View {
             LabeledContent {
                 Text("\(store.chunks.count)").monospacedDigit().foregroundColor(.secondary)
             } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "point.topleft.down.curvedto.point.filled.bottomright.up")
-                        .foregroundColor(.blue)
-                        .frame(width: 24)
-                    Text("轨迹片段")
-                }
+                SettingsRowLabel(title: "轨迹片段", symbol: "point.topleft.down.curvedto.point.filled.bottomright.up", color: .blue)
             }
 
             LabeledContent {
                 Text("\(store.stays.count)").monospacedDigit().foregroundColor(.secondary)
             } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "mappin.and.ellipse")
-                        .foregroundColor(.pink)
-                        .frame(width: 24)
-                    Text("到访记录")
-                }
+                SettingsRowLabel(title: "到访记录", symbol: "mappin.and.ellipse", color: .pink)
             }
 
             LabeledContent {
                 Text("\(store.trips.count)").monospacedDigit().foregroundColor(.secondary)
             } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "suitcase.rolling.fill")
-                        .foregroundColor(.indigo)
-                        .frame(width: 24)
-                    Text("旅程与记录")
-                }
+                SettingsRowLabel(title: "旅程与记录", symbol: "suitcase.rolling.fill", color: .indigo)
             }
 
             Button {
@@ -633,27 +586,21 @@ struct SettingsView: View {
                     shareFileItem = ShareFileItem(url: url)
                 }
             } label: {
-                Label("导出全部轨迹（GPX）", systemImage: "square.and.arrow.up")
+                SettingsRowLabel(title: "导出全部轨迹（GPX）", symbol: "square.and.arrow.up", color: .blue, titleColor: .accentColor)
             }
             .disabled(store.chunks.isEmpty && store.stays.isEmpty)
 
             NavigationLink {
                 CalendarExportView()
             } label: {
-                Label {
-                    Text("导出至日历")
-                } icon: {
-                    Image(systemName: "calendar")
-                        .foregroundColor(.red)
-                        .frame(width: 24)
-                }
+                SettingsRowLabel(title: "导出至日历", symbol: "calendar", color: .red)
             }
 
             Button {
                 activePicker = .gpx
             } label: {
                 HStack {
-                    Label("导入 GPX 文件", systemImage: "square.and.arrow.down")
+                    SettingsRowLabel(title: "导入 GPX 文件", symbol: "square.and.arrow.down", color: .teal, titleColor: .accentColor)
                     Spacer()
                     if isImportingGPX {
                         ProgressView()
@@ -665,7 +612,7 @@ struct SettingsView: View {
             .disabled(isImportingGPX)
 
             Toggle(isOn: $autoImportPhotos) {
-                Label("自动获取新增照片", systemImage: "photo.on.rectangle.angled")
+                SettingsRowLabel(title: "自动获取新增照片", symbol: "photo.on.rectangle.angled", color: .orange)
             }
             .onChange(of: autoImportPhotos) { enabled in
                 if enabled {
@@ -678,14 +625,14 @@ struct SettingsView: View {
             Button {
                 showPhotoImport = true
             } label: {
-                Label("重新从相册导入", systemImage: "photo.stack")
+                SettingsRowLabel(title: "重新从相册导入", symbol: "photo.stack", color: .orange, titleColor: .accentColor)
             }
 
             NavigationLink {
                 FailedTaggedStaysView()
             } label: {
                 HStack {
-                    Label("识别失败 / 未命名地点", systemImage: "exclamationmark.triangle")
+                    SettingsRowLabel(title: "识别失败 / 未命名地点", symbol: "exclamationmark.triangle.fill", color: .orange)
                     Spacer()
                     Text("\(failedStaysCount)")
                         .font(.subheadline.monospacedDigit())
@@ -698,25 +645,25 @@ struct SettingsView: View {
                 tagger.retryFailed()
                 tagger.enqueue()
             } label: {
-                HStack(spacing: 8) {
-                    Label {
-                        if tagger.isTagging {
-                            Text(tagger.progressText ?? "正在识别地点（剩余 \(tagger.pendingCount) 条）…")
-                                .foregroundColor(.primary)
-                        } else if retagged && tagger.pendingCount == 0 {
-                            Text("地点识别已完成")
-                                .foregroundColor(.green)
-                        } else {
-                            Text("重新识别未命名的地点")
-                        }
-                    } icon: {
-                        if tagger.isTagging {
-                            ProgressView()
-                                .scaleEffect(0.85)
-                        } else {
-                            Image(systemName: (retagged && tagger.pendingCount == 0) ? "checkmark.circle.fill" : "arrow.clockwise")
-                                .foregroundColor((retagged && tagger.pendingCount == 0) ? .green : .blue)
-                        }
+                HStack(spacing: 12) {
+                    if tagger.isTagging {
+                        ProgressView()
+                            .frame(width: 28, height: 28)
+                    } else {
+                        SettingsIconBadge(
+                            symbol: (retagged && tagger.pendingCount == 0) ? "checkmark" : "arrow.clockwise",
+                            color: (retagged && tagger.pendingCount == 0) ? .green : .blue
+                        )
+                    }
+                    if tagger.isTagging {
+                        Text(tagger.progressText ?? "正在识别地点（剩余 \(tagger.pendingCount) 条）…")
+                            .foregroundColor(.primary)
+                    } else if retagged && tagger.pendingCount == 0 {
+                        Text("地点识别已完成")
+                            .foregroundColor(.green)
+                    } else {
+                        Text("重新识别未命名的地点")
+                            .foregroundColor(.accentColor)
                     }
                     Spacer()
                     if tagger.isTagging && tagger.pendingCount > 0 {
@@ -731,7 +678,7 @@ struct SettingsView: View {
             Button(role: .destructive) {
                 showClearConfirm = true
             } label: {
-                Label("删除所有数据", systemImage: "trash")
+                SettingsRowLabel(title: "删除所有数据", symbol: "trash.fill", color: .red, titleColor: .red)
             }
         } header: {
             Text("数据")
@@ -747,10 +694,14 @@ struct SettingsView: View {
             NavigationLink {
                 LocalPrivacyPolicyView()
             } label: {
-                Label("隐私政策", systemImage: "hand.raised.fill")
+                SettingsRowLabel(title: "隐私政策", symbol: "hand.raised.fill", color: .blue)
             }
 
-            LabeledContent("版本", value: appVersionText)
+            LabeledContent {
+                Text(appVersionText).foregroundColor(.secondary)
+            } label: {
+                SettingsRowLabel(title: "版本", symbol: "info", color: .gray)
+            }
         } header: {
             Text("关于")
         } footer: {
@@ -773,15 +724,12 @@ struct SettingsView: View {
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 8) {
-                Label {
-                    Text(title)
-                        .foregroundColor(.primary)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                } icon: {
-                    Image(systemName: symbol).foregroundColor(tint)
-                }
+            HStack(spacing: 12) {
+                SettingsIconBadge(symbol: symbol, color: tint)
+                Text(title)
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 8)
                 Text(value)
                     .foregroundColor(needsAction ? .orange : .secondary)
@@ -820,7 +768,7 @@ struct SettingsView: View {
                 }
             }
         } else {
-            openSystemSettings()
+            openSystemSettings(permissionName: "运动与健身")
         }
     }
 
@@ -897,10 +845,9 @@ struct SettingsView: View {
         }
     }
 
-    private func openSystemSettings() {
-        if let url = URL(string: UIApplication.openSettingsURLString) {
-            UIApplication.shared.open(url)
-        }
+    private func openSystemSettings(permissionName: String) {
+        // TrollStore 安装的 App 在系统设置首页无独立入口，直接提示「设置 → 隐私与安全性」路径
+        alertMessage = "由于巨魔（TrollStore）安装的应用不会出现在系统设置首页，请打开系统「设置 → 隐私与安全性 → \(permissionName)」，找到「漫迹16」开启或修改权限。"
     }
 }
 
@@ -1405,6 +1352,7 @@ struct PlaceCategoryPreferencesView: View {
     @EnvironmentObject private var store: DataStore
     @ObservedObject private var prefs = PlaceCategoryPreferences.shared
 
+    @State private var editMode: EditMode = .inactive
     @State private var editorTarget: CategoryEditorTarget?
     @State private var pendingDelete: PendingCustomDelete?
     @State private var reassigningCategory: CustomPlaceCategory?
@@ -1424,44 +1372,39 @@ struct PlaceCategoryPreferencesView: View {
 
     var body: some View {
         Form {
-            // 1. 主菜单置顶区（原生三道杠直接拖动排序 / 点击编辑样式 / 点减号取消置顶）
+            // 1. 主菜单置顶区（原生左滑取消置顶 / 长按或点「排序」拖动原生三道杠 / 点击改样式）
             Section {
                 ForEach(prefs.pinnedEntries) { entry in
-                    HStack(spacing: 12) {
-                        Button {
-                            Haptics.selection()
-                            openEditor(for: entry.id)
-                        } label: {
-                            HStack(spacing: 12) {
-                                categoryBadge(symbol: entry.symbol, tint: entry.tint)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(entry.title)
-                                            .foregroundColor(.primary)
-                                        if entry.isCustom {
-                                            tagPill("自定义", color: .accentColor)
-                                        } else if prefs.hasOverride(for: entry.id) {
-                                            tagPill("已改", color: .orange)
-                                        }
+                    Button {
+                        Haptics.selection()
+                        openEditor(for: entry.id)
+                    } label: {
+                        HStack(spacing: 12) {
+                            categoryBadge(symbol: entry.symbol, tint: entry.tint)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(entry.title)
+                                        .foregroundColor(.primary)
+                                    if entry.isCustom {
+                                        tagPill("自定义", color: .accentColor)
+                                    } else if prefs.hasOverride(for: entry.id) {
+                                        tagPill("已改", color: .orange)
                                     }
                                 }
-                                Spacer(minLength: 4)
                             }
-                            .contentShape(Rectangle())
+                            Spacer(minLength: 4)
                         }
-                        .buttonStyle(.plain)
-
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         if prefs.pinned.count > 1 {
-                            Button {
+                            Button(role: .destructive) {
                                 Haptics.selection()
                                 prefs.togglePin(entry.id)
                             } label: {
-                                Image(systemName: "minus.circle")
-                                    .font(.body)
-                                    .foregroundColor(Color(.tertiaryLabel))
+                                Label("取消置顶", systemImage: "pin.slash")
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("取消置顶")
                         }
                     }
                 }
@@ -1472,10 +1415,10 @@ struct PlaceCategoryPreferencesView: View {
             } header: {
                 Text("主菜单常用类型（\(prefs.pinned.count)）")
             } footer: {
-                Text("按住右侧三道杠可直接拖动排序，点击名称可改名/图标/颜色，点减号取消置顶（至少保留 1 项）。所有配置都会随本地数据库一起备份。")
+                Text("左滑可取消置顶（至少保留 1 项），点击可改名/图标/颜色；长按行或点右上角「排序」可拖动调整顺序。所有配置都会随本地数据库一起备份。")
             }
 
-            // 2. 我的自定义类型区（支持新建、直接拖动排序、编辑、置顶、长按或进入详情安全删除）
+            // 2. 我的自定义类型区（支持新建、原生左滑安全删除、长按或点「排序」拖动、编辑、置顶）
             Section {
                 if prefs.customCategories.isEmpty {
                     Button {
@@ -1533,12 +1476,7 @@ struct PlaceCategoryPreferencesView: View {
                             }
                             .buttonStyle(.plain)
                         }
-                        .contextMenu {
-                            Button {
-                                editorTarget = .editCustom(custom)
-                            } label: {
-                                Label("编辑", systemImage: "pencil")
-                            }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
                                 Haptics.warning()
                                 requestDelete(custom)
@@ -1562,10 +1500,10 @@ struct PlaceCategoryPreferencesView: View {
             } header: {
                 Text("我的自定义类型（\(prefs.customCategories.count)）")
             } footer: {
-                Text("按住三道杠可直接调整顺序，点击左侧可修改样式或删除，点右侧圆圈置顶到主菜单；删除时若已有地点使用，可选择迁移到其他类型或清除标记。")
+                Text("左滑可安全删除（若已有地点使用支持批量迁移），点击左侧改样式，点右侧圆圈置顶到主菜单；长按或点右上角「排序」可调整顺序。")
             }
 
-            // 3. 内置类型全列表（原生三道杠直接拖动排序 + 点左侧改样式 + 点右侧置顶）
+            // 3. 内置类型全列表（支持长按或点「排序」拖动排序 + 点左侧改样式 + 点右侧置顶）
             ForEach(allSections) { section in
                 Section {
                     ForEach(section.entries) { entry in
@@ -1614,10 +1552,10 @@ struct PlaceCategoryPreferencesView: View {
 
             Section {
             } footer: {
-                Text("每个分组都可直接拖动三道杠自定义排序（选择地点类型时同步生效）；点击左侧可改名/图标/配色，点右侧圆圈置顶到主菜单。")
+                Text("所有内置分组都支持长按拖动或点右上角「排序」调整顺序（选择地点类型时同步生效）；点击左侧改名/图标/配色，点右侧圆圈置顶到主菜单。")
             }
         }
-        .environment(\.editMode, .constant(.active))
+        .environment(\.editMode, $editMode)
         .navigationTitle("类型管理")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -1628,6 +1566,15 @@ struct PlaceCategoryPreferencesView: View {
                 } label: {
                     Image(systemName: "plus")
                 }
+            }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button(editMode.isEditing ? "完成" : "排序") {
+                    Haptics.selection()
+                    withAnimation {
+                        editMode = editMode.isEditing ? .inactive : .active
+                    }
+                }
+                .fontWeight(editMode.isEditing ? .semibold : .regular)
             }
             ToolbarItem(placement: .navigationBarTrailing) {
                 Menu {
