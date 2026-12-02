@@ -14,6 +14,7 @@ private final class TripsComputedCache {
 
 struct TripsView: View {
     @Binding var showingSettings: Bool
+    var replayToken: Int = 0
     @EnvironmentObject private var store: DataStore
     @EnvironmentObject private var engine: LocationEngine
 
@@ -157,7 +158,7 @@ struct TripsView: View {
                                         NavigationLink {
                                             TripDetailView(trip: model.trip)
                                         } label: {
-                                            OriginalTripCardView(model: model)
+                                            OriginalTripCardView(model: model, replayToken: replayToken)
                                         }
                                         .buttonStyle(PressableStyle())
                                     }
@@ -534,6 +535,7 @@ private final class TripCardPhotoCache {
 
 private struct OriginalTripCardView: View {
     let model: TripsView.TripCardModel
+    let replayToken: Int
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var mapResult: TripCardMapResult?
@@ -554,8 +556,9 @@ private struct OriginalTripCardView: View {
         return "\(model.trip.id.uuidString)-\(isDark)-\(fallbackCount)"
     }
 
-    init(model: TripsView.TripCardModel) {
+    init(model: TripsView.TripCardModel, replayToken: Int = 0) {
         self.model = model
+        self.replayToken = replayToken
         let pKey = Self.photoCacheKey(for: model.trip)
         if let cachedPhotos = TripCardPhotoCache.shared.get(pKey) {
             _photoCount = State(initialValue: cachedPhotos.count)
@@ -604,7 +607,7 @@ private struct OriginalTripCardView: View {
 
                     // 右下角 3 张扇形白边照片叠放
                     if !pilePhotos.isEmpty {
-                        TripMiniPhotoPile(images: pilePhotos)
+                        TripMiniPhotoPile(images: pilePhotos, replayToken: replayToken)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                             .padding(14)
                     }
@@ -804,7 +807,9 @@ private struct TripCityTagView: View {
 
 private struct TripMiniPhotoPile: View {
     let images: [UIImage]
+    let replayToken: Int
     @State private var appeared = false
+    @State private var replayTask: Task<Void, Never>?
 
     private static let angles: [Double] = [-8.0, 6.0, -2.0]
 
@@ -834,7 +839,30 @@ private struct TripMiniPhotoPile: View {
         }
         .padding(.leading, 44)
         .onAppear {
-            guard !appeared else { return }
+            triggerReplay(resetFirst: appeared)
+        }
+        .onChange(of: replayToken) { _ in
+            triggerReplay(resetFirst: true)
+        }
+        .onDisappear {
+            replayTask?.cancel()
+            replayTask = nil
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { appeared = false }
+        }
+    }
+
+    private func triggerReplay(resetFirst: Bool) {
+        replayTask?.cancel()
+        if resetFirst {
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { appeared = false }
+        }
+        replayTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 45_000_000)
+            guard !Task.isCancelled else { return }
             appeared = true
         }
     }
@@ -1307,8 +1335,8 @@ struct TripDetailView: View {
     @State private var showDeleteConfirm = false
     @State private var selectedStay: Stay?
     @State private var shareActivityURL: URL?
-    @State private var tripPhotos: [PhotoPreviewItem] = []
-    @State private var totalPhotoCount: Int = 0
+    @State private var tripAssets: [PHAsset] = []
+    @State private var showingGallery = false
 
     private var currentTrip: Trip {
         store.trips.first { $0.id == trip.id } ?? trip
@@ -1344,9 +1372,11 @@ struct TripDetailView: View {
         let activeTrip = currentTrip
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                // 1. 照片扇形叠放区
-                if !tripPhotos.isEmpty {
-                    photoStackSection
+                // 1. 照片扇形叠放区（支持入场动画 + 点击展开两排全部照片）
+                if !tripAssets.isEmpty {
+                    TripPhotoStack(assets: tripAssets, tripTitle: activeTrip.title) {
+                        showingGallery = true
+                    }
                 }
 
                 // 2. 路线地图卡片 + 查看地图
@@ -1591,6 +1621,9 @@ struct TripDetailView: View {
                 }
             }
         }
+        .sheet(isPresented: $showingGallery) {
+            TripPhotoGallerySheet(title: activeTrip.title, subtitle: activeTrip.dateRangeText, assets: tripAssets)
+        }
         .sheet(isPresented: $showEditSheet) {
             EditTripSheet(trip: activeTrip)
         }
@@ -1636,81 +1669,11 @@ struct TripDetailView: View {
         }
     }
 
-    private var photoStackSection: some View {
-        let preview = Array(tripPhotos.prefix(5))
-        let overflow = max(0, totalPhotoCount - preview.count)
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("照片")
-                    .font(.title3.bold())
-                Text("\(totalPhotoCount)")
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundColor(.secondary)
-                Spacer()
-            }
-            .padding(.horizontal, 4)
-
-            HStack(spacing: 14) {
-                ZStack(alignment: .leading) {
-                    ForEach(Array(preview.enumerated()).reversed(), id: \.element.id) { idx, item in
-                        Image(uiImage: item.thumbnail)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 112, height: 132)
-                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white, lineWidth: 2.5))
-                            .shadow(color: .black.opacity(0.18), radius: 6, y: 3)
-                            .rotationEffect(.degrees(Double(idx) * 2.2 - 1.5))
-                            .offset(x: CGFloat(idx) * 28)
-                    }
-                }
-                .frame(width: 112 + CGFloat(max(0, preview.count - 1)) * 28, height: 142, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    PhotoLightboxPresenter.present(items: tripPhotos, startIndex: 0)
-                }
-
-                Spacer(minLength: 4)
-
-                if overflow > 0 {
-                    Button {
-                        PhotoLightboxPresenter.present(items: tripPhotos, startIndex: 0)
-                    } label: {
-                        VStack(spacing: 3) {
-                            Image(systemName: "photo.on.rectangle.angled")
-                                .font(.body.weight(.semibold))
-                            Text("+\(overflow)")
-                                .font(.caption.weight(.bold).monospacedDigit())
-                        }
-                        .foregroundColor(.blue)
-                        .frame(width: 58, height: 58)
-                        .background(Color.blue.opacity(0.12), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-    }
-
     private func loadTripPhotos(_ trip: Trip) async {
         let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard auth == .authorized || auth == .limited else { return }
         let assets = await TripPhotoFetcher.fetchAssets(from: trip.startDate, to: trip.endDate ?? Date())
-        totalPhotoCount = assets.count
-        guard !assets.isEmpty else { return }
-        let sample = Array(assets.prefix(30))
-        var loaded: [PhotoPreviewItem] = []
-        for asset in sample {
-            if let img = await TripPhotoFetcher.thumbnail(for: asset, side: 320) {
-                loaded.append(PhotoPreviewItem(
-                    id: asset.localIdentifier,
-                    assetID: asset.localIdentifier,
-                    thumbnail: img,
-                    caption: trip.title
-                ))
-            }
-        }
-        tripPhotos = loaded
+        tripAssets = assets
     }
 
 
@@ -1730,6 +1693,293 @@ struct TripDetailView: View {
         let f = DateFormatter()
         f.locale = Locale(identifier: "zh_CN")
         f.dateFormat = "M月d日 EEE"
+        return f.string(from: date)
+    }
+}
+
+private final class TripAssetThumbnailCache {
+    static let shared = TripAssetThumbnailCache()
+    private let cache = NSCache<NSString, UIImage>()
+    private init() { cache.countLimit = 400 }
+
+    func get(_ id: String) -> UIImage? {
+        cache.object(forKey: id as NSString)
+    }
+
+    func set(_ image: UIImage, for id: String) {
+        cache.setObject(image, forKey: id as NSString)
+    }
+}
+
+private struct TripAssetThumbnail: View {
+    let asset: PHAsset
+    let side: CGFloat
+    @State private var image: UIImage?
+
+    init(asset: PHAsset, side: CGFloat) {
+        self.asset = asset
+        self.side = side
+        _image = State(initialValue: TripAssetThumbnailCache.shared.get(asset.localIdentifier))
+    }
+
+    var body: some View {
+        ZStack {
+            Color(.tertiarySystemFill)
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .transition(.opacity)
+            }
+        }
+        .clipped()
+        .task(id: asset.localIdentifier) {
+            if image != nil { return }
+            if let cached = TripAssetThumbnailCache.shared.get(asset.localIdentifier) {
+                image = cached
+                return
+            }
+            let scale = UIScreen.main.scale
+            if let loaded = await TripPhotoFetcher.thumbnail(for: asset, side: side * scale) {
+                TripAssetThumbnailCache.shared.set(loaded, for: asset.localIdentifier)
+                withAnimation(.easeOut(duration: 0.18)) {
+                    image = loaded
+                }
+            }
+        }
+    }
+}
+
+/// 1:1 复刻原项目 PhotoStack：入场扇形叠放动画 + 点击右侧图标/照片堆平滑展开为两排横向滚动全部照片 + 全部/收起
+private struct TripPhotoStack: View {
+    let assets: [PHAsset]
+    let tripTitle: String
+    let openAll: () -> Void
+
+    @State private var expanded = false
+    @State private var pileAppeared = false
+    @Namespace private var photoSpace
+
+    private let card = CGSize(width: 112, height: 136)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("照片")
+                    .font(.title3.bold())
+                Text("\(assets.count)")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundColor(.secondary)
+                Spacer()
+                if expanded {
+                    Button("全部") {
+                        Haptics.selection()
+                        openAll()
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    Button("收起") {
+                        Haptics.light()
+                        withAnimation(.spring(response: 0.5, dampingFraction: 0.82)) {
+                            expanded = false
+                        }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.leading, 10)
+                }
+            }
+            .padding(.horizontal, 4)
+
+            if expanded {
+                spread
+            } else {
+                pile
+            }
+        }
+    }
+
+    private var pile: some View {
+        let shown = Array(assets.prefix(6))
+        let step: CGFloat = shown.count > 1
+            ? min(44, (UIScreen.main.bounds.width - 40 - card.width - 86) / CGFloat(shown.count - 1))
+            : 0
+        return Button {
+            Haptics.light()
+            withAnimation(.spring(response: 0.55, dampingFraction: 0.78)) {
+                expanded = true
+            }
+        } label: {
+            HStack(alignment: .center, spacing: 0) {
+                ZStack(alignment: .leading) {
+                    ForEach(Array(shown.enumerated()).reversed(), id: \.element.localIdentifier) { index, asset in
+                        let targetAngle = Double(index % 2 == 0 ? -1 : 1) * Double(min(index, 3)) * 2.5
+                        thumb(asset, size: card)
+                            .rotationEffect(.degrees(pileAppeared ? targetAngle : 0))
+                            .offset(
+                                x: pileAppeared ? CGFloat(index) * step : 0,
+                                y: pileAppeared ? CGFloat(index % 2) * 4 : 16
+                            )
+                            .scaleEffect(pileAppeared ? 1.0 : 0.82)
+                            .opacity(pileAppeared ? 1.0 : 0.0)
+                            .shadow(color: .black.opacity(0.20), radius: 6, y: 3)
+                            .zIndex(Double(shown.count - index))
+                            .animation(
+                                .spring(response: 0.48, dampingFraction: 0.78)
+                                    .delay(Double(index) * 0.05),
+                                value: pileAppeared
+                            )
+                    }
+                }
+                .frame(
+                    width: card.width + step * CGFloat(max(shown.count - 1, 0)),
+                    height: card.height + 10,
+                    alignment: .leading
+                )
+
+                Spacer(minLength: 12)
+
+                VStack(spacing: 3) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.body.weight(.semibold))
+                    Text(assets.count > shown.count ? "+\(assets.count - shown.count)" : "展开")
+                        .font(.caption.weight(.bold).monospacedDigit())
+                }
+                .foregroundColor(.blue)
+                .frame(width: 60, height: 60)
+                .background(Color.blue.opacity(0.12), in: Circle())
+                .scaleEffect(pileAppeared ? 1.0 : 0.85)
+                .opacity(pileAppeared ? 1.0 : 0.0)
+                .animation(.spring(response: 0.45, dampingFraction: 0.8).delay(0.12), value: pileAppeared)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressableStyle())
+        .onAppear {
+            guard !pileAppeared else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                pileAppeared = true
+            }
+        }
+    }
+
+    private var spread: some View {
+        let side: CGFloat = 108
+        return ScrollView(.horizontal, showsIndicators: false) {
+            LazyHGrid(
+                rows: [GridItem(.fixed(side), spacing: 6), GridItem(.fixed(side), spacing: 6)],
+                spacing: 6
+            ) {
+                ForEach(Array(assets.enumerated()), id: \.element.localIdentifier) { idx, asset in
+                    Button {
+                        presentLightbox(at: idx)
+                    } label: {
+                        thumb(asset, size: CGSize(width: side, height: side))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        .frame(height: side * 2 + 10)
+    }
+
+    private func thumb(_ asset: PHAsset, size: CGSize) -> some View {
+        TripAssetThumbnail(asset: asset, side: max(size.width, size.height))
+            .frame(width: size.width, height: size.height)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.92), lineWidth: 2))
+            .matchedGeometryEffect(id: asset.localIdentifier, in: photoSpace)
+    }
+
+    private func presentLightbox(at index: Int) {
+        let items = assets.map { asset in
+            PhotoPreviewItem(
+                id: asset.localIdentifier,
+                assetID: asset.localIdentifier,
+                thumbnail: TripAssetThumbnailCache.shared.get(asset.localIdentifier) ?? UIImage(),
+                caption: tripTitle
+            )
+        }
+        PhotoLightboxPresenter.present(items: items, startIndex: index)
+    }
+}
+
+private struct TripPhotoGallerySheet: View {
+    let title: String
+    let subtitle: String
+    let assets: [PHAsset]
+    @Environment(\.dismiss) private var dismiss
+
+    private var byDay: [(day: Date, assets: [PHAsset])] {
+        Dictionary(grouping: assets) { Calendar.current.startOfDay(for: $0.creationDate ?? .distantPast) }
+            .map { ($0.key, $0.value) }
+            .sorted { $0.day < $1.day }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4, pinnedViews: .sectionHeaders) {
+                    ForEach(byDay, id: \.day) { dayGroup in
+                        Section {
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 3), spacing: 3) {
+                                ForEach(dayGroup.assets, id: \.localIdentifier) { asset in
+                                    Button {
+                                        if let idx = assets.firstIndex(where: { $0.localIdentifier == asset.localIdentifier }) {
+                                            let items = assets.map { a in
+                                                PhotoPreviewItem(
+                                                    id: a.localIdentifier,
+                                                    assetID: a.localIdentifier,
+                                                    thumbnail: TripAssetThumbnailCache.shared.get(a.localIdentifier) ?? UIImage(),
+                                                    caption: title
+                                                )
+                                            }
+                                            PhotoLightboxPresenter.present(items: items, startIndex: idx)
+                                        }
+                                    } label: {
+                                        Color.clear
+                                            .aspectRatio(1, contentMode: .fit)
+                                            .overlay(
+                                                TripAssetThumbnail(asset: asset, side: 140)
+                                            )
+                                            .clipped()
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        } header: {
+                            HStack {
+                                Text(Self.dayHeader(dayGroup.day))
+                                    .font(.headline)
+                                Spacer()
+                                Text("\(dayGroup.assets.count)")
+                                    .font(.subheadline.monospacedDigit())
+                                    .foregroundColor(.secondary)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(.bar)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("\(title) · \(subtitle)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                }
+            }
+        }
+    }
+
+    private static func dayHeader(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日 EEEE"
         return f.string(from: date)
     }
 }

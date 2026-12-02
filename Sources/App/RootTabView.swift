@@ -12,6 +12,7 @@ enum RootTab: Int, Hashable {
 struct RootTabView: View {
     @EnvironmentObject private var store: DataStore
     @State private var selectedTab: RootTab = .today
+    @State private var tripsReplayToken = 0
     @State private var showingSettings = false
     @State private var activeSheet: ActiveSheet?
 
@@ -47,7 +48,7 @@ struct RootTabView: View {
                 }
                 .tag(RootTab.chinaMap)
 
-            TripsView(showingSettings: $showingSettings)
+            TripsView(showingSettings: $showingSettings, replayToken: tripsReplayToken)
                 .tabItem {
                     Label("旅程", systemImage: "suitcase.fill")
                 }
@@ -59,8 +60,11 @@ struct RootTabView: View {
                 }
                 .tag(RootTab.stats)
         }
-        .onChange(of: selectedTab) { _ in
+        .onChange(of: selectedTab) { newTab in
             Haptics.selection()
+            if newTab == .trips {
+                tripsReplayToken &+= 1
+            }
         }
         .onChange(of: showingSettings) { show in
             if show {
