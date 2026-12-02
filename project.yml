@@ -19,7 +19,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.waytrace.ios16
         PRODUCT_NAME: Waytrace16
-        MARKETING_VERSION: "1.5.5"
+        MARKETING_VERSION: "1.5.6"
         CURRENT_PROJECT_VERSION: "261126"
         SWIFT_VERSION: "5.9"
         INFOPLIST_FILE: Sources/Info.plist
