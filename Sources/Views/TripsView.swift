@@ -1799,19 +1799,24 @@ private struct TripPhotoStack: View {
 
     private var pile: some View {
         let shown = Array(assets.prefix(6))
+        let canExpand = assets.count > 1
         let step: CGFloat = shown.count > 1
             ? min(44, (UIScreen.main.bounds.width - 40 - card.width - 86) / CGFloat(shown.count - 1))
             : 0
         return Button {
-            Haptics.light()
-            withAnimation(.spring(response: 0.55, dampingFraction: 0.78)) {
-                expanded = true
+            if canExpand {
+                Haptics.light()
+                withAnimation(.spring(response: 0.55, dampingFraction: 0.78)) {
+                    expanded = true
+                }
+            } else {
+                presentLightbox(at: 0)
             }
         } label: {
             HStack(alignment: .center, spacing: 0) {
                 ZStack(alignment: .leading) {
                     ForEach(Array(shown.enumerated()).reversed(), id: \.element.localIdentifier) { index, asset in
-                        let targetAngle = Double(index % 2 == 0 ? -1 : 1) * Double(min(index, 3)) * 2.5
+                        let targetAngle = shown.count > 1 ? Double(index % 2 == 0 ? -1 : 1) * Double(min(index, 3)) * 2.5 : 0
                         thumb(asset, size: card)
                             .rotationEffect(.degrees(pileAppeared ? targetAngle : 0))
                             .offset(
@@ -1837,18 +1842,20 @@ private struct TripPhotoStack: View {
 
                 Spacer(minLength: 12)
 
-                VStack(spacing: 3) {
-                    Image(systemName: "photo.on.rectangle.angled")
-                        .font(.body.weight(.semibold))
-                    Text(assets.count > shown.count ? "+\(assets.count - shown.count)" : "展开")
-                        .font(.caption.weight(.bold).monospacedDigit())
+                if canExpand {
+                    VStack(spacing: 3) {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.body.weight(.semibold))
+                        Text(assets.count > shown.count ? "+\(assets.count - shown.count)" : "\(assets.count) 张")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                    }
+                    .foregroundColor(.blue)
+                    .frame(width: 60, height: 60)
+                    .background(Color.blue.opacity(0.12), in: Circle())
+                    .scaleEffect(pileAppeared ? 1.0 : 0.85)
+                    .opacity(pileAppeared ? 1.0 : 0.0)
+                    .animation(.spring(response: 0.45, dampingFraction: 0.8).delay(0.12), value: pileAppeared)
                 }
-                .foregroundColor(.blue)
-                .frame(width: 60, height: 60)
-                .background(Color.blue.opacity(0.12), in: Circle())
-                .scaleEffect(pileAppeared ? 1.0 : 0.85)
-                .opacity(pileAppeared ? 1.0 : 0.0)
-                .animation(.spring(response: 0.45, dampingFraction: 0.8).delay(0.12), value: pileAppeared)
             }
             .contentShape(Rectangle())
         }
