@@ -118,14 +118,18 @@ struct RootTabView: View {
                 .tag(RootTab.stats)
         }
         .onAppear {
+            let name = tabDisplayName(selectedTab)
+            CrashBlackbox.shared.setCurrentPage(name)
             #if DEBUG
-            DebugPerfMonitor.shared.setTab(tabDisplayName(selectedTab))
+            DebugPerfMonitor.shared.setTab(name)
             #endif
         }
         .onChange(of: selectedTab) { newTab in
             Haptics.selection()
+            let name = tabDisplayName(newTab)
+            CrashBlackbox.shared.setCurrentPage(name)
             #if DEBUG
-            DebugPerfMonitor.shared.setTab(tabDisplayName(newTab))
+            DebugPerfMonitor.shared.setTab(name)
             #endif
             if newTab == .trips {
                 tripsReplayToken &+= 1
