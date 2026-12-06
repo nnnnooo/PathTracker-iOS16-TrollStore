@@ -138,9 +138,8 @@ struct RootTabView: View {
             modalRouter.presented = nil
             if let pending = modalRouter.pendingModalAfterDismiss {
                 modalRouter.pendingModalAfterDismiss = nil
-                // 延迟到下个 RunLoop 后再弹出，避免 iOS 16 在 UIPresentationController 销毁过渡期内同帧重弹被吞掉或锁死
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 80_000_000)
+                // 等待 UIKit 呈现栈真正空闲后再弹出下一层 Sheet，避免 iOS 16 吞弹窗或锁死过渡层
+                PresentationScheduler.whenReady {
                     if modalRouter.presented == nil {
                         modalRouter.presented = RootModalRouter.PresentedModal(kind: pending)
                     }

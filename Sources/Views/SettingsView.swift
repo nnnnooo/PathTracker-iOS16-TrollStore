@@ -175,14 +175,14 @@ struct SettingsView: View {
                         onMerge: {
                             activeSheet = nil
                             Task { @MainActor in
-                                await Self.waitForPresentationStackIdle()
+                                await PresentationScheduler.waitUntilIdle()
                                 await runMergeRestore(from: request.fileURL, cleanupAfter: true)
                             }
                         },
                         onOverwrite: {
                             activeSheet = nil
                             Task { @MainActor in
-                                await Self.waitForPresentationStackIdle()
+                                await PresentationScheduler.waitUntilIdle()
                                 await runOverwriteRestore(from: request.fileURL, cleanupAfter: true)
                             }
                         },
@@ -197,7 +197,7 @@ struct SettingsView: View {
                     GPXImportPreviewSheet(preview: preview) { options in
                         activeSheet = nil
                         Task { @MainActor in
-                            await Self.waitForPresentationStackIdle()
+                            await PresentationScheduler.waitUntilIdle()
                             await commitGPXImport(preview: preview, options: options)
                         }
                     }
@@ -205,7 +205,7 @@ struct SettingsView: View {
                     RondImportPreviewSheet(preview: preview) { mappings, options in
                         activeSheet = nil
                         Task { @MainActor in
-                            await Self.waitForPresentationStackIdle()
+                            await PresentationScheduler.waitUntilIdle()
                             await commitRondImport(preview: preview, mappings: mappings, options: options)
                         }
                     }
@@ -1165,7 +1165,7 @@ struct SettingsView: View {
         Task { @MainActor in
             defer { isHandlingDocumentPick = false }
             let stagedResult = await stagingTask.value
-            await Self.waitForPresentationStackIdle()
+            await PresentationScheduler.waitUntilIdle()
 
             switch stagedResult {
             case .failure(let error):
@@ -1255,41 +1255,7 @@ struct SettingsView: View {
         }
     }
 
-    /// 等待 UIKit 呈现栈彻底完成二级 Sheet（如 UIDocumentPickerViewController）的退场过渡，
-    /// 避免 iOS 16 在过渡期内吞掉后续弹窗；带超时兜底防止死等。
-    @MainActor
-    private static func waitForPresentationStackIdle(timeout: TimeInterval = 1.5) async {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if isPresentationStackIdle() {
-                // 额外让出 1 帧给 SwiftUI 同步 @State 与 UIKit 视图层级
-                try? await Task.sleep(nanoseconds: 35_000_000)
-                if isPresentationStackIdle() {
-                    return
-                }
-            }
-            try? await Task.sleep(nanoseconds: 30_000_000)
-        }
-    }
 
-    @MainActor
-    private static func isPresentationStackIdle() -> Bool {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let activeScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
-        guard let root = activeScene?.windows.first(where: \.isKeyWindow)?.rootViewController
-            ?? activeScene?.windows.first?.rootViewController else {
-            return true
-        }
-        var current: UIViewController? = root
-        while let vc = current {
-            if vc is UIDocumentPickerViewController { return false }
-            if vc.isBeingDismissed || vc.isBeingPresented || vc.transitionCoordinator != nil {
-                return false
-            }
-            current = vc.presentedViewController
-        }
-        return true
-    }
 
     private func runMergeRestore(from url: URL, cleanupAfter: Bool = false) async {
         guard blockingTaskTitle == nil else { return }
@@ -1365,7 +1331,7 @@ struct SettingsView: View {
             alertMessage = "解析文件失败：\(err)"
         } else {
             Haptics.selection()
-            await Self.waitForPresentationStackIdle()
+            await PresentationScheduler.waitUntilIdle()
             activeSheet = .gpxPreview(preview)
         }
     }
@@ -1426,7 +1392,7 @@ struct SettingsView: View {
             alertMessage = "解析 Rond 数据失败：\(err)"
         } else {
             Haptics.selection()
-            await Self.waitForPresentationStackIdle()
+            await PresentationScheduler.waitUntilIdle()
             activeSheet = .rondPreview(preview)
         }
     }
@@ -1978,6 +1944,13 @@ struct LocationDiagnosticsView: View {
                 Haptics.success()
             } label: {
                 Label("复制性能与卡顿诊断日志（\(DebugPerfMonitor.shared.logs.count) 条）", systemImage: "doc.on.doc")
+            }
+
+            Button {
+                UIPasteboard.general.string = PresentationScheduler.dumpUIHierarchyReport()
+                Haptics.success()
+            } label: {
+                Label("复制当前 UI 窗口与弹窗现场快照", systemImage: "rectangle.stack.badge.magnifyingglass")
             }
 
             Button {
@@ -2546,8 +2519,7 @@ struct PlaceCategoryPreferencesView: View {
             activeSheet = nil
             if let next = pendingDialog {
                 pendingDialog = nil
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 80_000_000)
+                PresentationScheduler.whenReady {
                     if activeDialog == nil {
                         activeDialog = next
                     }
@@ -2634,7 +2606,11 @@ struct PlaceCategoryPreferencesView: View {
         .onChange(of: activeDialog == nil) { isDismissed in
             if isDismissed, let next = pendingSheet {
                 pendingSheet = nil
-                activeSheet = next
+                PresentationScheduler.afterDismiss {
+                    if activeSheet == nil {
+                        activeSheet = next
+                    }
+                }
             }
         }
     }
