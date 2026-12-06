@@ -119,6 +119,19 @@ enum PhotoFootprints {
         return result
     }
 
+    /// 将 PHAsset.location 归一化为 WGS-84 坐标：
+    /// 中国大陆用户在系统「照片」App 手动为无定位照片「调整位置」时，系统写入的常是高德 GCJ-02 坐标
+    /// （特征：horizontalAccuracy <= 0 或无海拔/垂直精度/速度元数据），若直接当 WGS-84 入库会被地图二次偏移约 500 米。
+    static func normalizedGPSCoordinate(from location: CLLocation) -> CLLocationCoordinate2D {
+        let coord = location.coordinate
+        let looksManuallyAssigned = location.horizontalAccuracy <= 0
+            || (location.verticalAccuracy < 0 && abs(location.altitude) < 0.001 && location.speed < 0 && location.course < 0)
+        if looksManuallyAssigned && ChinaCoordinates.isInMainland(coord) {
+            return coord.asGPS
+        }
+        return coord
+    }
+
     static func shotsInLibrary(progress: @Sendable (Int, Int) -> Void) -> (shots: [Shot], scanned: Int) {
         let options = PHFetchOptions()
         options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d",
@@ -136,7 +149,8 @@ enum PhotoFootprints {
             if let location = asset.location, let date = asset.creationDate,
                CLLocationCoordinate2DIsValid(location.coordinate),
                location.coordinate.latitude != 0 || location.coordinate.longitude != 0 {
-                shots.append(Shot(date: date, latitude: location.coordinate.latitude, longitude: location.coordinate.longitude))
+                let normalized = normalizedGPSCoordinate(from: location)
+                shots.append(Shot(date: date, latitude: normalized.latitude, longitude: normalized.longitude))
             }
             if index % 400 == 0 { progress(index, assets.count) }
         }
@@ -303,7 +317,8 @@ enum PhotoFootprints {
                 if let location = asset.location, let date = asset.creationDate,
                    CLLocationCoordinate2DIsValid(location.coordinate),
                    location.coordinate.latitude != 0 || location.coordinate.longitude != 0 {
-                    shots.append(Shot(date: date, latitude: location.coordinate.latitude, longitude: location.coordinate.longitude))
+                    let normalized = normalizedGPSCoordinate(from: location)
+                    shots.append(Shot(date: date, latitude: normalized.latitude, longitude: normalized.longitude))
                 }
             }
             guard !shots.isEmpty else { return [] }

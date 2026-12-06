@@ -212,6 +212,10 @@ struct PulsingDot: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PulseView {
         let v = PulseView()
+        v.setContentHuggingPriority(.required, for: .horizontal)
+        v.setContentHuggingPriority(.required, for: .vertical)
+        v.setContentCompressionResistancePriority(.required, for: .horizontal)
+        v.setContentCompressionResistancePriority(.required, for: .vertical)
         v.applyColor(UIColor(color))
         return v
     }
