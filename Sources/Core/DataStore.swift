@@ -36,7 +36,8 @@ final class DataStore: ObservableObject {
     }
 
     private func openDatabase() {
-        if sqlite3_open(dbURL.path, &db) == SQLITE_OK {
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FILEPROTECTION_COMPLETEUNTILFIRSTUSERAUTHENTICATION
+        if sqlite3_open_v2(dbURL.path, &db, flags, nil) == SQLITE_OK {
             execute("PRAGMA busy_timeout=5000;")
             execute("PRAGMA journal_mode=WAL;")
             execute("PRAGMA synchronous=NORMAL;")
@@ -611,36 +612,160 @@ final class DataStore: ObservableObject {
         return summary
     }
 
-    func exportBackupFile() -> URL? {
+    struct BackupScope: OptionSet, Sendable, Equatable {
+        let rawValue: Int
+
+        static let tracks            = BackupScope(rawValue: 1 << 0)
+        static let stays             = BackupScope(rawValue: 1 << 1)
+        static let trips             = BackupScope(rawValue: 1 << 2)
+        static let chinaRegions      = BackupScope(rawValue: 1 << 3)
+        static let placesAndPrivacy  = BackupScope(rawValue: 1 << 4)
+        static let passportAndExtras = BackupScope(rawValue: 1 << 5)
+
+        static let all: BackupScope = [.tracks, .stays, .trips, .chinaRegions, .placesAndPrivacy, .passportAndExtras]
+        static let core: BackupScope = [.tracks, .stays, .trips]
+
+        var hasTimeFilteredData: Bool {
+            contains(.tracks) || contains(.stays) || contains(.trips)
+        }
+
+        var shortLabel: String {
+            if self == .all { return "完整" }
+            var parts: [String] = []
+            if contains(.tracks) { parts.append("轨迹") }
+            if contains(.stays) { parts.append("停留") }
+            if contains(.trips) { parts.append("旅程") }
+            if contains(.chinaRegions) { parts.append("省市县") }
+            if contains(.placesAndPrivacy) { parts.append("地点规则") }
+            if contains(.passportAndExtras) { parts.append("护照与偏好") }
+            return parts.prefix(2).joined(separator: "_") + (parts.count > 2 ? "等" : "")
+        }
+    }
+
+    func exportBackupFile(
+        scope: BackupScope = .all,
+        dateRange: ClosedRange<Date>? = nil
+    ) -> URL? {
+        guard !scope.isEmpty else { return nil }
         snapshotAuxiliaryStateIntoDB()
         execute("PRAGMA wal_checkpoint(TRUNCATE);")
         let fm = FileManager.default
-        let target = fm.temporaryDirectory.appendingPathComponent("Waytrace16-Backup.sqlite")
+
+        let fileName: String = {
+            var parts = ["Waytrace16-Backup"]
+            if scope != .all {
+                parts.append(scope.shortLabel)
+            }
+            if let range = dateRange, scope.hasTimeFilteredData {
+                let f = DateFormatter()
+                f.locale = Locale(identifier: "en_US_POSIX")
+                f.dateFormat = "yyyyMMdd"
+                parts.append("\(f.string(from: range.lowerBound))-\(f.string(from: range.upperBound))")
+            }
+            return parts.joined(separator: "-") + ".sqlite"
+        }()
+
+        let target = fm.temporaryDirectory.appendingPathComponent(fileName)
         try? fm.removeItem(at: target)
         try? fm.removeItem(atPath: target.path + "-wal")
         try? fm.removeItem(atPath: target.path + "-shm")
 
         // 优先使用 SQLite VACUUM INTO 生成干净独立的单文件备份（不带 WAL 依赖）
         let escapedPath = target.path.replacingOccurrences(of: "'", with: "''")
+        var created = false
         if let db, sqlite3_exec(db, "VACUUM INTO '\(escapedPath)';", nil, nil, nil) == SQLITE_OK,
            fm.fileExists(atPath: target.path) {
+            created = true
+        } else {
+            // 兜底直接拷贝并转换为 DELETE 日志模式
+            do {
+                try fm.copyItem(at: dbURL, to: target)
+                var outDB: OpaquePointer?
+                if sqlite3_open_v2(target.path, &outDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let outDB {
+                    sqlite3_exec(outDB, "PRAGMA journal_mode=DELETE;", nil, nil, nil)
+                    sqlite3_close(outDB)
+                    try? fm.removeItem(atPath: target.path + "-wal")
+                    try? fm.removeItem(atPath: target.path + "-shm")
+                }
+                created = fm.fileExists(atPath: target.path)
+            } catch {
+                return nil
+            }
+        }
+        guard created else { return nil }
+
+        // 完整备份且无时间范围限制：直接返回
+        if scope == .all && dateRange == nil {
             return target
         }
 
-        // 兜底直接拷贝并转换为 DELETE 日志模式
-        do {
-            try fm.copyItem(at: dbURL, to: target)
-            var outDB: OpaquePointer?
-            if sqlite3_open_v2(target.path, &outDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let outDB {
-                sqlite3_exec(outDB, "PRAGMA journal_mode=DELETE;", nil, nil, nil)
-                sqlite3_close(outDB)
-                try? fm.removeItem(atPath: target.path + "-wal")
-                try? fm.removeItem(atPath: target.path + "-shm")
-            }
-            return target
-        } catch {
+        // 按选定范围与时间段裁剪临时备份副本（保留完整表结构，确保与恢复/合并完全兼容）
+        var outDB: OpaquePointer?
+        guard sqlite3_open_v2(target.path, &outDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let outDB else {
+            if let outDB { sqlite3_close(outDB) }
             return nil
         }
+        sqlite3_exec(outDB, "PRAGMA journal_mode=DELETE;", nil, nil, nil)
+        sqlite3_exec(outDB, "BEGIN TRANSACTION;", nil, nil, nil)
+
+        if !scope.contains(.tracks) {
+            sqlite3_exec(outDB, "DELETE FROM track_chunks;", nil, nil, nil)
+        } else if let range = dateRange {
+            let startTS = range.lowerBound.timeIntervalSince1970
+            let endTS = range.upperBound.timeIntervalSince1970
+            sqlite3_exec(outDB, "DELETE FROM track_chunks WHERE end_date < \(startTS) OR start_date > \(endTS);", nil, nil, nil)
+        }
+
+        if !scope.contains(.stays) {
+            sqlite3_exec(outDB, "DELETE FROM stays;", nil, nil, nil)
+        } else if let range = dateRange {
+            let startTS = range.lowerBound.timeIntervalSince1970
+            let endTS = range.upperBound.timeIntervalSince1970
+            sqlite3_exec(outDB, "DELETE FROM stays WHERE COALESCE(departure, arrival) < \(startTS) OR arrival > \(endTS);", nil, nil, nil)
+        }
+
+        if !scope.contains(.trips) {
+            sqlite3_exec(outDB, "DELETE FROM trips;", nil, nil, nil)
+        } else if let range = dateRange {
+            let startTS = range.lowerBound.timeIntervalSince1970
+            let endTS = range.upperBound.timeIntervalSince1970
+            sqlite3_exec(outDB, "DELETE FROM trips WHERE COALESCE(end_date, start_date) < \(startTS) OR start_date > \(endTS);", nil, nil, nil)
+        }
+
+        if !scope.contains(.placesAndPrivacy) {
+            sqlite3_exec(outDB, "DELETE FROM place_rules;", nil, nil, nil)
+            sqlite3_exec(outDB, "DELETE FROM privacy_zones;", nil, nil, nil)
+        }
+
+        if !scope.contains(.chinaRegions) {
+            sqlite3_exec(outDB, "DELETE FROM app_backup_state WHERE key = 'china_regions';", nil, nil, nil)
+        }
+
+        if !scope.contains(.passportAndExtras) {
+            sqlite3_exec(
+                outDB,
+                "DELETE FROM app_backup_state WHERE key IN ('visas','border_overrides','must_see','blind_box','place_category_prefs','calendar_exported_ids','user_prefs');",
+                nil,
+                nil,
+                nil
+            )
+        }
+
+        sqlite3_exec(outDB, "COMMIT;", nil, nil, nil)
+        sqlite3_exec(outDB, "PRAGMA temp_store=MEMORY;", nil, nil, nil)
+        if sqlite3_exec(outDB, "VACUUM;", nil, nil, nil) != SQLITE_OK {
+            let compacted = fm.temporaryDirectory.appendingPathComponent("compact-\(UUID().uuidString).sqlite")
+            let escapedCompact = compacted.path.replacingOccurrences(of: "'", with: "''")
+            if sqlite3_exec(outDB, "VACUUM INTO '\(escapedCompact)';", nil, nil, nil) == SQLITE_OK,
+               fm.fileExists(atPath: compacted.path) {
+                sqlite3_close(outDB)
+                try? fm.removeItem(at: target)
+                try? fm.moveItem(at: compacted, to: target)
+                return target
+            }
+        }
+        sqlite3_close(outDB)
+        return target
     }
 
     func restoreBackup(from sourceURL: URL) -> (success: Bool, errorMessage: String?) {
@@ -1171,14 +1296,20 @@ final class DataStore: ObservableObject {
 
         if let data = blobs["visas"],
            let visas = try? decoder.decode([VisaRecord].self, from: data) {
-            if !merge || VisaStore.shared.visas.isEmpty {
+            if merge {
+                VisaStore.shared.mergeFromBackup(visas)
+            } else {
                 VisaStore.shared.replaceAll(visas)
             }
             if !visas.isEmpty { summary.append("\(visas.count) 张签证/护照") }
         }
         if let data = blobs["border_overrides"],
            let overrides = try? decoder.decode(BorderStampOverridePayload.self, from: data) {
-            BorderStampOverrides.save(overrides)
+            if merge {
+                BorderStampOverrides.merge(overrides)
+            } else {
+                BorderStampOverrides.save(overrides)
+            }
             BorderStampOverrideStore.shared.bump()
             let count = overrides.hiddenAutoIDs.count + overrides.editedAuto.count + overrides.manualStamps.count
             if count > 0 { summary.append("\(count) 条护照印章调整") }
@@ -1206,12 +1337,16 @@ final class DataStore: ObservableObject {
         }
         if let data = blobs["must_see"],
            let mustSee = try? decoder.decode(MustSeeUserStore.BackupSnapshot.self, from: data) {
-            MustSeeUserStore.shared.restoreFromBackup(mustSee)
+            MustSeeUserStore.shared.restoreFromBackup(mustSee, merge: merge)
             summary.append("此生必去记录")
         }
         if let data = blobs["blind_box"],
            let passes = try? decoder.decode([BoardingPass].self, from: data) {
-            BlindBoxStore.shared.replaceAll(passes)
+            if merge {
+                BlindBoxStore.shared.mergeFromBackup(passes)
+            } else {
+                BlindBoxStore.shared.replaceAll(passes)
+            }
         }
         var restoredCategoryPrefs = false
         if let data = blobs["place_category_prefs"],

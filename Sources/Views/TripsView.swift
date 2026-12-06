@@ -57,6 +57,7 @@ struct TripsView: View {
         case newTrip
         case tripsCalendar
         case allDiscovered
+        case mergeTrips
 
         var id: Int {
             switch self {
@@ -64,6 +65,7 @@ struct TripsView: View {
             case .newTrip: return 1
             case .tripsCalendar: return 2
             case .allDiscovered: return 3
+            case .mergeTrips: return 4
             }
         }
     }
@@ -135,7 +137,11 @@ struct TripsView: View {
                         .accessibilityLabel("旅程日历")
 
                         TripsPlusMenuButton(
+                            discoveredCount: discovered.count,
+                            canMergeTrips: savedTripsCount >= 2,
                             onNewTrip: { activeSheet = .newTrip },
+                            onOpenDiscovered: { activeSheet = .allDiscovered },
+                            onMergeTrips: { activeSheet = .mergeTrips },
                             onNewRecording: { activeSheet = .newRecording }
                         )
 
@@ -255,10 +261,15 @@ struct TripsView: View {
                     )
                 case .allDiscovered:
                     AllDiscoveredTripsSheet(
-                        items: visibleDiscovered.map(\.item),
+                        allItems: discovered.map(\.item),
+                        dismissedIDs: dismissedDiscoveredIDs,
                         onSave: { saveDiscovered($0) },
-                        onDismissItem: { dismissDiscovered($0.id) }
+                        onDismissItem: { dismissDiscovered($0.id) },
+                        onRestoreItem: { restoreDiscovered($0.id) },
+                        onRestoreAllDismissed: { restoreAllDismissedDiscovered() }
                     )
+                case .mergeTrips:
+                    MergeTripsSheet()
                 }
             }
             // 使用值类型 NavigationPath + navigationDestination(for:)，避免 iOS 16 下 isPresented 计算绑定推入空白页
@@ -453,6 +464,22 @@ struct TripsView: View {
         Haptics.selection()
         withAnimation(.easeInOut(duration: 0.22)) {
             _ = dismissedDiscoveredIDs.insert(id)
+        }
+        UserDefaults.standard.set(Array(dismissedDiscoveredIDs), forKey: "wt16.trips.dismissedDiscovered")
+    }
+
+    private func restoreDiscovered(_ id: String) {
+        Haptics.selection()
+        withAnimation(.easeInOut(duration: 0.22)) {
+            dismissedDiscoveredIDs.remove(id)
+        }
+        UserDefaults.standard.set(Array(dismissedDiscoveredIDs), forKey: "wt16.trips.dismissedDiscovered")
+    }
+
+    private func restoreAllDismissedDiscovered() {
+        Haptics.selection()
+        withAnimation(.easeInOut(duration: 0.22)) {
+            dismissedDiscoveredIDs.removeAll()
         }
         UserDefaults.standard.set(Array(dismissedDiscoveredIDs), forKey: "wt16.trips.dismissedDiscovered")
     }
@@ -1215,53 +1242,93 @@ private struct DiscoveredTripPhotoCard: View {
 
 private struct AllDiscoveredTripsSheet: View {
     @Environment(\.dismiss) private var dismiss
-    let items: [TripFinder.DiscoveredTrip]
+    let allItems: [TripFinder.DiscoveredTrip]
+    let dismissedIDs: Set<String>
     let onSave: (TripFinder.DiscoveredTrip) -> Void
     let onDismissItem: (TripFinder.DiscoveredTrip) -> Void
+    let onRestoreItem: (TripFinder.DiscoveredTrip) -> Void
+    let onRestoreAllDismissed: () -> Void
+
+    private var activeItems: [TripFinder.DiscoveredTrip] {
+        allItems.filter { !dismissedIDs.contains($0.id) }
+    }
+
+    private var dismissedItems: [TripFinder.DiscoveredTrip] {
+        allItems.filter { dismissedIDs.contains($0.id) }
+    }
 
     var body: some View {
         NavigationStack {
-            List {
-                ForEach(items) { item in
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(item.title).font(.headline)
-                            Text("\(Formatters.dayTitle(item.startDate)) · \(item.days) 天")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                            if !item.cities.isEmpty {
-                                Text(item.cities.prefix(4).joined(separator: " · "))
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(1)
+            Group {
+                if allItems.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 40))
+                            .foregroundColor(.secondary.opacity(0.55))
+                        Text("暂未发现新的建议旅程")
+                            .font(.headline)
+                        Text("系统会根据你离开常住地的足迹自动整理建议旅程；已收入的旅程不会重复显示。")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(.systemGroupedBackground))
+                } else {
+                    List {
+                        if !activeItems.isEmpty {
+                            Section("建议收进旅程（\(activeItems.count)）") {
+                                ForEach(activeItems) { item in
+                                    discoveredRow(item)
+                                        .swipeActions(edge: .trailing) {
+                                            Button(role: .destructive) {
+                                                onDismissItem(item)
+                                            } label: {
+                                                Label("关闭", systemImage: "xmark")
+                                            }
+                                        }
+                                }
                             }
                         }
-                        Spacer()
-                        Button("收进旅程") {
-                            Haptics.medium()
-                            onSave(item)
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.blue)
-                        .controlSize(.small)
-                    }
-                    .swipeActions(edge: .trailing) {
-                        Button(role: .destructive) {
-                            onDismissItem(item)
-                        } label: {
-                            Label("忽略", systemImage: "xmark")
+
+                        if !dismissedItems.isEmpty {
+                            Section {
+                                ForEach(dismissedItems) { item in
+                                    discoveredRow(item)
+                                        .swipeActions(edge: .trailing) {
+                                            Button {
+                                                onRestoreItem(item)
+                                            } label: {
+                                                Label("恢复推荐", systemImage: "arrow.uturn.backward")
+                                            }
+                                            .tint(.blue)
+                                        }
+                                }
+                            } header: {
+                                HStack {
+                                    Text("已关闭的建议（\(dismissedItems.count)）")
+                                    Spacer()
+                                    Button("全部恢复") {
+                                        onRestoreAllDismissed()
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                }
+                            } footer: {
+                                Text("此前在旅程页关闭的建议都会保留在这里，随时可以收进旅程或左滑恢复首页推荐。")
+                            }
                         }
                     }
                 }
             }
-            .navigationTitle("找到的旅行（\(items.count)）")
+            .navigationTitle("系统发现的旅程（\(allItems.count)）")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    if !items.isEmpty {
+                    if !activeItems.isEmpty {
                         Button("全部收下") {
                             Haptics.success()
-                            for item in items { onSave(item) }
+                            for item in activeItems { onSave(item) }
                             dismiss()
                         }
                     }
@@ -1273,6 +1340,31 @@ private struct AllDiscoveredTripsSheet: View {
                     }
                 }
             }
+        }
+    }
+
+    private func discoveredRow(_ item: TripFinder.DiscoveredTrip) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.title).font(.headline)
+                Text("\(Formatters.dayTitle(item.startDate)) · \(item.days) 天")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                if !item.cities.isEmpty {
+                    Text(item.cities.prefix(4).joined(separator: " · "))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer()
+            Button("收进旅程") {
+                Haptics.medium()
+                onSave(item)
+            }
+            .buttonStyle(.bordered)
+            .tint(.blue)
+            .controlSize(.small)
         }
     }
 }
@@ -1533,6 +1625,8 @@ struct TripDetailView: View {
         case gallery
         case postcard
         case edit
+        case split
+        case merge
         case share(URL)
     }
 
@@ -1847,6 +1941,24 @@ struct TripDetailView: View {
                         Label("编辑", systemImage: "pencil")
                     }
 
+                    if !activeTrip.isRecording && !activeTrip.isActive && activeTrip.duration >= 3600 {
+                        Button {
+                            Haptics.selection()
+                            activeSheet = ActiveSheet(kind: .split)
+                        } label: {
+                            Label("切割旅程", systemImage: "scissors")
+                        }
+                    }
+
+                    if !activeTrip.isRecording && store.trips.filter({ !$0.isRecording }).count >= 2 {
+                        Button {
+                            Haptics.selection()
+                            activeSheet = ActiveSheet(kind: .merge)
+                        } label: {
+                            Label("与其他旅程合并", systemImage: "arrow.triangle.merge")
+                        }
+                    }
+
                     Button {
                         Haptics.selection()
                         activeSheet = ActiveSheet(kind: .postcard)
@@ -1908,6 +2020,10 @@ struct TripDetailView: View {
                 TripPostcardSheet(trip: activeTrip, stays: stays, chunks: chunks, assets: tripAssets)
             case .edit:
                 EditTripSheet(trip: activeTrip)
+            case .split:
+                SplitTripSheet(trip: activeTrip)
+            case .merge:
+                MergeTripsSheet(initialTripID: activeTrip.id)
             case .share(let url):
                 SystemShareSheet(items: [url])
             }
@@ -4085,7 +4201,7 @@ private struct TripsCalendarSheet: View {
 
             Group {
                 if showingMonthYearPicker {
-                    NativeYearMonthWheelPicker(displayedMonth: $displayedMonth, minYear: 2012, maxDate: Date())
+                    NativeYearMonthWheelPicker(displayedMonth: $displayedMonth, minYear: 1970, maxDate: Date())
                         .frame(height: 216)
                         .padding(.horizontal, 12)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
@@ -4224,7 +4340,11 @@ private struct TripsCalendarSheet: View {
 
 private struct TripsPlusMenuButton: View {
     @EnvironmentObject private var engine: LocationEngine
+    let discoveredCount: Int
+    let canMergeTrips: Bool
     let onNewTrip: () -> Void
+    let onOpenDiscovered: () -> Void
+    let onMergeTrips: () -> Void
     let onNewRecording: () -> Void
 
     var body: some View {
@@ -4232,6 +4352,18 @@ private struct TripsPlusMenuButton: View {
             Button(action: onNewTrip) {
                 Label("新旅程", systemImage: "suitcase")
             }
+            Button(action: onOpenDiscovered) {
+                Label(
+                    discoveredCount > 0 ? "系统发现的旅程（\(discoveredCount)）" : "系统发现的旅程",
+                    systemImage: "sparkles"
+                )
+            }
+            if canMergeTrips {
+                Button(action: onMergeTrips) {
+                    Label("合并旅程", systemImage: "arrow.triangle.merge")
+                }
+            }
+            Divider()
             Button(action: onNewRecording) {
                 Label("开始记录", systemImage: "record.circle")
             }
@@ -4243,7 +4375,7 @@ private struct TripsPlusMenuButton: View {
                 .frame(width: 36, height: 36)
                 .contentShape(Rectangle())
         }
-        .accessibilityLabel("新建旅程或开始记录")
+        .accessibilityLabel("新建、发现或合并旅程")
     }
 }
 

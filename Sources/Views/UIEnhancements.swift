@@ -403,7 +403,10 @@ private extension UIView {
 struct OnThisDayMemoryCard: View {
     let memory: MemoriesEngine.OnThisDayMemory
     @State private var photoItem: PhotoPreviewItem?
+    @State private var displayedStay: Stay?
     @State private var didLoadPhoto = false
+
+    private var activeStay: Stay { displayedStay ?? memory.stay }
 
     var body: some View {
         HStack(spacing: 11) {
@@ -419,7 +422,7 @@ struct OnThisDayMemoryCard: View {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(Color(.tertiarySystemFill))
                     if didLoadPhoto {
-                        PlaceIcon(category: memory.stay.category, categoryRaw: memory.stay.categoryRaw, isLandmark: memory.stay.isLandmark, size: 26)
+                        PlaceIcon(category: activeStay.category, categoryRaw: activeStay.categoryRaw, isLandmark: activeStay.isLandmark, size: 26)
                     } else {
                         Image(systemName: "photo")
                             .font(.subheadline)
@@ -434,11 +437,11 @@ struct OnThisDayMemoryCard: View {
                 Text("\(String(memory.year)) 年（\(memory.yearsAgo) 年前）")
                     .font(.caption2.bold())
                     .foregroundColor(.orange)
-                Text(memory.stay.displayName)
+                Text(activeStay.displayName)
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(.primary)
                     .lineLimit(1)
-                if let sub = memory.stay.subtitle {
+                if let sub = activeStay.subtitle {
                     Text(sub)
                         .font(.caption2)
                         .foregroundColor(.secondary)
@@ -456,10 +459,23 @@ struct OnThisDayMemoryCard: View {
         .frame(minWidth: 178, maxWidth: 240, alignment: .leading)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .task(id: memory.id) {
-            photoItem = await StintPhotoFetcher.shared.dayPhotoItem(
-                around: memory.stay.arrival,
-                caption: "\(memory.year)年 · \(memory.stay.displayName)"
-            )
+            let candidates = memory.dayStays.isEmpty ? [memory.stay] : memory.dayStays
+            for candidate in candidates {
+                if Task.isCancelled { return }
+                if let first = await StintPhotoFetcher.shared.stayPhotoItems(for: candidate, among: candidates).first {
+                    displayedStay = candidate
+                    photoItem = PhotoPreviewItem(
+                        id: first.id,
+                        assetID: first.assetID,
+                        thumbnail: first.thumbnail,
+                        caption: "\(memory.year)年 · \(candidate.displayName)"
+                    )
+                    didLoadPhoto = true
+                    return
+                }
+            }
+            displayedStay = memory.stay
+            photoItem = nil
             didLoadPhoto = true
         }
     }
@@ -1242,7 +1258,7 @@ struct FrostedSheetBackdrop: UIViewControllerRepresentable {
 /// 原生 UIPickerView 双列年月滚轮（与系统日历一致的整条高亮选区，兼容 iOS 16）
 struct NativeYearMonthWheelPicker: UIViewRepresentable {
     @Binding var displayedMonth: Date
-    var minYear: Int = 2012
+    var minYear: Int = 1970
     var maxDate: Date = Date()
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }

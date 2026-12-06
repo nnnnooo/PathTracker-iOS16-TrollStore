@@ -6,18 +6,17 @@ import CoreLocation
 enum ImportedPlaces {
     static let source = "tracks"
 
-    /// Adds a visit for every dwell that no recorded or imported visit already covers.
+    /// 预检并返回尚未被现有停留覆盖的新增导入停留（不直接写入）。
     @MainActor
-    @discardableResult
-    static func add(_ dwells: [DwellFinder.Dwell], to store: DataStore) -> Int {
-        guard !dwells.isEmpty else { return 0 }
+    static func uncoveredDwells(_ dwells: [DwellFinder.Dwell], in store: DataStore) -> [DwellFinder.Dwell] {
+        guard !dwells.isEmpty else { return [] }
         let existing = store.stays
             .filter { !$0.isRecalled }
             .sorted { $0.arrival < $1.arrival }
             .map { DateInterval(start: $0.arrival, end: max($0.departure ?? Date(), $0.arrival)) }
         let longest = existing.map(\.duration).max() ?? 0
 
-        var newStays: [Stay] = []
+        var result: [DwellFinder.Dwell] = []
         for dwell in dwells {
             let from = dwell.start.addingTimeInterval(-longest)
             var low = 0, high = existing.count
@@ -30,8 +29,22 @@ enum ImportedPlaces {
                 if existing[low].end > dwell.start { covered = true; break }
                 low += 1
             }
-            if covered { continue }
+            if !covered {
+                result.append(dwell)
+            }
+        }
+        return result
+    }
 
+    /// Adds a visit for every dwell that no recorded or imported visit already covers.
+    @MainActor
+    @discardableResult
+    static func add(_ dwells: [DwellFinder.Dwell], to store: DataStore) -> Int {
+        let uncovered = uncoveredDwells(dwells, in: store)
+        guard !uncovered.isEmpty else { return 0 }
+
+        var newStays: [Stay] = []
+        for dwell in uncovered {
             var stay = Stay(
                 arrival: dwell.start,
                 departure: dwell.end,
@@ -49,19 +62,26 @@ enum ImportedPlaces {
         return newStays.count
     }
 
+    /// 只读查找低于阈值的导入短停留（保留带用户备注的记录）。
+    @MainActor
+    static func findShort(in store: DataStore, minimum: TimeInterval = VisitRule.imported) -> [Stay] {
+        store.stays
+            .filter { stay in
+                guard stay.sourceRaw == source,
+                      let departure = stay.departure,
+                      departure.timeIntervalSince(stay.arrival) < minimum,
+                      stay.note == nil else { return false }
+                return true
+            }
+            .sorted { $0.arrival > $1.arrival }
+    }
+
     /// Removes visits extracted from imported tracks that are shorter than the current minimum visit duration.
     /// Visits with user notes or custom names are preserved.
     @MainActor
     @discardableResult
     static func removeShort(in store: DataStore, minimum: TimeInterval = VisitRule.imported) -> Int {
-        let toRemove = store.stays.filter { stay in
-            guard stay.sourceRaw == source,
-                  let departure = stay.departure,
-                  departure.timeIntervalSince(stay.arrival) < minimum,
-                  stay.note == nil else { return false }
-            return true
-        }
-        let ids = Set(toRemove.map(\.id))
+        let ids = Set(findShort(in: store, minimum: minimum).map(\.id))
         if !ids.isEmpty {
             store.deleteStays(ids: ids)
         }
@@ -69,9 +89,59 @@ enum ImportedPlaces {
     }
 }
 
-/// Cleans already-stored tracks: removes drift spikes, cuts straight lines across pauses,
-/// removes overly short imported visits if threshold was raised, and extracts visits from legacy GPX tracks.
+/// Cleans already-stored tracks: supports read-only preview (`analyze`) and user-selected commit (`apply`).
 enum TrackTidy {
+    struct DriftChunkItem: Identifiable, Sendable {
+        let id = UUID()
+        let startDate: Date
+        let endDate: Date
+        let mode: MovementMode
+        let removedPoints: Int
+        let cuts: Int
+        let deleteIDs: [UUID]
+        let insertChunks: [TrackChunk]
+    }
+
+    struct RemovableStayItem: Identifiable, Sendable {
+        let id: UUID
+        let stay: Stay
+        let reason: String
+
+        init(stay: Stay, reason: String) {
+            self.id = stay.id
+            self.stay = stay
+            self.reason = reason
+        }
+    }
+
+    struct DetectedDwellItem: Identifiable, Sendable {
+        let id = UUID()
+        let dwell: DwellFinder.Dwell
+        let knownName: String?
+    }
+
+    struct Plan: Identifiable, Sendable {
+        let id = UUID()
+        let driftItems: [DriftChunkItem]
+        let shortImportedStays: [RemovableStayItem]
+        let overlappingPhotoStays: [RemovableStayItem]
+        let newDwells: [DetectedDwellItem]
+
+        var isEmpty: Bool {
+            driftItems.isEmpty
+                && shortImportedStays.isEmpty
+                && overlappingPhotoStays.isEmpty
+                && newDwells.isEmpty
+        }
+    }
+
+    struct Selection: Sendable {
+        var driftIDs: Set<UUID>
+        var shortStayIDs: Set<UUID>
+        var overlapStayIDs: Set<UUID>
+        var dwellIDs: Set<UUID>
+    }
+
     struct Result: Equatable, Sendable {
         var removedPoints = 0
         var cuts = 0
@@ -97,29 +167,23 @@ enum TrackTidy {
             && abs(end.timestamp.timeIntervalSince(start.timestamp)) <= 60
     }
 
+    /// 只读预检：扫描所有待清理的漂移轨迹段、过短导入停留、重叠照片停留及可补全停留，不改动本地数据。
     @MainActor
-    static func run(
+    static func analyze(
         in store: DataStore,
         progress: @escaping @MainActor @Sendable (Int, Int) -> Void = { _, _ in }
-    ) async -> Result {
+    ) async -> Plan {
         let snapshot = store.chunks
             .filter { $0.mode != .flying }
             .sorted { $0.startDate < $1.startDate }
         let minimumDwell = VisitRule.imported
 
         let outcome = await Task.detached(priority: .userInitiated) { () -> (
-            deleteIDs: [UUID],
-            insertChunks: [TrackChunk],
-            dwells: [DwellFinder.Dwell],
-            removedPoints: Int,
-            cuts: Int
+            driftItems: [DriftChunkItem],
+            dwells: [DwellFinder.Dwell]
         ) in
-            var deleteIDs: [UUID] = []
-            var insertChunks: [TrackChunk] = []
-            var removedPoints = 0
-            var cuts = 0
+            var driftItems: [DriftChunkItem] = []
             var finder = DwellFinder(minimum: minimumDwell)
-
             var run: [(chunk: TrackChunk, points: [TrackPoint])] = []
 
             func flush() {
@@ -139,11 +203,10 @@ enum TrackTidy {
                 guard cleaned.removed > 0 || cleaned.segments.count != 1 || cleaned.kept.count != points.count else {
                     return
                 }
-                removedPoints += cleaned.removed
-                cuts += max(0, cleaned.segments.count - 1)
                 let tripID = run[0].chunk.tripID
                 let modes = run.map { ($0.chunk.startDate, $0.chunk.mode) }
-                for piece in run { deleteIDs.append(piece.chunk.id) }
+                let deleteIDs = run.map(\.chunk.id)
+                var insertChunks: [TrackChunk] = []
                 for segment in cleaned.segments {
                     for start in stride(from: 0, to: segment.count, by: 400) {
                         let slice = Array(segment[max(0, start - 1)..<min(start + 400, segment.count)])
@@ -153,6 +216,18 @@ enum TrackTidy {
                         insertChunks.append(TrackChunk(points: slice, mode: mode, tripID: tripID))
                     }
                 }
+                let startDate = run.first?.chunk.startDate ?? points.first?.timestamp ?? Date()
+                let endDate = run.last?.chunk.endDate ?? points.last?.timestamp ?? startDate
+                let primaryMode = run.first?.chunk.mode ?? .unknown
+                driftItems.append(DriftChunkItem(
+                    startDate: startDate,
+                    endDate: endDate,
+                    mode: primaryMode,
+                    removedPoints: cleaned.removed,
+                    cuts: max(0, cleaned.segments.count - 1),
+                    deleteIDs: deleteIDs,
+                    insertChunks: insertChunks
+                ))
             }
 
             for (index, chunk) in snapshot.enumerated() {
@@ -177,22 +252,90 @@ enum TrackTidy {
             flush()
             let total = snapshot.count
             await MainActor.run { progress(total, total) }
-            return (deleteIDs, insertChunks, finder.finish(), removedPoints, cuts)
+            return (driftItems.sorted { $0.startDate > $1.startDate }, finder.finish())
         }.value
 
-        for id in outcome.deleteIDs {
-            store.deleteChunk(id: id)
+        let minMins = max(1, Int((minimumDwell / 60).rounded()))
+        let shortStays = ImportedPlaces.findShort(in: store, minimum: minimumDwell).map { stay in
+            RemovableStayItem(stay: stay, reason: "导入轨迹停留低于 \(minMins) 分钟阈值")
         }
-        if !outcome.insertChunks.isEmpty {
-            store.insertChunksBatch(outcome.insertChunks)
+        let overlapStays = PhotoFootprints.findOverlappingStaysToRemove(in: store).map { pair in
+            RemovableStayItem(stay: pair.stay, reason: pair.reason)
+        }
+        let uncovered = ImportedPlaces.uncoveredDwells(outcome.dwells, in: store).map { dwell -> DetectedDwellItem in
+            var probe = Stay(
+                arrival: dwell.start,
+                departure: dwell.end,
+                coordinate: CLLocationCoordinate2D(latitude: dwell.latitude, longitude: dwell.longitude),
+                sampleCount: dwell.samples,
+                sourceRaw: ImportedPlaces.source
+            )
+            store.applyKnownName(to: &probe)
+            let known = probe.customName ?? probe.placeName
+            return DetectedDwellItem(dwell: dwell, knownName: known)
+        }.sorted { $0.dwell.start > $1.dwell.start }
+
+        return Plan(
+            driftItems: outcome.driftItems,
+            shortImportedStays: shortStays,
+            overlappingPhotoStays: overlapStays,
+            newDwells: uncovered
+        )
+    }
+
+    /// 仅执行用户勾选确认的整理项。
+    @MainActor
+    static func apply(plan: Plan, selection: Selection, in store: DataStore) -> Result {
+        var result = Result()
+
+        let selectedDrift = plan.driftItems.filter { selection.driftIDs.contains($0.id) }
+        var insertChunks: [TrackChunk] = []
+        for item in selectedDrift {
+            for id in item.deleteIDs {
+                store.deleteChunk(id: id)
+            }
+            insertChunks.append(contentsOf: item.insertChunks)
+            result.removedPoints += item.removedPoints
+            result.cuts += item.cuts
+        }
+        if !insertChunks.isEmpty {
+            store.insertChunksBatch(insertChunks)
         }
 
-        var result = Result(removedPoints: outcome.removedPoints, cuts: outcome.cuts)
-        let shortRemoved = ImportedPlaces.removeShort(in: store, minimum: minimumDwell)
-        _ = await PhotoFootprints.repairOverlappingPhotoStays(in: store)
-        let photoOverlapRemoved = PhotoFootprints.deduplicateOverlappingStays(in: store)
-        result.removedPlaces = shortRemoved + photoOverlapRemoved
-        result.places = ImportedPlaces.add(outcome.dwells, to: store)
+        var stayIDsToDelete = Set<UUID>()
+        for item in plan.shortImportedStays where selection.shortStayIDs.contains(item.id) {
+            stayIDsToDelete.insert(item.stay.id)
+        }
+        for item in plan.overlappingPhotoStays where selection.overlapStayIDs.contains(item.id) {
+            stayIDsToDelete.insert(item.stay.id)
+        }
+        if !stayIDsToDelete.isEmpty {
+            store.deleteStays(ids: stayIDsToDelete)
+            result.removedPlaces = stayIDsToDelete.count
+        }
+
+        let selectedDwells = plan.newDwells
+            .filter { selection.dwellIDs.contains($0.id) }
+            .map(\.dwell)
+        if !selectedDwells.isEmpty {
+            result.places = ImportedPlaces.add(selectedDwells, to: store)
+        }
+
         return result
+    }
+
+    @MainActor
+    static func run(
+        in store: DataStore,
+        progress: @escaping @MainActor @Sendable (Int, Int) -> Void = { _, _ in }
+    ) async -> Result {
+        let plan = await analyze(in: store, progress: progress)
+        let all = Selection(
+            driftIDs: Set(plan.driftItems.map(\.id)),
+            shortStayIDs: Set(plan.shortImportedStays.map(\.id)),
+            overlapStayIDs: Set(plan.overlappingPhotoStays.map(\.id)),
+            dwellIDs: Set(plan.newDwells.map(\.id))
+        )
+        return apply(plan: plan, selection: all, in: store)
     }
 }

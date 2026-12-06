@@ -65,6 +65,8 @@ struct FullScreenDayMapView: View {
     @State private var resetToken = 0
     @State private var locateUserToken = 0
     @State private var isFollowingUser = false
+    @State private var isFollowingReplay = false
+    @State private var replayFollowToken = 0
     @State private var dragMode = false
     @State private var isDragging = false
     @State private var isOverCancel = false
@@ -230,14 +232,20 @@ struct FullScreenDayMapView: View {
                     .padding(.top, 10)
                     .padding(.trailing, 14)
             }
-            .overlay(alignment: .bottomLeading) {
+            .overlay(alignment: .topLeading) {
+                if !isEditing {
+                    hud
+                        .padding(.top, 10)
+                        .padding(.leading, 14)
+                }
+            }
+            .overlay(alignment: .bottom) {
                 if !isEditing {
                     VStack(alignment: .leading, spacing: 8) {
                         if replay.isActive {
                             replaySliderBar
                                 .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
-                        hud
                         #if DEBUG
                         if isToday && showDebugSimulator {
                             if engine.debugJoystickActive {
@@ -251,12 +259,9 @@ struct FullScreenDayMapView: View {
                         #endif
                     }
                     .padding(.horizontal, 14)
-                    .padding(.bottom, 14)
+                    .padding(.bottom, 10)
                     .animation(.easeInOut(duration: 0.25), value: replay.isActive)
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if isEditing {
+                } else {
                     editingBottom(geo: geo)
                 }
             }
@@ -310,8 +315,13 @@ struct FullScreenDayMapView: View {
         return stays.filter { $0.arrival <= clock }
     }
 
+    private var replayHeadCoordinate: CLLocationCoordinate2D? {
+        guard replay.isActive else { return nil }
+        return displayedChunks.last?.points.last?.coordinate.onMap ?? displayedStays.last?.coordinate.onMap
+    }
+
     private var replaySliderBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button {
                 Haptics.selection()
                 replay.toggle()
@@ -326,25 +336,59 @@ struct FullScreenDayMapView: View {
             Slider(value: Binding(get: { replay.progress }, set: { replay.seek(to: $0) }))
 
             Text(Formatters.timeHM(replay.date(at: replay.progress)))
-                .font(.subheadline.weight(.semibold).monospacedDigit())
-                .frame(minWidth: 44, alignment: .trailing)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .frame(minWidth: 40, alignment: .trailing)
 
             Button {
                 Haptics.selection()
-                replay.cycleSpeed()
+                isFollowingReplay.toggle()
+                if isFollowingReplay {
+                    isFollowingUser = false
+                    replayFollowToken += 1
+                }
             } label: {
-                Text(replay.speedLabel)
-                    .font(.caption.weight(.bold).monospacedDigit())
-                    .foregroundColor(.primary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color(.tertiarySystemFill), in: Capsule())
+                Image(systemName: isFollowingReplay ? "location.north.fill" : "location.north")
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(isFollowingReplay ? .white : .primary)
+                    .frame(width: 26, height: 26)
+                    .background(
+                        isFollowingReplay ? Color.accentColor : Color(.tertiarySystemFill),
+                        in: Circle()
+                    )
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("切换回放倍速")
+            .accessibilityLabel(isFollowingReplay ? "停止跟随回放" : "跟随回放进度")
+
+            Menu {
+                ForEach(RouteReplay.speedChoices, id: \.self) { choice in
+                    Button {
+                        Haptics.selection()
+                        replay.setSpeed(choice)
+                    } label: {
+                        if abs(replay.speed - choice) < 0.01 {
+                            Label(RouteReplay.label(for: choice), systemImage: "checkmark")
+                        } else {
+                            Text(RouteReplay.label(for: choice))
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 2) {
+                    Text(replay.speedLabel)
+                        .font(.caption.weight(.bold).monospacedDigit())
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                }
+                .foregroundColor(.primary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color(.tertiarySystemFill), in: Capsule())
+            }
+            .accessibilityLabel("选择回放倍速")
 
             Button {
                 Haptics.selection()
+                isFollowingReplay = false
                 replay.stop()
             } label: {
                 Image(systemName: "xmark.circle.fill")
@@ -353,8 +397,8 @@ struct FullScreenDayMapView: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
         .background(.ultraThinMaterial, in: Capsule())
         .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 3)
     }
@@ -370,6 +414,9 @@ struct FullScreenDayMapView: View {
             resetToken: resetToken,
             locateUserToken: locateUserToken,
             isFollowingUser: $isFollowingUser,
+            replayHeadCoordinate: replayHeadCoordinate,
+            isFollowingReplay: $isFollowingReplay,
+            replayFollowToken: replayFollowToken,
             currentLocation: currentLocation,
             isEditable: isEditing,
             showsDots: showsDots,
@@ -462,6 +509,7 @@ struct FullScreenDayMapView: View {
                         Haptics.selection()
                         isFollowingUser.toggle()
                         if isFollowingUser {
+                            isFollowingReplay = false
                             locateUserToken += 1
                         }
                     } label: {
@@ -478,6 +526,7 @@ struct FullScreenDayMapView: View {
                 }
                 circleButton("viewfinder", label: "复位全景") {
                     isFollowingUser = false
+                    isFollowingReplay = false
                     resetToken += 1
                 }
                 circleButton("rotate.right", label: "切换横竖屏") {
@@ -1282,6 +1331,9 @@ struct EditableDayTrackMapView: UIViewRepresentable {
     let resetToken: Int
     let locateUserToken: Int
     @Binding var isFollowingUser: Bool
+    let replayHeadCoordinate: CLLocationCoordinate2D?
+    @Binding var isFollowingReplay: Bool
+    let replayFollowToken: Int
     let currentLocation: CLLocation?
     /// 浏览模式为 false 时，地图上任何选中/拖动交互都会被拒绝
     let isEditable: Bool
@@ -1430,6 +1482,11 @@ struct EditableDayTrackMapView: UIViewRepresentable {
                 DispatchQueue.main.async { isFollowingUser = false }
             }
             #endif
+        } else if isFollowingReplay, let head = replayHeadCoordinate, CLLocationCoordinate2DIsValid(head) {
+            if map.userTrackingMode != .none {
+                map.setUserTrackingMode(.none, animated: false)
+            }
+            coordinator.followReplay(head: head, map: map, forceZoomToken: replayFollowToken)
         } else if map.userTrackingMode != .none {
             map.setUserTrackingMode(.none, animated: false)
         }
@@ -1475,6 +1532,8 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         var lastFocusToken = -1
         var lastResetToken = -1
         var lastLocateUserToken = -1
+        var lastReplayFollowToken = -1
+        private var lastReplayPanTime: TimeInterval = 0
         private(set) var draggingIndex: Int?
 
         private var draggingCoordinate: CLLocationCoordinate2D?
@@ -1903,12 +1962,56 @@ struct EditableDayTrackMapView: UIViewRepresentable {
                         abs($0.latitude - anchor.latitude) < 15.0 && abs($0.longitude - anchor.longitude) < 20.0
                     }
                     if let localRegion = MKCoordinateRegion.safeFitting(localCluster.isEmpty ? [anchor] : localCluster, paddingFactor: 1.5, minDelta: 0.008) {
-                        map.setRegion(localRegion, animated: animated)
+                        applyRegionWithSafeInsets(localRegion, to: map, animated: animated)
                         return
                     }
                 }
             }
-            map.setRegion(region, animated: animated)
+            applyRegionWithSafeInsets(region, to: map, animated: animated)
+        }
+
+        private func applyRegionWithSafeInsets(_ region: MKCoordinateRegion, to map: MKMapView, animated: Bool) {
+            let topLeft = CLLocationCoordinate2D(
+                latitude: min(85, region.center.latitude + region.span.latitudeDelta / 2),
+                longitude: max(-180, region.center.longitude - region.span.longitudeDelta / 2)
+            )
+            let bottomRight = CLLocationCoordinate2D(
+                latitude: max(-85, region.center.latitude - region.span.latitudeDelta / 2),
+                longitude: min(180, region.center.longitude + region.span.longitudeDelta / 2)
+            )
+            let p1 = MKMapPoint(topLeft)
+            let p2 = MKMapPoint(bottomRight)
+            let rect = MKMapRect(
+                x: min(p1.x, p2.x),
+                y: min(p1.y, p2.y),
+                width: max(1, abs(p2.x - p1.x)),
+                height: max(1, abs(p2.y - p1.y))
+            )
+            let insets = UIEdgeInsets(top: 150, left: 32, bottom: 96, right: 60)
+            map.setVisibleMapRect(rect, edgePadding: insets, animated: animated)
+        }
+
+        func followReplay(head: CLLocationCoordinate2D, map: MKMapView, forceZoomToken: Int) {
+            let now = CACurrentMediaTime()
+            if forceZoomToken != lastReplayFollowToken {
+                lastReplayFollowToken = forceZoomToken
+                lastReplayPanTime = now
+                let curSpan = map.region.span
+                if curSpan.latitudeDelta > 0.06 || curSpan.longitudeDelta > 0.06 {
+                    let region = MKCoordinateRegion(center: head, span: MKCoordinateSpan(latitudeDelta: 0.035, longitudeDelta: 0.035))
+                    map.setRegion(region, animated: true)
+                } else {
+                    map.setCenter(head, animated: true)
+                }
+                return
+            }
+            guard now - lastReplayPanTime >= 0.16 else { return }
+            let pt = map.convert(head, toPointTo: map)
+            let distFromCenter = hypot(pt.x - map.bounds.midX, pt.y - map.bounds.midY)
+            if distFromCenter > 10 {
+                lastReplayPanTime = now
+                map.setCenter(head, animated: true)
+            }
         }
 
         /// 编辑态把目标点放到「上方可见地图区域」的纵向中央，
@@ -2018,6 +2121,18 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         }
 
         // MARK: MKMapViewDelegate
+
+        func mapView(_ mapView: MKMapView, regionWillChangeAnimated animated: Bool) {
+            guard parent.isFollowingReplay else { return }
+            let userInteracted = mapView.subviews.first?.gestureRecognizers?.contains(where: {
+                $0.state == .began || $0.state == .changed
+            }) ?? false
+            if userInteracted {
+                DispatchQueue.main.async {
+                    self.parent.isFollowingReplay = false
+                }
+            }
+        }
 
         func mapView(_ mapView: MKMapView, didChange mode: MKUserTrackingMode, animated: Bool) {
             if mode == .none, parent.isFollowingUser {

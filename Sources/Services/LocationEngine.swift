@@ -173,7 +173,8 @@ final class LocationEngine: ObservableObject {
                     stopShortRangePatrol()
                 }
             } else if isUpdatingGPS {
-                manager.pausesLocationUpdatesAutomatically = !(isHighPrecisionMode || shortRangeWakeEnabled)
+                let isBatteryTrackMode = (activeTripID == nil && precision == .battery)
+                manager.pausesLocationUpdatesAutomatically = isBatteryTrackMode || !(isHighPrecisionMode || shortRangeWakeEnabled)
             }
         }
     }
@@ -994,6 +995,7 @@ final class LocationEngine: ObservableObject {
         if let openStay { close(openStay, at: Date(), preserveShortStay: preserveCurrentStay) }
         anchor = nil
         dwellTask?.cancel()
+        cancelLockReminderNotification()
         activity = .off
         refreshWatch()
         recordDiagnosticEvent(kind: "停止记录", detail: "已释放全部定位监听")
@@ -1765,18 +1767,19 @@ final class LocationEngine: ObservableObject {
         let chunk = TrackChunk(points: points, mode: initialMode, tripID: tripID)
         store.insertChunk(chunk)
 
-        Task {
-            let legs = await classifier.legs(of: points)
+        runWithBackgroundTask(named: "waytrace16.chunk.classify") { [weak self] in
+            guard let self else { return }
+            let legs = await self.classifier.legs(of: points)
             let validLegs = legs.filter { $0.points.count >= 2 && ($0.points.last?.timestamp ?? .distantPast) > ($0.points.first?.timestamp ?? .distantFuture) }
             if validLegs.count > 1 {
-                store.deleteChunk(id: chunk.id)
+                self.store.deleteChunk(id: chunk.id)
                 for leg in validLegs {
-                    store.insertChunk(TrackChunk(points: leg.points, mode: leg.mode, tripID: tripID))
+                    self.store.insertChunk(TrackChunk(points: leg.points, mode: leg.mode, tripID: tripID))
                 }
             } else if let leg = validLegs.first, leg.mode != initialMode {
                 var updated = chunk
                 updated.modeRaw = leg.mode.rawValue
-                store.insertChunk(updated)
+                self.store.insertChunk(updated)
             }
         }
     }
@@ -1839,8 +1842,9 @@ final class LocationEngine: ObservableObject {
         let wasAway = (lastAcceptedLocation == nil)
         let tripID = activeTripID
         flushChunk(carryOver: false)
-        Task {
-            let journey = await classifier.journey(from: earliest, to: location.timestamp)
+        runWithBackgroundTask(named: "waytrace16.gap.bridge") { [weak self] in
+            guard let self else { return }
+            let journey = await self.classifier.journey(from: earliest, to: location.timestamp)
             var start = journey.map { max($0.start, earliest) } ?? known
             var end = journey.map { min($0.end, location.timestamp) } ?? location.timestamp
             if end.timeIntervalSince(start) < 60 {
@@ -1866,7 +1870,7 @@ final class LocationEngine: ObservableObject {
                 TrackPoint(latitude: location.coordinate.latitude, longitude: location.coordinate.longitude,
                            altitude: location.altitude, speed: speed, accuracy: 1000, timestamp: end),
             ]
-            store.insertChunk(TrackChunk(points: points, mode: mode, tripID: tripID))
+            self.store.insertChunk(TrackChunk(points: points, mode: mode, tripID: tripID))
         }
     }
 

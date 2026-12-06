@@ -233,8 +233,17 @@ struct DayRouteMapView: UIViewRepresentable {
             "\($0.id.uuidString):\($0.pointCount):\(Int($0.distance.rounded())):\($0.modeRaw)"
         }.joined(separator: ",")
         let staysSig = stays.map { "\($0.id.uuidString):\($0.displayName):\($0.categoryRaw ?? ""):\($0.isLandmark)" }.joined(separator: ",") + "|\(activeSleepID?.uuidString ?? "")"
+        let visiblePendingPoints: [TrackPoint]
+        if let dayKey {
+            let dayStart = Calendar.current.startOfDay(for: dayKey)
+            let dayEnd = Calendar.current.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86_400)
+            visiblePendingPoints = pendingPoints.filter { $0.timestamp >= dayStart && $0.timestamp < dayEnd }
+        } else {
+            visiblePendingPoints = pendingPoints
+        }
         let liveCoordKey = currentLocation.map { String(format: "%.5f,%.5f", $0.coordinate.latitude, $0.coordinate.longitude) } ?? ""
-        let liveSig = "\(pendingPoints.count)|\(liveCoordKey)|\(chunks.last?.id.uuidString ?? "")|\(chunks.last?.pointCount ?? 0)"
+        let daySig = dayKey.map { "\(Int($0.timeIntervalSince1970))" } ?? ""
+        let liveSig = "\(daySig)|\(isSleeping)|\(visiblePendingPoints.count)|\(liveCoordKey)|\(chunks.last?.id.uuidString ?? "")|\(chunks.last?.pointCount ?? 0)"
         var allCoords: [CLLocationCoordinate2D] = []
 
         // 分离历史轨迹层、实时轨迹层与停留标注层：GPS 刷新时不再全量重建历史轨迹与标注
@@ -268,8 +277,8 @@ struct DayRouteMapView: UIViewRepresentable {
             if !oldLive.isEmpty { map.removeOverlays(oldLive) }
 
             var lastTrackCoord = context.coordinator.lastChunkEndCoord
-            if pendingPoints.count >= 2 {
-                var coords = pendingPoints.map { $0.coordinate.onMap }
+            if visiblePendingPoints.count >= 2 {
+                var coords = visiblePendingPoints.map { $0.coordinate.onMap }
                 let poly = StyledPolyline(coordinates: &coords, count: coords.count)
                 poly.color = .systemBlue
                 poly.lineWidth = 4.5
@@ -279,7 +288,7 @@ struct DayRouteMapView: UIViewRepresentable {
                     allCoords.append(contentsOf: coords)
                 }
                 lastTrackCoord = coords.last
-            } else if let pending = pendingPoints.last {
+            } else if let pending = visiblePendingPoints.last, !isSleeping {
                 let pt = pending.coordinate.onMap
                 if !context.coordinator.hasFittedInitialRegion { allCoords.append(pt) }
                 if let prev = lastTrackCoord {
@@ -297,7 +306,7 @@ struct DayRouteMapView: UIViewRepresentable {
             if let loc = currentLocation {
                 let liveCoord = loc.coordinate.onMap
                 if !context.coordinator.hasFittedInitialRegion { allCoords.append(liveCoord) }
-                if let last = lastTrackCoord {
+                if !isSleeping, let last = lastTrackCoord {
                     let d = CLLocation(latitude: last.latitude, longitude: last.longitude)
                         .distance(from: CLLocation(latitude: liveCoord.latitude, longitude: liveCoord.longitude))
                     if d > 30 && d < 2_500 {

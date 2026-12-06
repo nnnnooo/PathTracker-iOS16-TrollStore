@@ -381,18 +381,18 @@ enum PhotoFootprints {
         return dedupRemoved + removedIDs.count
     }
 
-    /// 清理两类冗余照片停留（严格保留带用户自定义名称或备注的停留）：
-    /// 1) 时间重叠或被其他更长停留包含的同区域照片停留（如 16:01–16:02 重叠在 16:01–17:53 内、18:18–19:02 与 18:16–18:54 重叠）；
-    /// 2) 落在真实移动轨迹段内的 1~2 分钟沿途随手拍短停留（沿途照片由移动段直接展示）。
+    /// 扫描两类冗余照片停留（只读不修改数据，供预检与清理共用；严格保留带用户备注的停留）：
+    /// 1) 时间重叠或被其他更长停留包含的同区域照片停留；
+    /// 2) 落在真实移动轨迹段内的 1~2 分钟沿途随手拍短停留；
+    /// 3) <= 3 分钟的瞬移异地照片停留。
     @MainActor
-    @discardableResult
-    static func deduplicateOverlappingStays(in store: DataStore) -> Int {
+    static func findOverlappingStaysToRemove(in store: DataStore) -> [(stay: Stay, reason: String)] {
         let calendar = Calendar.current
         let byDay = Dictionary(grouping: store.stays) { calendar.startOfDay(for: $0.arrival) }
         let transitChunks = store.chunks.filter { $0.distance > 50 }
         let trackAnchors = buildTrackAnchors(from: store.chunks, stays: store.stays)
 
-        var toDelete = Set<UUID>()
+        var candidates: [(stay: Stay, reason: String)] = []
 
         for dayStays in byDay.values {
             let sorted = dayStays.sorted { lhs, rhs in
@@ -414,9 +414,7 @@ enum PhotoFootprints {
                 let stayDur = max(1, stayEnd.timeIntervalSince(stay.arrival))
 
                 // 规则 A：与已保留停留重叠
-                // - 对非照片实测停留：即使照片停留带 PlaceRule 自动填充的 customName（如“晶茂云锦公寓”），只要同地点（<=500m）重叠 >=20% 或 >=10 分钟，或同区域（<=2km）重叠 >=50%，直接清理重复照片停留
-                // - 对同来源照片停留：仅清理无 customName 的未编辑停留
-                let overlapped = kept.contains { other in
+                let overlappedWith = kept.first { other in
                     if other.isFromPhotos && stay.customName != nil { return false }
                     let otherEnd = max(other.departure ?? other.arrival, other.arrival.addingTimeInterval(60))
                     let overlap = max(0, min(otherEnd, stayEnd).timeIntervalSince(max(other.arrival, stay.arrival)))
@@ -434,8 +432,11 @@ enum PhotoFootprints {
                     }
                     return false
                 }
-                if overlapped {
-                    toDelete.insert(stay.id)
+                if let other = overlappedWith {
+                    let reason = other.isFromPhotos
+                        ? "与「\(other.displayName)」时间重叠"
+                        : "与实测停留「\(other.displayName)」重叠"
+                    candidates.append((stay, reason))
                     continue
                 }
 
@@ -446,14 +447,14 @@ enum PhotoFootprints {
                             && stayEnd <= chunk.endDate.addingTimeInterval(60)
                     }
                     if inTransit {
-                        toDelete.insert(stay.id)
+                        candidates.append((stay, "落在移动轨迹段内的沿途随手拍短停留"))
                         continue
                     }
                 }
 
                 // 规则 C：<= 3 分钟的瞬移异地照片停留（与 ±5 分钟内的实测轨迹点/定位停留相距 > 3km）
                 if stayDur <= 180 && isTeleportedShortVisit(start: stay.arrival, end: stayEnd, coordinate: stay.coordinate, anchors: trackAnchors) {
-                    toDelete.insert(stay.id)
+                    candidates.append((stay, "与附近实测轨迹相距超过 3km 的瞬移短停留"))
                     continue
                 }
 
@@ -461,6 +462,13 @@ enum PhotoFootprints {
             }
         }
 
+        return candidates.sorted { $0.stay.arrival > $1.stay.arrival }
+    }
+
+    @MainActor
+    @discardableResult
+    static func deduplicateOverlappingStays(in store: DataStore) -> Int {
+        let toDelete = Set(findOverlappingStaysToRemove(in: store).map(\.stay.id))
         if !toDelete.isEmpty {
             store.deleteStays(ids: toDelete)
         }

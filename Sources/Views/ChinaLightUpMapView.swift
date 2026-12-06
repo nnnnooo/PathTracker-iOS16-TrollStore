@@ -1617,9 +1617,36 @@ struct ChinaGitHubSyncSheet: View {
                     collapsibleSyncPanel
                         .padding(.horizontal, 16)
                         .padding(.top, 8)
-                        .padding(.bottom, 12)
+                        .padding(.bottom, 10)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
+
+                // 1.5 内联搜索栏（替代 iOS 16 .searchable，彻底避免展开同步面板时与 UISearchController 重叠及列表高度塌陷）
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                    TextField("搜索\(selectedTab.title)…", text: $searchText)
+                        .font(.subheadline)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.horizontal, 16)
+                .padding(.top, showSyncConfig ? 0 : 8)
+                .padding(.bottom, 4)
 
                 // 2. 四大下划线标签栏：区县 / 城市 / 省份 / 直辖市（当前标签附带计数角标）
                 HStack(spacing: 0) {
@@ -1703,6 +1730,7 @@ struct ChinaGitHubSyncSheet: View {
                 .padding(.top, 10)
                 .padding(.bottom, 12)
             }
+            .frame(maxHeight: .infinity)
 
             // 6. 底部添加栏（支持候选补全 + 手动添加）与同步状态条
             VStack(spacing: 10) {
@@ -1790,7 +1818,6 @@ struct ChinaGitHubSyncSheet: View {
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle("地区管理")
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索\(selectedTab.title)…")
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
                 Button {

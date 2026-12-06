@@ -8,6 +8,7 @@ enum MemoriesEngine {
         let yearsAgo: Int
         let year: Int
         let stay: Stay
+        let dayStays: [Stay]
     }
 
     struct ReunionMoment: Identifiable {
@@ -18,26 +19,40 @@ enum MemoriesEngine {
         let totalVisits: Int
     }
 
+    private static func isRoutineStay(_ stay: Stay) -> Bool {
+        stay.category == .home || stay.category == .work
+    }
+
     /// Finds stays on the same month & day from previous years.
+    /// Prioritizes non-home/non-work stays (especially travel/scenic spots) over routine home stays.
     static func onThisDay(date: Date = Date(), stays: [Stay]) -> [OnThisDayMemory] {
         let cal = Calendar.current
         let target = cal.dateComponents([.year, .month, .day], from: date)
         guard let curYear = target.year, let month = target.month, let day = target.day else { return [] }
 
-        var byYear: [Int: Stay] = [:]
+        var groupedByYear: [Int: [Stay]] = [:]
         for stay in stays {
             let c = cal.dateComponents([.year, .month, .day], from: stay.arrival)
             guard let y = c.year, y < curYear, c.month == month, c.day == day else { continue }
-            // Pick the longest or named stay for that year
-            if let existing = byYear[y] {
-                if stay.duration > existing.duration { byYear[y] = stay }
-            } else {
-                byYear[y] = stay
-            }
+            groupedByYear[y, default: []].append(stay)
         }
 
-        return byYear.map { year, stay in
-            OnThisDayMemory(id: stay.id, yearsAgo: curYear - year, year: year, stay: stay)
+        return groupedByYear.compactMap { year, list -> OnThisDayMemory? in
+            let prioritized = list.sorted { lhs, rhs in
+                let lRoutine = isRoutineStay(lhs)
+                let rRoutine = isRoutineStay(rhs)
+                if lRoutine != rRoutine { return !lRoutine }
+                if lhs.isLandmark != rhs.isLandmark { return lhs.isLandmark }
+                return lhs.duration > rhs.duration
+            }
+            guard let primary = prioritized.first else { return nil }
+            return OnThisDayMemory(
+                id: primary.id,
+                yearsAgo: curYear - year,
+                year: year,
+                stay: primary,
+                dayStays: prioritized
+            )
         }.sorted { $0.year > $1.year }
     }
 

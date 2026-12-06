@@ -4,7 +4,7 @@ import Foundation
 /// so the clock glides smoothly over moving stretches. (iOS 16 ObservableObject version)
 @MainActor
 final class RouteReplay: ObservableObject {
-    static let speedChoices: [Double] = [1.0, 2.0, 4.0, 0.5]
+    static let speedChoices: [Double] = [0.5, 1.0, 2.0, 4.0, 8.0]
 
     @Published private(set) var progress: Double = 0.0
     @Published private(set) var isPlaying: Bool = false
@@ -19,15 +19,20 @@ final class RouteReplay: ObservableObject {
     /// Current replay timestamp while active.
     var clock: Date? { isActive ? date(at: progress) : nil }
 
-    /// Adaptive base replay duration at 1x: 7–24 seconds depending on how many moving stretches exist.
-    var duration: TimeInterval { min(24, max(7, 6 + Double(spans.count) * 0.3)) }
+    /// Adaptive base replay duration at 1x: 14–48 seconds (equals previous 0.5x pace).
+    var duration: TimeInterval { min(48, max(14, 12 + Double(spans.count) * 0.6)) }
 
     var speedLabel: String {
-        speed == 0.5 ? "0.5x" : "\(Int(speed))x"
+        Self.label(for: speed)
+    }
+
+    static func label(for speed: Double) -> String {
+        speed.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(speed))x" : String(format: "%.1fx", speed)
     }
 
     func load(_ chunks: [TrackChunk]) {
-        spans = Self.spans(chunks.map { DateInterval(start: $0.startDate, end: max($0.endDate, $0.startDate)) })
+        let tracked = chunks.filter(\.hasTrack)
+        spans = Self.spans(tracked.map { DateInterval(start: $0.startDate, end: max($0.endDate, $0.startDate)) })
         moving = spans.reduce(0) { $0 + $1.duration }
         hasRoute = moving > 0
         if !hasRoute { stop() }
@@ -42,6 +47,13 @@ final class RouteReplay: ObservableObject {
         if progress >= 1 { progress = 0 }
         isActive = true
         startLoop()
+    }
+
+    func setSpeed(_ newSpeed: Double) {
+        speed = newSpeed
+        if isPlaying {
+            startLoop()
+        }
     }
 
     func cycleSpeed() {

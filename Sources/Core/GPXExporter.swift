@@ -4,19 +4,20 @@ enum GPXExporter {
 
     // MARK: - 对外接口
 
-    /// 导出全部轨迹 + 地点（设置页「导出全部轨迹」与旅程「导出 GPX」共用）
+    /// 导出轨迹 + 地点（设置页「导出轨迹」与旅程「导出 GPX」共用）
     static func export(
         chunks: [TrackChunk],
         stays: [Stay],
         privacyZones: [PrivacyZone] = [],
-        filename: String = "Waytrace-Export.gpx"
+        filename: String = "Waytrace-Export.gpx",
+        excludeGapAndSubway: Bool = true
     ) -> URL? {
         write(
             chunks: chunks,
             stays: stays,
             privacyZones: privacyZones,
             filename: filename,
-            excludeGapAndSubway: true
+            excludeGapAndSubway: excludeGapAndSubway
         )
     }
 
