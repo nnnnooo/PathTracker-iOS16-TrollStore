@@ -264,6 +264,11 @@ struct PulsingDot: UIViewRepresentable {
         }
 
         private func startPulseIfNeeded() {
+            guard !UIAccessibility.isReduceMotionEnabled else {
+                ringLayer.removeAnimation(forKey: "wt16.pulse")
+                ringLayer.opacity = 0
+                return
+            }
             guard window != nil, ringLayer.animation(forKey: "wt16.pulse") == nil else { return }
             let scale = CABasicAnimation(keyPath: "transform.scale")
             scale.fromValue = 1.0

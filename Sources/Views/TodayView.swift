@@ -249,7 +249,7 @@ struct TodayView: View {
 
                 ToolbarItem(placement: .navigationBarTrailing) {
                     HStack(spacing: 12) {
-                        if engine.activeTrip == nil {
+                        if engine.activeTrip == nil && !startPromptShowing {
                             Button {
                                 activeSheet = .newRecording
                             } label: {
@@ -397,6 +397,11 @@ struct TodayView: View {
         }
     }
 
+    /// 当天卡片区域已展示大型「开始记录」按钮时，顶部导航栏不再重复显示第二个开始记录图标
+    private var startPromptShowing: Bool {
+        isToday && engine.activeTrip == nil && !engine.isLockedByShortcut && !engine.isPaused && !engine.isEnabled
+    }
+
     // MARK: - Tracking Status Card (Upstream Capsule & Cards)
 
     @ViewBuilder
@@ -468,7 +473,7 @@ struct TodayView: View {
                     withAnimation { engine.resume() }
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .controlSize(.regular)
             }
             .padding(14)
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -632,8 +637,10 @@ struct TodayView: View {
                     Image(systemName: "pause.circle")
                         .font(.title3)
                         .foregroundColor(.secondary)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 38, height: 38)
+                        .contentShape(Rectangle())
                 }
+                .padding(.vertical, -4)
             }
             .padding(.leading, 14)
             .padding(.trailing, 8)
@@ -1767,6 +1774,10 @@ private struct TimelineNowRing: UIViewRepresentable {
         }
 
         private func startPulseIfNeeded() {
+            guard !UIAccessibility.isReduceMotionEnabled else {
+                glowLayer.removeAnimation(forKey: "wt16.nowRing")
+                return
+            }
             guard window != nil, glowLayer.animation(forKey: "wt16.nowRing") == nil else { return }
             let scale = CABasicAnimation(keyPath: "transform.scale")
             scale.fromValue = 0.92

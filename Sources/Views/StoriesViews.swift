@@ -427,6 +427,7 @@ struct WayPortraitSceneView: View {
 struct WayPortraitFaceView: View {
     let portrait: WayTravellerPortrait
     var large: Bool = false
+    var sharing: Bool = false
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
@@ -437,10 +438,18 @@ struct WayPortraitFaceView: View {
                 endPoint: .bottom
             )
             VStack(alignment: .leading, spacing: large ? 10 : 7) {
-                Text("旅人画像 · 过去一年")
-                    .font(.caption.weight(.semibold))
-                    .tracking(2)
-                    .opacity(0.85)
+                HStack(alignment: .firstTextBaseline) {
+                    Text("旅人画像 · 过去一年")
+                        .font(.caption.weight(.semibold))
+                        .tracking(2)
+                        .opacity(0.85)
+                    Spacer()
+                    if sharing {
+                        Text("漫迹")
+                            .font(.subheadline.weight(.bold))
+                            .opacity(0.85)
+                    }
+                }
                 Spacer(minLength: 0)
                 Text("过去一年，你是")
                     .font(.subheadline.weight(.medium))
@@ -473,10 +482,10 @@ struct WayPortraitFaceView: View {
             .padding(large ? 24 : 20)
         }
         .frame(height: large ? 450 : 330)
-        .clipShape(RoundedRectangle(cornerRadius: large ? 32 : 28, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: sharing ? 0 : (large ? 32 : 28), style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: large ? 32 : 28, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                .strokeBorder(Color.white.opacity(sharing ? 0 : 0.12), lineWidth: 1)
         )
     }
 }
@@ -568,7 +577,10 @@ struct WayPortraitDetailSheet: View {
                 }
             }
             .sheet(item: $shareItem) { item in
-                StoriesActivityShareSheet(items: [item.image])
+                ShareCardsSheet(
+                    cards: [ShareImage(id: "portrait", title: portrait.archetype.title, image: item.image)],
+                    title: "分享旅人画像"
+                )
             }
         }
         .onAppear {
@@ -578,10 +590,8 @@ struct WayPortraitDetailSheet: View {
 
     @MainActor
     private func sharePortrait() {
-        let content = WayPortraitFaceView(portrait: portrait, large: true)
-            .frame(width: 360)
-            .padding(20)
-            .background(Color.black)
+        let content = WayPortraitFaceView(portrait: portrait, large: true, sharing: true)
+            .frame(width: 390)
         let renderer = ImageRenderer(content: content)
         renderer.scale = 3
         if let img = renderer.uiImage {
@@ -1875,6 +1885,7 @@ struct WayLifeFirst: Identifiable {
     var latitude: Double? = nil
     var longitude: Double? = nil
     var countryCode: String? = nil
+    var mustSeeID: String? = nil
 }
 
 struct WayLifeExtremes {
@@ -1963,7 +1974,8 @@ enum WayLifeFirstsEngine {
                     title: "第一次到\(place.name)",
                     place: place.region,
                     latitude: place.latitude,
-                    longitude: place.longitude
+                    longitude: place.longitude,
+                    mustSeeID: place.id
                 ))
             }
         }
@@ -2226,6 +2238,11 @@ private struct WayFirstTimelineRow: View {
             .padding(.bottom, 10)
         }
         .task(id: first.id) {
+            if let msID = first.mustSeeID,
+               let msThumb = await MustSeePhotos.thumb(msID) {
+                thumb = msThumb
+                return
+            }
             let maxDist: CLLocationDistance = {
                 switch first.kind {
                 case .mustSee: return 15_000
