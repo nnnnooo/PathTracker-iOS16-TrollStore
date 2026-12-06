@@ -201,10 +201,21 @@ private final class PlacesMapCaptureProxy {
     weak var mapView: MKMapView?
 }
 
+private struct PlacesTrackLine: Sendable {
+    let minX: Double
+    let maxX: Double
+    let minY: Double
+    let maxY: Double
+    let coarseCoords: [CLLocationCoordinate2D]
+    let mediumCoords: [CLLocationCoordinate2D]
+}
+
 @MainActor
 private enum PlacesEntityCache {
     static var signature: String = ""
     static var entities: [MapPlaceEntity] = []
+    static var trackSignature: String = ""
+    static var trackLines: [PlacesTrackLine] = []
 }
 
 private struct RondPlacesMapContent: View {
@@ -216,6 +227,7 @@ private struct RondPlacesMapContent: View {
     @AppStorage("wt16.placesMap.style") private var mapStyleRaw: String = PlacesBaseMapStyle.standard.rawValue
 
     @State private var entities: [MapPlaceEntity] = PlacesEntityCache.entities
+    @State private var cachedTrackLines: [PlacesTrackLine] = PlacesEntityCache.trackLines
     @State private var filter: PlacesFilter = .all
     @State private var showTracksOverlay = false
     @State private var recenterToken = 0
@@ -264,20 +276,11 @@ private struct RondPlacesMapContent: View {
         entities.reduce(0) { $0 + ($1.visitCount >= 3 ? 1 : 0) }
     }
 
-    private var trackOverlayCoords: [[CLLocationCoordinate2D]] {
-        guard showTracksOverlay else { return [] }
-        return store.chunks.compactMap { chunk in
-            guard chunk.hasTrack, chunk.mode != .flying, chunk.points.count >= 2 else { return nil }
-            let simplified = chunk.points.simplified(tolerance: 60).map { $0.coordinate.onMap }
-            return simplified.count >= 2 ? simplified : nil
-        }
-    }
-
     var body: some View {
         ZStack {
             RondPlacesClusterMKMapView(
                 entities: filteredEntities,
-                trackPolylines: trackOverlayCoords,
+                trackLines: showTracksOverlay ? cachedTrackLines : [],
                 mapStyle: mapStyle,
                 initialRegion: sharedRegion,
                 recenterToken: recenterToken,
@@ -353,6 +356,10 @@ private struct RondPlacesMapContent: View {
         }
         .task(id: "\(store.stays.count)|\(store.placeRules.count)|\(store.stays.first?.displayName ?? "")|\(store.stays.first?.categoryRaw ?? "")") {
             await rebuildEntities()
+        }
+        .task(id: "\(showTracksOverlay)|\(store.chunks.count)") {
+            guard showTracksOverlay else { return }
+            await rebuildTrackLinesIfNeeded()
         }
         .sheet(item: $activeSheet, onDismiss: { activeSheet = nil }) { sheet in
             switch sheet {
@@ -553,6 +560,43 @@ private struct RondPlacesMapContent: View {
         isLoading = false
     }
 
+    private func rebuildTrackLinesIfNeeded() async {
+        let sig = "\(store.chunks.count)|\(store.chunks.last?.id.uuidString ?? "")"
+        if PlacesEntityCache.trackSignature == sig && !PlacesEntityCache.trackLines.isEmpty {
+            cachedTrackLines = PlacesEntityCache.trackLines
+            return
+        }
+        let chunksSnap = store.chunks
+        let built = await Task.detached(priority: .userInitiated) { () -> [PlacesTrackLine] in
+            var result: [PlacesTrackLine] = []
+            result.reserveCapacity(chunksSnap.count)
+            for chunk in chunksSnap {
+                guard chunk.hasTrack, chunk.mode != .flying, chunk.points.count >= 2 else { continue }
+                let medium = chunk.points.simplified(tolerance: 80).map { $0.coordinate.onMap }
+                guard medium.count >= 2 else { continue }
+                let coarseRaw = chunk.points.simplified(tolerance: 450).map { $0.coordinate.onMap }
+                let coarse = coarseRaw.count >= 2 ? coarseRaw : medium
+                var minX = Double.greatestFiniteMagnitude
+                var maxX = -Double.greatestFiniteMagnitude
+                var minY = Double.greatestFiniteMagnitude
+                var maxY = -Double.greatestFiniteMagnitude
+                for c in medium {
+                    let mp = MKMapPoint(c)
+                    if mp.x < minX { minX = mp.x }
+                    if mp.x > maxX { maxX = mp.x }
+                    if mp.y < minY { minY = mp.y }
+                    if mp.y > maxY { maxY = mp.y }
+                }
+                result.append(PlacesTrackLine(minX: minX, maxX: maxX, minY: minY, maxY: maxY, coarseCoords: coarse, mediumCoords: medium))
+            }
+            return result
+        }.value
+        guard !Task.isCancelled else { return }
+        PlacesEntityCache.trackSignature = sig
+        PlacesEntityCache.trackLines = built
+        cachedTrackLines = built
+    }
+
     private nonisolated static func fastMeters(_ lat1: Double, _ lon1: Double, _ lat2: Double, _ lon2: Double) -> Double {
         let rad = Double.pi / 180.0
         let dLat = (lat2 - lat1) * rad
@@ -690,19 +734,26 @@ private struct ProjectedEntity {
     let mapPoint: MKMapPoint
 }
 
-private final class PlaceEntityAnnotation: NSObject, MKAnnotation {
+private protocol DiffablePlaceAnnotation: MKAnnotation {
+    var diffKey: String { get }
+}
+
+private final class PlaceEntityAnnotation: NSObject, DiffablePlaceAnnotation {
+    let diffKey: String
     let entity: MapPlaceEntity
     let coordinate: CLLocationCoordinate2D
     var title: String? { entity.name }
     var subtitle: String? { entity.displayCategoryTitle }
 
     init(entity: MapPlaceEntity, coordinate: CLLocationCoordinate2D) {
+        self.diffKey = "p|\(entity.id)"
         self.entity = entity
         self.coordinate = coordinate
     }
 }
 
-private final class GridClusterAnnotation: NSObject, MKAnnotation {
+private final class GridClusterAnnotation: NSObject, DiffablePlaceAnnotation {
+    let diffKey: String
     let coordinate: CLLocationCoordinate2D
     let count: Int
     let topEntity: MapPlaceEntity
@@ -712,12 +763,14 @@ private final class GridClusterAnnotation: NSObject, MKAnnotation {
     var subtitle: String? { "+还有\(max(1, count - 1))条" }
 
     init(
+        cellKey: Int64,
         coordinate: CLLocationCoordinate2D,
         count: Int,
         topEntity: MapPlaceEntity,
         dominantTint: UIColor,
         boundingRect: MKMapRect
     ) {
+        self.diffKey = "c|\(cellKey)|\(count)|\(topEntity.id)"
         self.coordinate = coordinate
         self.count = count
         self.topEntity = topEntity
@@ -728,7 +781,7 @@ private final class GridClusterAnnotation: NSObject, MKAnnotation {
 
 private struct RondPlacesClusterMKMapView: UIViewRepresentable {
     let entities: [MapPlaceEntity]
-    let trackPolylines: [[CLLocationCoordinate2D]]
+    let trackLines: [PlacesTrackLine]
     let mapStyle: PlacesBaseMapStyle
     let initialRegion: MKCoordinateRegion?
     let recenterToken: Int
@@ -752,8 +805,11 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         applyStyle(mapStyle, to: map)
         captureProxy.mapView = map
 
-        if let initialRegion {
-            map.setRegion(initialRegion, animated: false)
+        if let reg = initialRegion,
+           CLLocationCoordinate2DIsValid(reg.center),
+           !(abs(reg.center.latitude) < 1.0 && abs(reg.center.longitude) < 1.0),
+           reg.span.longitudeDelta < 95.0 {
+            map.setRegion(reg, animated: false)
             context.coordinator.didFrameInitial = true
         }
         return map
@@ -765,7 +821,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         context.coordinator.onRegionChanged = onRegionChanged
         context.coordinator.onSelectEntity = onSelectEntity
 
-        // 1. Pre-project entities once per data signature and cluster only visible viewport (O(N), ~30-55 pins on screen)
+        // 1. Pre-project entities once per data signature and cluster only visible viewport (O(N), zero flicker diff)
         let sig = "\(entities.count)|\(entities.first?.id ?? "")|\(entities.last?.id ?? "")|\(entities.reduce(0) { $0 &+ $1.visitCount })"
         if context.coordinator.lastEntitySig != sig {
             context.coordinator.lastEntitySig = sig
@@ -782,21 +838,15 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             context.coordinator.reclusterVisible(on: map, force: true)
         }
 
-        // 2. Update optional background tracks overlay
-        let trackSig = "\(trackPolylines.count)"
+        // 2. Update optional viewport-culled background tracks overlay
+        let trackSig = "\(trackLines.count)"
         if context.coordinator.lastTrackSig != trackSig {
             context.coordinator.lastTrackSig = trackSig
-            map.removeOverlays(map.overlays)
-            if !trackPolylines.isEmpty {
-                let polys = trackPolylines.map { coords -> MKPolyline in
-                    var c = coords
-                    return MKPolyline(coordinates: &c, count: c.count)
-                }
-                map.addOverlay(MKMultiPolyline(polys), level: .aboveRoads)
-            }
+            context.coordinator.setTrackLines(trackLines)
+            context.coordinator.updateVisibleTracks(on: map, force: true)
         }
 
-        // 3. Recenter all places
+        // 3. Recenter all places (uses primary-cluster bounding rect, immune to (0,0) / overseas outliers)
         if context.coordinator.lastRecenterToken != recenterToken {
             context.coordinator.lastRecenterToken = recenterToken
             if !context.coordinator.allBoundingRect.isNull {
@@ -870,7 +920,10 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
 
         private(set) var projectedEntities: [ProjectedEntity] = []
         private(set) var allBoundingRect: MKMapRect = .null
+        private var trackLines: [PlacesTrackLine] = []
         private var lastClusterKey = ""
+        private var lastTrackViewKey = ""
+        private var wasStreetFanOut = false
         private var singlePinCache: [String: UIImage] = [:]
         private var clusterCache: [String: UIImage] = [:]
 
@@ -878,38 +931,121 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             self.onSelectEntity = onSelectEntity
         }
 
+        func setTrackLines(_ lines: [PlacesTrackLine]) {
+            trackLines = lines
+            lastTrackViewKey = ""
+        }
+
         func setEntities(_ entities: [MapPlaceEntity]) {
             var projected: [ProjectedEntity] = []
             projected.reserveCapacity(entities.count)
+            var validForFraming: [ProjectedEntity] = []
+            validForFraming.reserveCapacity(entities.count)
+
+            for entity in entities {
+                let coord = entity.coordinate.onMap
+                guard CLLocationCoordinate2DIsValid(coord) else { continue }
+                // 过滤 (0,0) 几内亚湾零点脏数据，避免全景视图和首次加载落到非洲
+                let isZeroIsland = abs(coord.latitude) < 0.05 && abs(coord.longitude) < 0.05
+                let mp = MKMapPoint(coord)
+                if !mp.x.isFinite || !mp.y.isFinite { continue }
+                let item = ProjectedEntity(entity: entity, coordinate: coord, mapPoint: mp)
+                projected.append(item)
+                if !isZeroIsland {
+                    validForFraming.append(item)
+                }
+            }
+            projectedEntities = projected
+
+            guard !validForFraming.isEmpty else {
+                allBoundingRect = .null
+                return
+            }
+
+            // 计算有效点包围盒；若因个别跨洲/漂移点导致跨度过大，自动按中位数主聚集区定框（同走过的路）
+            let lats = validForFraming.map { $0.coordinate.latitude }.sorted()
+            let lons = validForFraming.map { $0.coordinate.longitude }.sorted()
+            let latSpan = (lats.last ?? 0) - (lats.first ?? 0)
+            let lonSpan = (lons.last ?? 0) - (lons.first ?? 0)
+
+            let framingPool: [ProjectedEntity]
+            if latSpan <= 65.0 && lonSpan <= 100.0 {
+                framingPool = validForFraming
+            } else {
+                let medLat = lats[lats.count / 2]
+                let medLon = lons[lons.count / 2]
+                let mainCluster = validForFraming.filter {
+                    abs($0.coordinate.latitude - medLat) <= 35.0 && abs($0.coordinate.longitude - medLon) <= 60.0
+                }
+                framingPool = mainCluster.isEmpty ? validForFraming : mainCluster
+            }
+
             var minX = Double.greatestFiniteMagnitude
             var maxX = -Double.greatestFiniteMagnitude
             var minY = Double.greatestFiniteMagnitude
             var maxY = -Double.greatestFiniteMagnitude
-            for entity in entities {
-                let coord = entity.coordinate.onMap
-                guard CLLocationCoordinate2DIsValid(coord) else { continue }
-                let mp = MKMapPoint(coord)
-                if !mp.x.isFinite || !mp.y.isFinite { continue }
-                projected.append(ProjectedEntity(entity: entity, coordinate: coord, mapPoint: mp))
+            for item in framingPool {
+                let mp = item.mapPoint
                 if mp.x < minX { minX = mp.x }
                 if mp.x > maxX { maxX = mp.x }
                 if mp.y < minY { minY = mp.y }
                 if mp.y > maxY { maxY = mp.y }
             }
-            projectedEntities = projected
-            if projected.isEmpty {
-                allBoundingRect = .null
-            } else {
-                allBoundingRect = MKMapRect(
-                    x: minX,
-                    y: minY,
-                    width: max(1_000, maxX - minX),
-                    height: max(1_000, maxY - minY)
-                )
+            allBoundingRect = MKMapRect(
+                x: minX,
+                y: minY,
+                width: max(2_000, maxX - minX),
+                height: max(2_000, maxY - minY)
+            )
+        }
+
+        /// 视口裁剪 + 两档 LOD 叠加轨迹（仅绘制当前视野内轨迹，彻底消除叠加轨迹卡顿）
+        func updateVisibleTracks(on mapView: MKMapView, force: Bool = false) {
+            if trackLines.isEmpty {
+                if !mapView.overlays.isEmpty {
+                    mapView.removeOverlays(mapView.overlays)
+                }
+                lastTrackViewKey = ""
+                return
+            }
+            guard mapView.bounds.width > 10, mapView.bounds.height > 10 else { return }
+            let vis = mapView.visibleMapRect
+            guard vis.width > 0, vis.height > 0 else { return }
+
+            let useCoarse = vis.width > 1_200_000
+            let step = max(vis.width * 0.5, 5_000)
+            let key = "\(useCoarse)|\(Int64(vis.minX / step))|\(Int64(vis.minY / step))|\(Int64(log2(max(1.0, vis.width)) * 2.0))"
+            if !force && key == lastTrackViewKey { return }
+            lastTrackViewKey = key
+
+            let padX = vis.width * 0.35
+            let padY = vis.height * 0.35
+            let minX = vis.minX - padX
+            let maxX = vis.maxX + padX
+            let minY = vis.minY - padY
+            let maxY = vis.maxY + padY
+
+            var polys: [MKPolyline] = []
+            polys.reserveCapacity(128)
+            for line in trackLines {
+                if line.maxX >= minX && line.minX <= maxX && line.maxY >= minY && line.minY <= maxY {
+                    var coords = useCoarse ? line.coarseCoords : line.mediumCoords
+                    if coords.count >= 2 {
+                        polys.append(MKPolyline(coordinates: &coords, count: coords.count))
+                    }
+                }
+            }
+
+            let old = mapView.overlays
+            if !old.isEmpty {
+                mapView.removeOverlays(old)
+            }
+            if !polys.isEmpty {
+                mapView.addOverlay(MKMultiPolyline(polys), level: .aboveRoads)
             }
         }
 
-        /// O(N) 视口裁剪 + 屏幕空间 68pt 网格聚合（屏幕内始终仅保留 ~20-55 个气泡，彻底消除 iOS 16 MKMapView 原生聚合主线程卡顿）
+        /// O(N) 视口裁剪 + 屏幕空间 68pt 网格聚合 + 严格增量 Diff（保留视野内未变标注，彻底消除平移闪烁与图标串位）
         func reclusterVisible(on mapView: MKMapView, force: Bool = false) {
             guard mapView.bounds.width > 10, mapView.bounds.height > 10 else { return }
 
@@ -922,8 +1058,8 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             if !force && key == lastClusterKey { return }
             lastClusterKey = key
 
-            let padX = vis.width * 0.14
-            let padY = vis.height * 0.14
+            let padX = vis.width * 0.22
+            let padY = vis.height * 0.22
             let minX = vis.minX - padX
             let maxX = vis.maxX + padX
             let minY = vis.minY - padY
@@ -938,15 +1074,25 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 }
             }
 
-            var newAnnotations: [MKAnnotation] = []
-            // 街道级放大（可视宽度 < ~1.4km 且点数 ≤ 120）直接全部散开，方便精准点击家附近的漂移点
-            if vis.width < 14_000 && visible.count <= 120 {
-                newAnnotations.reserveCapacity(visible.count)
+            // 街道级直出带迟滞区间，避免边界缩放时反复在聚合/散开之间闪烁
+            let shouldFanOut: Bool
+            if wasStreetFanOut {
+                shouldFanOut = vis.width < 19_000 && visible.count <= 160
+            } else {
+                shouldFanOut = vis.width < 15_000 && visible.count <= 130
+            }
+            wasStreetFanOut = shouldFanOut
+
+            var desiredByKey: [String: DiffablePlaceAnnotation] = [:]
+            if shouldFanOut {
+                desiredByKey.reserveCapacity(visible.count)
                 for item in visible {
-                    newAnnotations.append(PlaceEntityAnnotation(entity: item.entity, coordinate: item.coordinate))
+                    let ann = PlaceEntityAnnotation(entity: item.entity, coordinate: item.coordinate)
+                    desiredByKey[ann.diffKey] = ann
                 }
             } else {
                 struct CellBucket {
+                    var cellKey: Int64
                     var count = 0
                     var sumX = 0.0
                     var sumY = 0.0
@@ -989,6 +1135,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                         buckets[cellKey] = b
                     } else {
                         buckets[cellKey] = CellBucket(
+                            cellKey: cellKey,
                             count: 1,
                             sumX: item.mapPoint.x,
                             sumY: item.mapPoint.y,
@@ -1003,10 +1150,11 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                     }
                 }
 
-                newAnnotations.reserveCapacity(buckets.count)
+                desiredByKey.reserveCapacity(buckets.count)
                 for b in buckets.values {
                     if b.count == 1 {
-                        newAnnotations.append(PlaceEntityAnnotation(entity: b.firstItem.entity, coordinate: b.firstItem.coordinate))
+                        let ann = PlaceEntityAnnotation(entity: b.firstItem.entity, coordinate: b.firstItem.coordinate)
+                        desiredByKey[ann.diffKey] = ann
                     } else {
                         let centerMP = MKMapPoint(x: b.sumX / Double(b.count), y: b.sumY / Double(b.count))
                         let tint = b.bestMarkedEntity?.displayTint ?? UIColor.systemGray
@@ -1016,31 +1164,52 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                             width: max(500, b.maxX - b.minX),
                             height: max(500, b.maxY - b.minY)
                         )
-                        newAnnotations.append(
-                            GridClusterAnnotation(
-                                coordinate: centerMP.coordinate,
-                                count: b.count,
-                                topEntity: b.topEntity,
-                                dominantTint: tint,
-                                boundingRect: rect
-                            )
+                        let cluster = GridClusterAnnotation(
+                            cellKey: b.cellKey,
+                            coordinate: centerMP.coordinate,
+                            count: b.count,
+                            topEntity: b.topEntity,
+                            dominantTint: tint,
+                            boundingRect: rect
                         )
+                        desiredByKey[cluster.diffKey] = cluster
                     }
                 }
             }
 
-            let old = mapView.annotations.filter { !($0 is MKUserLocation) }
-            if !old.isEmpty {
-                mapView.removeAnnotations(old)
+            // 增量 Diff：已存在的同 diffKey 标注原地不动，仅移除离开视野的、添加新进入视野的
+            var existingKeys = Set<String>()
+            var toRemove: [MKAnnotation] = []
+            for ann in mapView.annotations {
+                if ann is MKUserLocation { continue }
+                if let diffable = ann as? DiffablePlaceAnnotation {
+                    if desiredByKey[diffable.diffKey] != nil {
+                        existingKeys.insert(diffable.diffKey)
+                    } else {
+                        toRemove.append(ann)
+                    }
+                } else {
+                    toRemove.append(ann)
+                }
             }
-            if !newAnnotations.isEmpty {
-                mapView.addAnnotations(newAnnotations)
+
+            var toAdd: [MKAnnotation] = []
+            for (k, ann) in desiredByKey where !existingKeys.contains(k) {
+                toAdd.append(ann)
+            }
+
+            if !toRemove.isEmpty {
+                mapView.removeAnnotations(toRemove)
+            }
+            if !toAdd.isEmpty {
+                mapView.addAnnotations(toAdd)
             }
         }
 
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
             if mapView.bounds.width > 10 && mapView.bounds.height > 10 {
                 reclusterVisible(on: mapView)
+                updateVisibleTracks(on: mapView)
                 onRegionChanged?(mapView.region)
             }
         }
@@ -1048,7 +1217,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             if let multi = overlay as? MKMultiPolyline {
                 let r = MKMultiPolylineRenderer(multiPolyline: multi)
-                r.strokeColor = UIColor.systemOrange.withAlphaComponent(0.45)
+                r.strokeColor = UIColor.systemOrange.withAlphaComponent(0.55)
                 r.lineWidth = 2.2
                 r.lineCap = .round
                 r.lineJoin = .round

@@ -1499,13 +1499,7 @@ private struct TimelineStayRow: View {
                                 Image(systemName: "eye.slash.fill").font(.caption2).foregroundColor(.secondary)
                             }
                             Spacer(minLength: 6)
-                            if isHere {
-                                HStack(spacing: 5) {
-                                    PulsingDot(color: tint)
-                                    Text("现在").font(.caption.weight(.semibold))
-                                }
-                                .foregroundColor(tint)
-                            } else if stay.tagState != .pending {
+                            if !isHere && stay.tagState != .pending {
                                 Text(Formatters.duration(stay.duration))
                                     .font(.footnote)
                                     .foregroundColor(.secondary)
@@ -1719,7 +1713,7 @@ private struct MiniRouteSketchView: View {
     }
 }
 
-/// 纯 CoreAnimation 驱动的当前停留呼吸光环（零 SwiftUI 动画事务、永不导致 iOS 16 顶部导航栏漂移、零 CPU 占用）
+/// 纯 CoreAnimation 驱动的当前停留双重呼吸光晕（零 SwiftUI 动画事务、零 CPU 占用）
 private struct TimelineNowRing: UIViewRepresentable {
     let color: Color
 
@@ -1734,14 +1728,16 @@ private struct TimelineNowRing: UIViewRepresentable {
     }
 
     final class GlowView: UIView {
-        private let glowLayer = CALayer()
+        private let haloLayer = CALayer()
+        private let rippleLayer = CALayer()
 
         override init(frame: CGRect) {
             super.init(frame: frame)
             backgroundColor = .clear
             isUserInteractionEnabled = false
             clipsToBounds = false
-            layer.addSublayer(glowLayer)
+            layer.addSublayer(rippleLayer)
+            layer.addSublayer(haloLayer)
         }
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -1749,18 +1745,23 @@ private struct TimelineNowRing: UIViewRepresentable {
         override var intrinsicContentSize: CGSize { CGSize(width: 44, height: 44) }
 
         func applyColor(_ uiColor: UIColor) {
-            glowLayer.backgroundColor = uiColor.withAlphaComponent(0.28).cgColor
-            glowLayer.shadowColor = uiColor.cgColor
-            glowLayer.shadowOpacity = 0.45
-            glowLayer.shadowRadius = 6
-            glowLayer.shadowOffset = .zero
+            haloLayer.backgroundColor = uiColor.withAlphaComponent(0.32).cgColor
+            haloLayer.shadowColor = uiColor.cgColor
+            haloLayer.shadowOpacity = 0.55
+            haloLayer.shadowRadius = 7
+            haloLayer.shadowOffset = .zero
+
+            rippleLayer.backgroundColor = uiColor.withAlphaComponent(0.38).cgColor
         }
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            let side: CGFloat = 34
-            glowLayer.frame = CGRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2, width: side, height: side)
-            glowLayer.cornerRadius = side / 2
+            let side: CGFloat = 32
+            let rect = CGRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2, width: side, height: side)
+            haloLayer.frame = rect
+            haloLayer.cornerRadius = side / 2
+            rippleLayer.frame = rect
+            rippleLayer.cornerRadius = side / 2
             startPulseIfNeeded()
         }
 
@@ -1769,32 +1770,54 @@ private struct TimelineNowRing: UIViewRepresentable {
             if window != nil {
                 startPulseIfNeeded()
             } else {
-                glowLayer.removeAnimation(forKey: "wt16.nowRing")
+                haloLayer.removeAnimation(forKey: "wt16.nowHalo")
+                rippleLayer.removeAnimation(forKey: "wt16.nowRipple")
             }
         }
 
         private func startPulseIfNeeded() {
             guard !UIAccessibility.isReduceMotionEnabled else {
-                glowLayer.removeAnimation(forKey: "wt16.nowRing")
+                haloLayer.removeAnimation(forKey: "wt16.nowHalo")
+                rippleLayer.removeAnimation(forKey: "wt16.nowRipple")
+                rippleLayer.opacity = 0
                 return
             }
-            guard window != nil, glowLayer.animation(forKey: "wt16.nowRing") == nil else { return }
-            let scale = CABasicAnimation(keyPath: "transform.scale")
-            scale.fromValue = 0.92
-            scale.toValue = 1.22
+            guard window != nil else { return }
+            if haloLayer.animation(forKey: "wt16.nowHalo") == nil {
+                let scale = CABasicAnimation(keyPath: "transform.scale")
+                scale.fromValue = 0.94
+                scale.toValue = 1.24
 
-            let opacity = CABasicAnimation(keyPath: "opacity")
-            opacity.fromValue = 0.55
-            opacity.toValue = 1.0
+                let opacity = CABasicAnimation(keyPath: "opacity")
+                opacity.fromValue = 0.35
+                opacity.toValue = 0.95
 
-            let group = CAAnimationGroup()
-            group.animations = [scale, opacity]
-            group.duration = 1.4
-            group.autoreverses = true
-            group.repeatCount = .infinity
-            group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            group.isRemovedOnCompletion = false
-            glowLayer.add(group, forKey: "wt16.nowRing")
+                let group = CAAnimationGroup()
+                group.animations = [scale, opacity]
+                group.duration = 1.5
+                group.autoreverses = true
+                group.repeatCount = .infinity
+                group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                group.isRemovedOnCompletion = false
+                haloLayer.add(group, forKey: "wt16.nowHalo")
+            }
+            if rippleLayer.animation(forKey: "wt16.nowRipple") == nil {
+                let scale = CABasicAnimation(keyPath: "transform.scale")
+                scale.fromValue = 0.95
+                scale.toValue = 1.68
+
+                let opacity = CABasicAnimation(keyPath: "opacity")
+                opacity.fromValue = 0.58
+                opacity.toValue = 0.0
+
+                let group = CAAnimationGroup()
+                group.animations = [scale, opacity]
+                group.duration = 1.8
+                group.repeatCount = .infinity
+                group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                group.isRemovedOnCompletion = false
+                rippleLayer.add(group, forKey: "wt16.nowRipple")
+            }
         }
     }
 }

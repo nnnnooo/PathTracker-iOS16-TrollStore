@@ -67,6 +67,7 @@ struct FullScreenDayMapView: View {
     @State private var isFollowingUser = false
     @State private var isFollowingReplay = false
     @State private var replayFollowToken = 0
+    @State private var showSpeedPicker = false
     @State private var dragMode = false
     @State private var isDragging = false
     @State private var isOverCancel = false
@@ -359,35 +360,29 @@ struct FullScreenDayMapView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(isFollowingReplay ? "停止跟随回放" : "跟随回放进度")
 
-            Menu {
-                ForEach(RouteReplay.speedChoices, id: \.self) { choice in
-                    Button {
-                        Haptics.selection()
-                        replay.setSpeed(choice)
-                    } label: {
-                        if abs(replay.speed - choice) < 0.01 {
-                            Label(RouteReplay.label(for: choice), systemImage: "checkmark")
-                        } else {
-                            Text(RouteReplay.label(for: choice))
-                        }
-                    }
+            Button {
+                Haptics.selection()
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
+                    showSpeedPicker.toggle()
                 }
             } label: {
                 HStack(spacing: 2) {
                     Text(replay.speedLabel)
                         .font(.caption.weight(.bold).monospacedDigit())
-                    Image(systemName: "chevron.up.chevron.down")
+                    Image(systemName: showSpeedPicker ? "chevron.down" : "chevron.up")
                         .font(.system(size: 8, weight: .bold))
                 }
-                .foregroundColor(.primary)
+                .foregroundColor(showSpeedPicker ? .white : .primary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
-                .background(Color(.tertiarySystemFill), in: Capsule())
+                .background(showSpeedPicker ? Color.accentColor : Color(.tertiarySystemFill), in: Capsule())
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("选择回放倍速")
 
             Button {
                 Haptics.selection()
+                showSpeedPicker = false
                 isFollowingReplay = false
                 replay.stop()
             } label: {
@@ -401,6 +396,36 @@ struct FullScreenDayMapView: View {
         .padding(.vertical, 7)
         .background(.ultraThinMaterial, in: Capsule())
         .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 3)
+        .overlay(alignment: .topTrailing) {
+            if showSpeedPicker {
+                HStack(spacing: 4) {
+                    ForEach(RouteReplay.speedChoices, id: \.self) { choice in
+                        let selected = abs(replay.speed - choice) < 0.01
+                        Button {
+                            Haptics.selection()
+                            replay.setSpeed(choice)
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                showSpeedPicker = false
+                            }
+                        } label: {
+                            Text(RouteReplay.label(for: choice))
+                                .font(.caption.weight(selected ? .bold : .semibold).monospacedDigit())
+                                .foregroundColor(selected ? .white : .primary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(selected ? Color.accentColor : Color.clear, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(4)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.7))
+                .shadow(color: Color.black.opacity(0.14), radius: 8, y: 3)
+                .offset(y: -44)
+                .transition(.scale(scale: 0.9, anchor: .bottomTrailing).combined(with: .opacity))
+            }
+        }
     }
 
     private var mapLayer: some View {
