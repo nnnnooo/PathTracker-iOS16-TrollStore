@@ -67,23 +67,29 @@ final class LocationEngine: ObservableObject {
         }
     }
 
+    static weak var shared: LocationEngine?
+
     enum Precision: String, CaseIterable, Identifiable {
-        case battery, balanced, precise
+        case stayOnly, battery, balanced, precise, continuous
         var id: String { rawValue }
 
         var title: String {
             switch self {
+            case .stayOnly: return "仅停留"
             case .battery: return "省电"
             case .balanced: return "均衡"
             case .precise: return "精细"
+            case .continuous: return "持续"
             }
         }
 
         var subtitle: String {
             switch self {
-            case .battery: return "仅用系统到访与显著位置变化，不常驻 GPS，全天几乎不耗电"
+            case .stayOnly: return "零 GPS 轨迹点，仅靠系统到访与围栏记录停留，事后反查协处理器生成交通段，最省电且时间线最清爽（对齐 Rond）"
+            case .battery: return "静止时零 GPS 围栏休眠；移动时以百米级低功耗粗采点（150m 过滤），兼顾低耗电与大致轨迹轮廓"
             case .balanced: return "移动时自适应精度（巡航自动降为百米级），静止 4 分钟或系统暂停即关 GPS 切 150 米围栏"
             case .precise: return "5 米高精度连续定位，路线最贴合街道，静止 8 分钟后休眠，适合徒步与骑行"
+            case .continuous: return "类似世界迷雾，5 米高精度全天候连续定位且永不休眠，适合自驾插电或全程不漏街记录（耗电较高）"
             }
         }
     }
@@ -102,12 +108,32 @@ final class LocationEngine: ObservableObject {
     @Published private(set) var isMonitoringSignificant = false
     @Published private(set) var isMonitoringVisits = false
     @Published private(set) var isShortRangePatrol = false
+    @Published private(set) var isLockedByShortcut: Bool = false
+    @Published private(set) var isCharging: Bool = false
+
+    /// 防漂移与静默保护配置（传感器防漂移 / 夜间静默时段 / 充电锁定停留 / 锁定超时提醒）
+    @Published var antiDriftConfig: AntiDriftConfig {
+        didSet {
+            antiDriftConfig.save()
+            if isLockedByShortcut {
+                if antiDriftConfig.enableLockReminder {
+                    scheduleLockReminderNotification()
+                } else {
+                    cancelLockReminderNotification()
+                }
+            }
+        }
+    }
 
     @Published var isEnabled: Bool {
         didSet {
             UserDefaults.standard.set(isEnabled, forKey: Keys.enabled)
             guard activeTripID == nil else { return }
-            isEnabled ? start() : stop()
+            if isEnabled {
+                if !isLockedByShortcut { start() }
+            } else {
+                stop()
+            }
         }
     }
 
@@ -147,8 +173,7 @@ final class LocationEngine: ObservableObject {
                     stopShortRangePatrol()
                 }
             } else if isUpdatingGPS {
-                let highPrecision = (activeTripID != nil || precision == .precise)
-                manager.pausesLocationUpdatesAutomatically = !(highPrecision || shortRangeWakeEnabled)
+                manager.pausesLocationUpdatesAutomatically = !(isHighPrecisionMode || shortRangeWakeEnabled)
             }
         }
     }
@@ -157,7 +182,7 @@ final class LocationEngine: ObservableObject {
         if defaultFenceRadius >= 30 {
             return min(500, max(30, defaultFenceRadius))
         }
-        return (precision == .precise) ? 80 : Tuning.fenceRadius
+        return (precision == .precise || precision == .continuous) ? 80 : Tuning.fenceRadius
     }
 
     func effectiveFenceRadius(for location: CLLocation) -> CLLocationDistance {
@@ -176,7 +201,10 @@ final class LocationEngine: ObservableObject {
 
     var isPaused: Bool { pausedUntil.map { $0 > Date() } ?? false }
     var isPausedIndefinitely: Bool { pausedUntil == .distantFuture }
-    var isRecording: Bool { (isEnabled && !isPaused) || activeTripID != nil }
+    var isRecording: Bool { ((isEnabled && !isPaused && !isLockedByShortcut) || activeTripID != nil) }
+    var isStayOnlyMode: Bool { activeTripID == nil && precision == .stayOnly }
+    var isChargingLockedNow: Bool { antiDriftConfig.enableChargingLock && isCharging && openStay != nil }
+    var isNightSilencedNow: Bool { antiDriftConfig.isInNightSilenceWindow() && openStay != nil }
     /// 当前是否处于低功耗休眠/围栏守候态（连续 GPS 已关闭）
     var isSleeping: Bool { isRecording && activeTripID == nil && (isSettled || !usesContinuousGPS) }
     var hasAlwaysPermission: Bool { authorization == .authorizedAlways }
@@ -191,14 +219,16 @@ final class LocationEngine: ObservableObject {
     var pausesAutomaticallyEnabled: Bool { manager.pausesLocationUpdatesAutomatically }
 
     var currentAccuracyLabel: String {
+        if isLockedByShortcut { return "已锁定（零耗电）" }
         if isShortRangePatrol { return "100 米级（短距防漏巡检）" }
-        guard isUpdatingGPS else { return "已关闭（省电）" }
+        guard isUpdatingGPS else { return isStayOnlyMode ? "已关闭（仅停留）" : "已关闭（省电）" }
         switch manager.desiredAccuracy {
         case kCLLocationAccuracyBest, kCLLocationAccuracyBestForNavigation:
             return "最佳精度 (Best)"
         case kCLLocationAccuracyNearestTenMeters:
             return "10 米级"
         case kCLLocationAccuracyHundredMeters:
+            if precision == .battery && activeTripID == nil { return "100 米级（省电轨迹）" }
             return isAdaptiveCruise ? "100 米级（巡航省电）" : "100 米级"
         default:
             return "\(Int(manager.desiredAccuracy)) 米"
@@ -213,6 +243,7 @@ final class LocationEngine: ObservableObject {
     private let store: DataStore
     private let tagger: PlaceTagger
     private let classifier = MotionClassifier()
+    private let driftGuard = AntiDriftGuard()
     private let manager = CLLocationManager()
     private let delegate = LocationDelegate()
 
@@ -221,21 +252,57 @@ final class LocationEngine: ObservableObject {
     private var lastSignificantMoveAt: Date?
     private var lastWakeAt: Date?
     private var lastFenceRadius: CLLocationDistance?
+    /// 省电模式下后台围栏触发单次定位的冷却时间戳，避免室内漂移连续拉起定位耗电
+    private var lastBackgroundSingleLocationAt: Date = .distantPast
+    /// 省电模式下收到活跃围栏进入回调后的待复核记录（防止 Wi-Fi/基站漂移隔夜误建公司停留）
+    private var pendingRuleEntry: (ruleID: UUID, enteredAt: Date, retriesLeft: Int)?
+    private var ruleEntryRetryTask: Task<Void, Never>?
+    /// 省电模式下用户手动触发单次位置复核的时间戳（60 秒内返回的精准静止点可直接建/切停留）
+    private var pendingManualCoarseCheckAt: Date?
+    /// 仅在省电模式刚启动且无 openStay 时为 true，避免移动途中每次关闭停留后又把下一个粗定位误建成停留
+    private var needsInitialCoarseStay = false
     private var cruiseFastSamples = 0
     private var rejectedJumps = 0
     private var dwellTask: Task<Void, Never>?
     private var resumeTask: Task<Void, Never>?
     private var settleTask: Task<Void, Never>?
     private var idleGuardTask: Task<Void, Never>?
+    private var startingTimeoutTask: Task<Void, Never>?
+    private var watchTask: Task<Void, Never>?
+    private var lastFixAt: Date?
 
     private var diagnostics: LocationDiagnostics
     private var gpsSessionStartedAt: Date?
     private var gpsSessionModeKey: String?
     private var settledSessionStartedAt: Date?
     private var lastDiagnosticsPersistAt: Date = .distantPast
+    private var lastLocationPublishAt: Date = .distantPast
+
+    /// 避免静止期每秒无意义发布相同坐标或相同 activity，导致跨 Tab SwiftUI 视图树重绘掉帧
+    private func publishLocationIfNeeded(_ location: CLLocation, force: Bool = false) {
+        let now = Date()
+        if !force, let prev = currentLocation {
+            let moved = location.distance(from: prev)
+            let accDelta = abs(location.horizontalAccuracy - prev.horizontalAccuracy)
+            if moved < 2.0 && accDelta < 5.0 && now.timeIntervalSince(lastLocationPublishAt) < 2.5 {
+                return
+            }
+        }
+        lastLocationPublishAt = now
+        currentLocation = location
+    }
+
+    private func setActivityIfChanged(_ next: Activity) {
+        if activity != next {
+            activity = next
+        }
+    }
 
     private static let fenceID = "waytrace16.stay.fence"
     private static let placeFencePrefix = "waytrace16.place."
+    private static let lockReminderNotificationID = "wt16.antidrift.lockReminder"
+    static let lockReminderCategoryID = "WT16_LOCK_REMINDER"
+    static let lockReminderResumeActionID = "WT16_RESUME_TRACKING"
 
     private enum Keys {
         static let enabled = "wt16.tracking.enabled"
@@ -249,9 +316,9 @@ final class LocationEngine: ObservableObject {
     }
 
     private enum Tuning {
-        static let maxAccuracy: CLLocationAccuracy = 65
-        static let maxAdaptiveAccuracy: CLLocationAccuracy = 120
-        static let coarseAccuracy: CLLocationAccuracy = 300
+        static let maxAccuracy: CLLocationAccuracy = 100
+        static let maxAdaptiveAccuracy: CLLocationAccuracy = 200
+        static let coarseAccuracy: CLLocationAccuracy = 1500
         static let coarseMinStepDistance: CLLocationDistance = 80
         static let balancedMinStepDistance: CLLocationDistance = 15
         static let preciseMinStepDistance: CLLocationDistance = 5
@@ -262,12 +329,13 @@ final class LocationEngine: ObservableObject {
         static let chunkMaxPoints = 400
         static let chunkMaxDuration: TimeInterval = 20 * 60
         static let gapBreak: TimeInterval = 10 * 60
-        static let maxGroundSpeed: CLLocationSpeed = 75
+        static let coarseGapBreak: TimeInterval = 35 * 60
+        static let maxGroundSpeed: CLLocationSpeed = 105
         static let balancedSettleAfter: TimeInterval = 4 * 60
         static let preciseSettleAfter: TimeInterval = 8 * 60
         static let fenceRadius: CLLocationDistance = 150
-        static let flightDistance: CLLocationDistance = 150_000
-        static let flightSpeed: CLLocationSpeed = 50
+        static let flightDistance: CLLocationDistance = 200_000
+        static let flightSpeed: CLLocationSpeed = 105
         static let cruiseSpeed: CLLocationSpeed = 230
         static let groundTime: TimeInterval = 40 * 60
         static let gapDistance: CLLocationDistance = 1_000
@@ -280,6 +348,8 @@ final class LocationEngine: ObservableObject {
         self.tagger = tagger
         self.authorization = manager.authorizationStatus
         self.isPreciseLocation = manager.accuracyAuthorization == .fullAccuracy
+        self.antiDriftConfig = AntiDriftConfig.load()
+        self.isLockedByShortcut = UserDefaults.standard.bool(forKey: AntiDriftConfig.shortcutLockKey)
         self.isEnabled = UserDefaults.standard.bool(forKey: Keys.enabled)
         self.activeTripID = UserDefaults.standard.string(forKey: Keys.activeTripID).flatMap(UUID.init)
         self.precision = Precision(rawValue: UserDefaults.standard.string(forKey: Keys.precision) ?? "") ?? .balanced
@@ -288,8 +358,17 @@ final class LocationEngine: ObservableObject {
         let paused = UserDefaults.standard.object(forKey: Keys.pausedUntil) as? Date
         self.pausedUntil = paused.flatMap { $0 > Date() ? $0 : nil }
         self.diagnostics = Self.loadDiagnostics()
+        LocationEngine.shared = self
 
         UIDevice.current.isBatteryMonitoringEnabled = true
+        self.isCharging = AntiDriftGuard.isDeviceCharging()
+        NotificationCenter.default.addObserver(
+            forName: UIDevice.batteryStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.handleBatteryStateChanged() }
+        }
 
         manager.delegate = delegate
         manager.allowsBackgroundLocationUpdates = true
@@ -300,42 +379,71 @@ final class LocationEngine: ObservableObject {
             Task { @MainActor in self?.authorizationChanged(m) }
         }
         delegate.onLocations = { [weak self] locations in
-            Task { @MainActor in self?.handleLocations(locations) }
+            Task { @MainActor in
+                guard let self else { return }
+                #if DEBUG
+                if self.debugJoystickActive { return }
+                #endif
+                self.handleLocations(locations)
+            }
         }
         delegate.onVisit = { [weak self] visit in
-            Task { @MainActor in self?.handleVisit(visit) }
+            Task { @MainActor in
+                guard let self else { return }
+                #if DEBUG
+                if self.debugJoystickActive { return }
+                #endif
+                self.handleVisit(visit)
+            }
         }
         delegate.onEnterRegion = { [weak self] region in
             Task { @MainActor in
+                guard let self else { return }
+                #if DEBUG
+                if self.debugJoystickActive { return }
+                #endif
                 if region.identifier.hasPrefix(Self.placeFencePrefix) {
                     let idStr = String(region.identifier.dropFirst(Self.placeFencePrefix.count))
-                    if let id = UUID(uuidString: idStr) { self?.enteredPlaceRuleFence(id: id) }
+                    if let id = UUID(uuidString: idStr) { self.enteredPlaceRuleFence(id: id) }
                 }
             }
         }
         delegate.onExitRegion = { [weak self] region in
             Task { @MainActor in
+                guard let self else { return }
+                #if DEBUG
+                if self.debugJoystickActive { return }
+                #endif
                 if region.identifier == Self.fenceID {
-                    self?.leftFence()
+                    self.leftFence()
                 } else if region.identifier.hasPrefix(Self.placeFencePrefix) {
                     let idStr = String(region.identifier.dropFirst(Self.placeFencePrefix.count))
-                    if let id = UUID(uuidString: idStr) { self?.exitedPlaceRuleFence(id: id) }
+                    if let id = UUID(uuidString: idStr) { self.exitedPlaceRuleFence(id: id) }
                 }
             }
         }
         delegate.onPauseUpdates = { [weak self] in
-            Task { @MainActor in self?.handleSystemPause() }
+            Task { @MainActor in
+                guard let self else { return }
+                #if DEBUG
+                if self.debugJoystickActive { return }
+                #endif
+                self.handleSystemPause()
+            }
         }
 
         if isPaused { schedulePauseEnd() }
         pendingPoints = PendingTrackStore.load()
         restoreOpenStay()
         validateActiveTrip()
+        #if DEBUG
+        restorePersistedDebugJoystickStateIfNeeded()
+        #endif
 
         if isRecording {
             // 修复重启/冷启动后已有未关闭停留时直接白烧 GPS 的问题：
-            // 若当前已有超过休眠阈值的 openStay 且非手动记录，直接进入地理围栏休眠态。
-            if let stay = openStay, activeTripID == nil, usesContinuousGPS,
+            // 若当前已有超过休眠阈值的 openStay 且允许休眠，直接进入地理围栏休眠态。
+            if let stay = openStay, allowsSettleSleep,
                Date().timeIntervalSince(stay.arrival) >= currentSettleDelay {
                 resumeIntoSettledFence(for: stay)
             } else {
@@ -344,6 +452,65 @@ final class LocationEngine: ObservableObject {
         } else {
             releaseAllMonitoring()
         }
+        refreshWatch()
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.willTerminate() }
+        }
+        #if DEBUG
+        if debugJoystickActive {
+            suppressHardwareLocationManager()
+            startDebugJoystickLoop()
+        }
+        #endif
+    }
+
+    /// Schedules or disarms the background recording interruption watchdog.
+    func refreshWatch() {
+        let watching = RecordingWatch.isOn && isRecording && isUpdatingGPS && !isSettled && hasAlwaysPermission
+        RecordingWatch.remindOfPause(isPausedIndefinitely && activeTripID == nil)
+        guard watching else {
+            if watchTask != nil {
+                recordDiagnosticEvent(kind: "中断守卫", detail: "已关闭中断提醒守卫")
+            }
+            watchTask?.cancel()
+            watchTask = nil
+            RecordingWatch.disarm()
+            return
+        }
+        guard watchTask == nil else { return }
+        recordDiagnosticEvent(kind: "中断守卫", detail: "已开启后台记录中断提醒（15 分钟无定位自动提醒）")
+        RecordingWatch.clearDelivered()
+        watchTask = Task { [weak self] in
+            while !Task.isCancelled {
+                RecordingWatch.arm()
+                try? await Task.sleep(nanoseconds: UInt64(RecordingWatch.beat * 1_000_000_000))
+                guard self != nil else { return }
+            }
+        }
+    }
+
+    private func willTerminate() {
+        guard RecordingWatch.isOn, isRecording else { return }
+        recordDiagnosticEvent(kind: "应用终止", detail: "记录进行中被关闭，3 秒后发送中断提醒")
+        persistDiagnostics(force: true)
+        RecordingWatch.arm(after: 3)
+    }
+
+    /// Current physical memory footprint in MB (the metric iOS jetsam uses in background).
+    static func currentMemoryMB() -> Int? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+        return Int(info.phys_footprint / 1_048_576)
     }
 
     // MARK: - Diagnostics API
@@ -351,6 +518,12 @@ final class LocationEngine: ObservableObject {
     func diagnosticsSnapshot() -> LocationDiagnostics {
         commitRunningDurations()
         persistDiagnostics(force: true)
+        return diagnostics
+    }
+
+    /// 轻量只读快照（不触发 UserDefaults 写盘），供 DEBUG 实时诊断卡片高频刷新使用
+    func liveDiagnosticsPreview() -> LocationDiagnostics {
+        commitRunningDurations()
         return diagnostics
     }
 
@@ -371,16 +544,31 @@ final class LocationEngine: ObservableObject {
         activeTripID != nil ? "manual" : precision.rawValue
     }
 
+    private var isHighPrecisionMode: Bool {
+        activeTripID != nil || precision == .precise || precision == .continuous
+    }
+
+    private var allowsSettleSleep: Bool {
+        activeTripID == nil && usesContinuousGPS && precision != .continuous
+    }
+
     private var currentSettleDelay: TimeInterval {
-        precision == .precise ? Tuning.preciseSettleAfter : Tuning.balancedSettleAfter
+        switch precision {
+        case .precise: return Tuning.preciseSettleAfter
+        case .battery: return 3 * 60
+        default: return Tuning.balancedSettleAfter
+        }
     }
 
     private var currentMinStepDistance: CLLocationDistance {
-        (activeTripID != nil || precision == .precise) ? Tuning.preciseMinStepDistance : Tuning.balancedMinStepDistance
+        if isHighPrecisionMode { return Tuning.preciseMinStepDistance }
+        if precision == .battery && activeTripID == nil { return Tuning.coarseMinStepDistance }
+        return Tuning.balancedMinStepDistance
     }
 
     private var currentMaxAccuracy: CLLocationAccuracy {
-        isAdaptiveCruise ? Tuning.maxAdaptiveAccuracy : Tuning.maxAccuracy
+        if precision == .battery && activeTripID == nil { return 250 }
+        return isAdaptiveCruise ? Tuning.maxAdaptiveAccuracy : Tuning.maxAccuracy
     }
 
     private static func loadDiagnostics() -> LocationDiagnostics {
@@ -447,8 +635,8 @@ final class LocationEngine: ObservableObject {
             batteryPercent: currentBatteryPercent()
         )
         diagnostics.recentEvents.insert(event, at: 0)
-        if diagnostics.recentEvents.count > 40 {
-            diagnostics.recentEvents.removeLast(diagnostics.recentEvents.count - 40)
+        if diagnostics.recentEvents.count > 200 {
+            diagnostics.recentEvents.removeLast(diagnostics.recentEvents.count - 200)
         }
         persistDiagnostics(force: false)
     }
@@ -523,11 +711,21 @@ final class LocationEngine: ObservableObject {
         isPreciseLocation = manager.accuracyAuthorization == .fullAccuracy
         // “始终”权限下关闭后台定位蓝条/灵动岛图标；仅“使用期间”时系统要求显示指示器才能后台持续定位
         manager.showsBackgroundLocationIndicator = !hasAlwaysPermission
-        if isRecording, hasAnyPermission, !isUpdatingGPS, !isSettled { start() }
+        // 省电模式下 isUpdatingGPS 和 isSettled 均为 false，若已在监听则不重复调用 start() 重置围栏与消耗后台电量
+        let alreadyMonitoringBattery = !usesContinuousGPS && isMonitoringSignificant && isMonitoringVisits
+        if isRecording, hasAnyPermission, !isUpdatingGPS, !isSettled, !alreadyMonitoringBattery { start() }
         if !hasAnyPermission { activity = .unavailable }
     }
 
-    private var usesContinuousGPS: Bool { activeTripID != nil || precision != .battery }
+    private var usesContinuousGPS: Bool { activeTripID != nil || precision != .stayOnly }
+
+    private var isHardwareGPSBlocked: Bool {
+        #if DEBUG
+        return debugJoystickActive
+        #else
+        return false
+        #endif
+    }
 
     private func resumeIntoSettledFence(for stay: Stay) {
         guard hasAnyPermission else {
@@ -537,7 +735,9 @@ final class LocationEngine: ObservableObject {
         commitRunningDurations()
         manager.allowsBackgroundLocationUpdates = true
         manager.showsBackgroundLocationIndicator = !hasAlwaysPermission
-        manager.startMonitoringSignificantLocationChanges()
+        if !isHardwareGPSBlocked {
+            manager.startMonitoringSignificantLocationChanges()
+        }
         isMonitoringSignificant = true
         stopContinuousGPS()
         isSettled = true
@@ -545,7 +745,9 @@ final class LocationEngine: ObservableObject {
         activity = .stationary
         setStayFence(around: stay.coordinate)
         syncPlaceRuleFences()
-        manager.startMonitoringVisits()
+        if !isHardwareGPSBlocked {
+            manager.startMonitoringVisits()
+        }
         isMonitoringVisits = true
         let fenceR = Int(effectiveFenceRadius(for: stay.location).rounded())
         if shortRangeWakeEnabled && usesContinuousGPS {
@@ -564,24 +766,77 @@ final class LocationEngine: ObservableObject {
         }
     }
 
+    private func requestSingleLocation(accuracy: CLLocationAccuracy = kCLLocationAccuracyNearestTenMeters, isManual: Bool = false) {
+        #if DEBUG
+        if debugJoystickActive {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard let self, self.debugJoystickActive else { return }
+                if let loc = self.makeDebugJoystickLocation() {
+                    self.handleLocations([loc])
+                }
+            }
+            return
+        }
+        #endif
+        // 省电模式后台自动触发时增加 60 秒冷却防抖，防止 60m 小围栏抖动反复唤醒搜星耗电
+        if !isManual && !usesContinuousGPS {
+            let now = Date()
+            guard now.timeIntervalSince(lastBackgroundSingleLocationAt) >= 60 else { return }
+            lastBackgroundSingleLocationAt = now
+        }
+        manager.desiredAccuracy = accuracy
+        manager.requestLocation()
+    }
+
+    /// 当用户手动删除当前正在进行的停留时，立即同步清理内存中的 openStay 与停留围栏
+    func handleDeletedStay(id: UUID) {
+        guard openStay?.id == id else { return }
+        openStay = nil
+        clearStayFence()
+        anchor = nil
+        recordDiagnosticEvent(kind: "删除停留", detail: "已清理被删除的当前停留状态")
+    }
+
+    /// 防御性校验：若 openStay 已被外部从数据库删除，立即清零避免阻塞后续定位建点
+    private func pruneDeletedOpenStayIfNeeded() {
+        if let stay = openStay, !store.stays.contains(where: { $0.id == stay.id }) {
+            openStay = nil
+            clearStayFence()
+        }
+    }
+
     func checkOutOfFenceNow() {
         guard isRecording, hasAnyPermission else { return }
+        pruneDeletedOpenStayIfNeeded()
         if isSettled {
-            manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
-            manager.requestLocation()
+            requestSingleLocation(accuracy: kCLLocationAccuracyNearestTenMeters, isManual: true)
             recordDiagnosticEvent(kind: "位置复核", detail: "休眠期单次拉取定位，校验是否已离开围栏")
         } else if !usesContinuousGPS {
-            manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
-            manager.requestLocation()
+            pendingManualCoarseCheckAt = Date()
+            requestSingleLocation(accuracy: kCLLocationAccuracyNearestTenMeters, isManual: true)
             recordDiagnosticEvent(kind: "位置复核", detail: "省电模式手动单次拉取定位")
         } else if !isUpdatingGPS {
             start()
         }
     }
 
+    /// 供顶部信号强度徽章在省电/休眠模式下按需单次测信号（仅前台用户主动点击时触发，不增加后台耗电）
+    func probeSignalNow() {
+        guard hasAnyPermission else { return }
+        if isRecording {
+            checkOutOfFenceNow()
+        } else {
+            requestSingleLocation(accuracy: kCLLocationAccuracyNearestTenMeters, isManual: true)
+        }
+    }
+
     func reloadAfterRestore() {
         unsettle()
         stopContinuousGPS()
+        pendingRuleEntry = nil
+        ruleEntryRetryTask?.cancel()
+        ruleEntryRetryTask = nil
         anchor = nil
         lastAcceptedLocation = nil
         pendingPoints = []
@@ -603,26 +858,35 @@ final class LocationEngine: ObservableObject {
             return
         }
         unsettle()
+        defer { refreshWatch() }
         manager.allowsBackgroundLocationUpdates = true
         manager.showsBackgroundLocationIndicator = !hasAlwaysPermission
-        manager.startMonitoringSignificantLocationChanges()
+        if !isHardwareGPSBlocked {
+            manager.startMonitoringSignificantLocationChanges()
+        }
         isMonitoringSignificant = true
         syncPlaceRuleFences()
         activity = .starting
 
         guard usesContinuousGPS else {
             stopContinuousGPS()
-            manager.startMonitoringVisits()
+            if !isHardwareGPSBlocked {
+                manager.startMonitoringVisits()
+                if currentLocation == nil, let cached = manager.location {
+                    currentLocation = cached
+                }
+            }
             isMonitoringVisits = true
             if let stay = openStay {
+                needsInitialCoarseStay = false
                 setStayFence(around: stay.coordinate)
             } else {
-                // 修复 Bug：省电模式刚打开记录时，单次拉取当前位置立即记录初始停留点，无需等到移动
-                manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
-                manager.requestLocation()
+                // 仅停留模式刚打开记录时，仅做一次初始落点请求，后续完全不记录轨迹点
+                needsInitialCoarseStay = true
+                requestSingleLocation(accuracy: kCLLocationAccuracyHundredMeters)
             }
             activity = .stationary
-            recordDiagnosticEvent(kind: "省电监听", detail: "开启系统到访、活跃地点围栏与显著位置变化")
+            recordDiagnosticEvent(kind: "仅停留监听", detail: "零 GPS 采点，开启系统到访、活跃地点围栏与显著位置变化")
             return
         }
 
@@ -631,38 +895,56 @@ final class LocationEngine: ObservableObject {
         cruiseFastSamples = 0
         isAdaptiveCruise = false
 
-        let highPrecision = (activeTripID != nil || precision == .precise)
+        let highPrecision = isHighPrecisionMode
+        let isBatteryTrackMode = (activeTripID == nil && precision == .battery)
         manager.activityType = highPrecision ? .fitness : .other
-        manager.desiredAccuracy = highPrecision ? kCLLocationAccuracyBest : kCLLocationAccuracyNearestTenMeters
-        manager.distanceFilter = highPrecision ? 5 : 20
-        // 均衡模式允许系统硬件协处理器自动暂停；精细/手动/短距防漏模式保持 false 防止提前暂停。
-        let allowAutoPause = !(highPrecision || shortRangeWakeEnabled)
+        if highPrecision {
+            manager.desiredAccuracy = kCLLocationAccuracyBest
+            manager.distanceFilter = 5
+        } else if isBatteryTrackMode {
+            manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+            manager.distanceFilter = 150
+        } else {
+            manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+            manager.distanceFilter = 20
+        }
+        // 省电与均衡模式允许系统硬件协处理器自动暂停；精细/持续/手动/短距防漏模式保持 false 防止提前暂停。
+        let allowAutoPause = isBatteryTrackMode || !(highPrecision || shortRangeWakeEnabled)
         manager.pausesLocationUpdatesAutomatically = allowAutoPause
-        manager.startUpdatingLocation()
+        if !isHardwareGPSBlocked {
+            manager.startUpdatingLocation()
+        }
         markContinuousGPSStarted()
-        recordDiagnosticEvent(
-            kind: "启动 GPS",
-            detail: highPrecision ? "精细/手动模式（Best · 5m）" : "均衡模式（10m · 20m过滤 · \(allowAutoPause ? "自动暂停" : "短距防漏")）",
-            wake: true
-        )
+        let startDetail: String = {
+            if activeTripID != nil { return "手动模式（Best · 5m · 不休眠）" }
+            if precision == .continuous { return "持续模式（Best · 5m · 永不休眠）" }
+            if precision == .precise { return "精细模式（Best · 5m）" }
+            if isBatteryTrackMode { return "省电模式（100m · 150m粗采点 · 3分钟休眠）" }
+            return "均衡模式（10m · 20m过滤 · \(allowAutoPause ? "自动暂停" : "短距防漏")）"
+        }()
+        recordDiagnosticEvent(kind: "启动 GPS", detail: startDetail, wake: true)
 
-        // 修复 Bug：如果重启时已有 openStay，必须重新安排休眠计时器；否则启动静止兜底看门狗，
-        // 防止室内精度差或一直不动时精细模式 GPS 永不休眠。
-        if openStay != nil, activeTripID == nil {
-            scheduleSettle()
-        } else if activeTripID == nil {
-            scheduleIdleGuard()
+        // 仅允许休眠的模式才排期休眠或静止兜底看门狗；持续模式保持全天候连续 GPS 不休眠
+        if allowsSettleSleep {
+            if openStay != nil {
+                scheduleSettle()
+            } else {
+                scheduleIdleGuard()
+            }
         }
 
-        Task { [weak self] in
+        // [第三轮修复] 纳管 15 秒启动超时任务句柄，防止快速 stop/settle/restart 后残留任务篡改状态
+        startingTimeoutTask?.cancel()
+        startingTimeoutTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 15_000_000_000)
-            if self?.activity == .starting { self?.activity = .stationary }
+            guard let self, !Task.isCancelled else { return }
+            if self.activity == .starting { self.activity = .stationary }
         }
     }
 
     private func scheduleIdleGuard() {
         idleGuardTask?.cancel()
-        guard activeTripID == nil, usesContinuousGPS, !isSettled else { return }
+        guard allowsSettleSleep, !isSettled else { return }
         let delay = currentSettleDelay
         let startedAt = Date()
         idleGuardTask = Task { [weak self] in
@@ -672,7 +954,8 @@ final class LocationEngine: ObservableObject {
             let movedSinceStart = self.lastSignificantMoveAt.map { $0 > startedAt } ?? false
             guard !movedSinceStart else { return }
             if self.openStay == nil {
-                if let loc = self.anchor?.location ?? self.currentLocation ?? self.manager.location,
+                let fallbackManagerLoc: CLLocation? = self.isHardwareGPSBlocked ? nil : self.manager.location
+                if let loc = self.anchor?.location ?? self.currentLocation ?? fallbackManagerLoc,
                    loc.horizontalAccuracy > 0, loc.horizontalAccuracy <= 250 {
                     self.promoteAnchorIfStill(at: loc)
                 }
@@ -683,7 +966,10 @@ final class LocationEngine: ObservableObject {
             } else {
                 // 地下室等完全无定位信号场景：超时先关连续 GPS，靠显著位置/到访恢复
                 self.stopContinuousGPS()
-                self.manager.startMonitoringVisits()
+                // [第三轮修复] 校验硬件定位屏蔽标志，避免虚拟摇杆模式下意外唤醒真机 CLVisit 硬件监听
+                if !self.isHardwareGPSBlocked {
+                    self.manager.startMonitoringVisits()
+                }
                 self.isMonitoringVisits = true
                 self.activity = .stationary
                 self.recordDiagnosticEvent(kind: "无信号休眠", detail: "长时间未获取到有效定位，暂关连续 GPS")
@@ -691,17 +977,25 @@ final class LocationEngine: ObservableObject {
         }
     }
 
-    func stop() {
+    func stop(preserveCurrentStay: Bool = true) {
         unsettle()
+        needsInitialCoarseStay = false
+        pendingRuleEntry = nil
+        ruleEntryRetryTask?.cancel()
+        ruleEntryRetryTask = nil
+        pendingManualCoarseCheckAt = nil
+        startingTimeoutTask?.cancel()
+        startingTimeoutTask = nil
         idleGuardTask?.cancel()
         idleGuardTask = nil
         stopContinuousGPS()
         releaseAllMonitoring()
         flushChunk(carryOver: false)
-        if let openStay { close(openStay, at: Date()) }
+        if let openStay { close(openStay, at: Date(), preserveShortStay: preserveCurrentStay) }
         anchor = nil
         dwellTask?.cancel()
         activity = .off
+        refreshWatch()
         recordDiagnosticEvent(kind: "停止记录", detail: "已释放全部定位监听")
         persistDiagnostics(force: true)
     }
@@ -745,7 +1039,9 @@ final class LocationEngine: ObservableObject {
         manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
         manager.distanceFilter = patrolFilter
         manager.pausesLocationUpdatesAutomatically = false
-        manager.startUpdatingLocation()
+        if !isHardwareGPSBlocked {
+            manager.startUpdatingLocation()
+        }
         isShortRangePatrol = true
     }
 
@@ -771,6 +1067,11 @@ final class LocationEngine: ObservableObject {
         PendingTrackStore.save(pendingPoints)
         commitRunningDurations()
         persistDiagnostics(force: true)
+        #if DEBUG
+        if debugJoystickActive {
+            persistDebugJoystickState()
+        }
+        #endif
     }
 
     func refreshState() {
@@ -786,6 +1087,9 @@ final class LocationEngine: ObservableObject {
 
     func reloadAfterClear() {
         openStay = nil
+        pendingRuleEntry = nil
+        ruleEntryRetryTask?.cancel()
+        ruleEntryRetryTask = nil
         anchor = nil
         lastAcceptedLocation = nil
         pendingPoints = []
@@ -801,6 +1105,7 @@ final class LocationEngine: ObservableObject {
         if activeTripID == nil { stop() }
         schedulePauseEnd()
         schedulePauseEndReminder(at: target)
+        refreshWatch()
     }
 
     func resume() {
@@ -809,6 +1114,135 @@ final class LocationEngine: ObservableObject {
         pausedUntil = nil
         UserDefaults.standard.removeObject(forKey: Keys.pausedUntil)
         if isRecording { start() }
+        refreshWatch()
+    }
+
+    /// 快捷指令 / 手动一键「锁定当前停留点」：不结束 openStay，彻底释放全部定位监听（真正 0 耗电）
+    func lockCurrentStayByShortcut() {
+        isLockedByShortcut = true
+        UserDefaults.standard.set(true, forKey: AntiDriftConfig.shortcutLockKey)
+        unsettle()
+        needsInitialCoarseStay = false
+        pendingRuleEntry = nil
+        ruleEntryRetryTask?.cancel()
+        ruleEntryRetryTask = nil
+        pendingManualCoarseCheckAt = nil
+        startingTimeoutTask?.cancel()
+        startingTimeoutTask = nil
+        idleGuardTask?.cancel()
+        idleGuardTask = nil
+        dwellTask?.cancel()
+        if !isStayOnlyMode {
+            flushChunk(carryOver: false)
+        } else {
+            pendingPoints = []
+            PendingTrackStore.save([])
+        }
+        releaseAllMonitoring()
+        activity = .stationary
+        refreshWatch()
+        scheduleLockReminderNotification()
+        let placeName = openStay?.displayName ?? "当前位置"
+        recordDiagnosticEvent(kind: "快捷指令锁定", detail: "已锁定「\(placeName)」并关闭全部后台定位（零耗电）")
+        persistDiagnostics(force: true)
+    }
+
+    /// 快捷指令 / 手动一键「恢复定位记录」：解除停留锁定，无缝继续原有停留并按当前模式恢复监听
+    func resumeFromShortcutLock() {
+        let wasLocked = isLockedByShortcut
+        isLockedByShortcut = false
+        UserDefaults.standard.set(false, forKey: AntiDriftConfig.shortcutLockKey)
+        cancelLockReminderNotification()
+        let needsMonitoringRestore = isRecording && !isUpdatingGPS && !isSettled && !(isStayOnlyMode && isMonitoringVisits)
+        guard wasLocked || needsMonitoringRestore else { return }
+        recordDiagnosticEvent(kind: "快捷指令恢复", detail: "解除停留锁定，恢复\(precision.title)模式监听", wake: true)
+        if isRecording {
+            if let stay = openStay, allowsSettleSleep {
+                resumeIntoSettledFence(for: stay)
+                checkOutOfFenceNow()
+            } else {
+                start()
+            }
+        }
+        refreshWatch()
+        persistDiagnostics(force: true)
+    }
+
+    /// 锁定超时兜底本地提醒：若到了设定时间仍处于停留锁定态，推送通知提醒点击一键恢复
+    private func scheduleLockReminderNotification() {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [Self.lockReminderNotificationID])
+        center.removeDeliveredNotifications(withIdentifiers: [Self.lockReminderNotificationID])
+        guard isLockedByShortcut, antiDriftConfig.enableLockReminder else { return }
+
+        let now = Date()
+        let cal = Calendar.current
+        let clamped = ((antiDriftConfig.lockReminderMinutes % 1440) + 1440) % 1440
+        var targetComps = cal.dateComponents([.year, .month, .day], from: now)
+        targetComps.hour = clamped / 60
+        targetComps.minute = clamped % 60
+        targetComps.second = 0
+
+        var fireDate = cal.date(from: targetComps) ?? now.addingTimeInterval(8 * 3600)
+        if fireDate.timeIntervalSince(now) < 60 {
+            fireDate = cal.date(byAdding: .day, value: 1, to: fireDate) ?? fireDate.addingTimeInterval(24 * 3600)
+        }
+
+        let triggerComps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: fireDate)
+        let content = UNMutableNotificationContent()
+        content.title = "定位仍处于锁定状态"
+        let place = openStay?.displayName ?? "当前停留点"
+        content.body = "「\(place)」的夜间停留锁定尚未解除，点击此通知立即恢复定位记录。"
+        content.sound = .default
+        content.categoryIdentifier = Self.lockReminderCategoryID
+        content.userInfo = ["action": "resume_tracking"]
+
+        let trigger = UNCalendarNotificationTrigger(dateMatching: triggerComps, repeats: false)
+        center.add(UNNotificationRequest(identifier: Self.lockReminderNotificationID, content: content, trigger: trigger))
+    }
+
+    private func cancelLockReminderNotification() {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [Self.lockReminderNotificationID])
+        center.removeDeliveredNotifications(withIdentifiers: [Self.lockReminderNotificationID])
+    }
+
+    /// 后台短唤醒保活封装：防止 iOS 16 在异步查询计步器/协处理器返回前挂起进程而静默丢弃事件
+    private func runWithBackgroundTask(named name: String, operation: @escaping @MainActor () async -> Void) {
+        var taskID: UIBackgroundTaskIdentifier = .invalid
+        taskID = UIApplication.shared.beginBackgroundTask(withName: name) {
+            if taskID != .invalid {
+                UIApplication.shared.endBackgroundTask(taskID)
+                taskID = .invalid
+            }
+        }
+        Task { @MainActor in
+            defer {
+                if taskID != .invalid {
+                    UIApplication.shared.endBackgroundTask(taskID)
+                    taskID = .invalid
+                }
+            }
+            await operation()
+        }
+    }
+
+    private func handleBatteryStateChanged() {
+        let chargingNow = AntiDriftGuard.isDeviceCharging()
+        if isCharging != chargingNow {
+            isCharging = chargingNow
+        }
+        guard antiDriftConfig.enableChargingLock, isRecording, !isLockedByShortcut else { return }
+        if chargingNow {
+            if let stay = openStay {
+                recordDiagnosticEvent(kind: "充电锁定", detail: "已插电，冻结当前停留「\(stay.displayName)」防漂移")
+                if isUpdatingGPS && allowsSettleSleep && !isSettled {
+                    settle()
+                }
+            }
+        } else if openStay != nil {
+            recordDiagnosticEvent(kind: "充电解锁", detail: "已拔掉充电线，解除充电停留锁定")
+        }
     }
 
     private func schedulePauseEnd() {
@@ -834,13 +1268,13 @@ final class LocationEngine: ObservableObject {
     }
 
     private func handleSystemPause() {
-        guard isRecording, usesContinuousGPS, activeTripID == nil else { return }
+        guard isRecording, allowsSettleSleep else { return }
         ensureDiagnosticsDay()
         diagnostics.systemPauseCount += 1
         activity = .stationary
         if let loc = lastAcceptedLocation { promoteAnchorIfStill(at: loc) }
         flushChunk(carryOver: true)
-        if openStay != nil, precision == .balanced {
+        if openStay != nil, (precision == .balanced || precision == .battery) {
             let fenceR = openStay.map { Int(effectiveFenceRadius(for: $0.location).rounded()) } ?? Int(effectiveDefaultFenceRadius.rounded())
             recordDiagnosticEvent(kind: "系统暂停", detail: "硬件判定静止，立即切换 \(fenceR)m 围栏休眠")
             settle()
@@ -884,18 +1318,26 @@ final class LocationEngine: ObservableObject {
         guard isRecording else { return }
         if pausedUntil != nil, !isPaused { resume() }
 
+        let now = Date()
+        if isUpdatingGPS, !isSettled, let last = lastFixAt, now.timeIntervalSince(last) > 120 {
+            let mem = Self.currentMemoryMB().map { " · 内存 \($0)MB" } ?? ""
+            recordDiagnosticEvent(kind: "定位恢复", detail: "中断 \(Int(now.timeIntervalSince(last))) 秒后恢复定位\(mem)")
+        }
+        if isUpdatingGPS && !isSettled { lastFixAt = now }
+
         ensureDiagnosticsDay()
         diagnostics.totalLocationCallbacks += locations.count
         diagnostics.modeStats[currentModeKey, default: LocationModeUsage()].locationCallbacks += locations.count
 
         if isSettled, let stay = openStay, let last = locations.last {
-            currentLocation = last
+            publishLocationIfNeeded(last)
             let activeRadius = effectiveFenceRadius(for: stay.location)
             let dist = last.distance(from: stay.location)
-            // 过滤室内极粗基站漂移（>100m），防止短距巡检误唤醒；确认超出围栏后先关闭旧停留再唤醒，避免 1 秒内秒睡
-            if last.horizontalAccuracy > 0, last.horizontalAccuracy <= 100,
-               dist > activeRadius + min(last.horizontalAccuracy, 35) {
-                recordDiagnosticEvent(kind: "超出围栏", detail: "实测距停留点 \(Int(dist))m（阈值 \(Int(activeRadius))m），唤醒 GPS", wake: true)
+            // 常规唤醒要求精度 <= 300m 且超出围栏；若为高速/跨区显著位置变化（位移 > max(3倍围栏, 600m) 且精度 <= 1500m）也立即唤醒避免漏掉整段高速
+            let normalExit = last.horizontalAccuracy > 0 && last.horizontalAccuracy <= 300 && dist > activeRadius + min(last.horizontalAccuracy, 80)
+            let slcHighwayExit = last.horizontalAccuracy > 0 && last.horizontalAccuracy <= 1500 && dist > max(activeRadius * 3, 600)
+            if normalExit || slcHighwayExit {
+                recordDiagnosticEvent(kind: "超出围栏", detail: "实测距停留点 \(Int(dist))m（精度 \(Int(last.horizontalAccuracy))m / 阈值 \(Int(activeRadius))m），唤醒 GPS", wake: true)
                 if pendingPoints.isEmpty {
                     pendingPoints = [TrackPoint(CLLocation(coordinate: stay.coordinate, altitude: 0, horizontalAccuracy: 10,
                                                            verticalAccuracy: -1, timestamp: last.timestamp))]
@@ -903,9 +1345,13 @@ final class LocationEngine: ObservableObject {
                 lastSignificantMoveAt = last.timestamp
                 close(stay, at: last.timestamp)
                 leftFence()
+                if last.horizontalAccuracy <= 1500 {
+                    pendingPoints.append(TrackPoint(last))
+                    lastAcceptedLocation = last
+                }
             } else {
                 // 仍在围栏内休眠：保持静止态直接返回，避免穿透后因单次定位 speed == -1 被误判为移动中
-                activity = .stationary
+                setActivityIfChanged(.stationary)
             }
             persistDiagnostics(force: false)
             return
@@ -917,12 +1363,12 @@ final class LocationEngine: ObservableObject {
         }
 
         for location in locations {
-            currentLocation = location
+            publishLocationIfNeeded(location)
             if activity == .starting {
-                activity = location.speed > 0.5 ? .moving : .stationary
+                setActivityIfChanged(location.speed > 0.5 ? .moving : .stationary)
             }
             guard location.horizontalAccuracy > 0, location.horizontalAccuracy <= currentMaxAccuracy else { continue }
-            guard abs(location.timestamp.timeIntervalSinceNow) < 60 else { continue }
+            guard abs(location.timestamp.timeIntervalSince(engineNow)) < 180 else { continue }
             guard !isJump(location) else { continue }
 
             // 原地刚开启记录时：仅在精度足够高（≤50m）且处于静止/极低速时立刻建立临时停留点，
@@ -938,7 +1384,17 @@ final class LocationEngine: ObservableObject {
             }
 
             updateAdaptiveCruise(for: location)
-            activity = (location.speed >= 0 && location.speed < 0.5 && openStay != nil) ? .stationary : .moving
+            let isStationarySample: Bool
+            if location.speed >= 0 {
+                isStationarySample = location.speed < 0.8
+            } else if openStay != nil {
+                isStationarySample = true
+            } else if let ref = lastAcceptedLocation ?? anchor?.location {
+                isStationarySample = location.distance(from: ref) < 15
+            } else {
+                isStationarySample = true
+            }
+            setActivityIfChanged(isStationarySample ? .stationary : .moving)
             if !noteFlight(to: location) { bridgeGap(to: location) }
             record(location)
             detectStay(with: location)
@@ -947,34 +1403,178 @@ final class LocationEngine: ObservableObject {
     }
 
     private func handleCoarse(_ locations: [CLLocation]) {
+        pruneDeletedOpenStayIfNeeded()
         var added = 0
         for location in locations where location.horizontalAccuracy > 0 && location.horizontalAccuracy <= Tuning.coarseAccuracy {
             // 过滤冷启动时系统下发的过期缓存定位（>5分钟前），防止旧坐标把当前正在进行的停留点误关误删
-            guard abs(location.timestamp.timeIntervalSinceNow) < 5 * 60 else { continue }
+            guard abs(location.timestamp.timeIntervalSince(engineNow)) < 5 * 60 else { continue }
             currentLocation = location
             noteFlight(to: location)
             lastAcceptedLocation = nil
+            if let manualAt = pendingManualCoarseCheckAt, Date().timeIntervalSince(manualAt) > 60 {
+                pendingManualCoarseCheckAt = nil
+            }
+            let ruleTolerance = min(location.horizontalAccuracy, 20)
+            // 若正在复核省电模式活跃围栏进入事件（无论当前 openStay 是否已关闭），只要实测精度 ≤80m 且落在目标围栏容差内，直接切换/建立新停留
+            if let pending = pendingRuleEntry {
+                if Date().timeIntervalSince(pending.enteredAt) > 120 {
+                    pendingRuleEntry = nil
+                    ruleEntryRetryTask?.cancel()
+                    ruleEntryRetryTask = nil
+                } else if let rule = store.placeRules.first(where: { $0.id == pending.ruleID && $0.isActive }) {
+                    guard location.horizontalAccuracy <= 80 else { continue }
+                    let dist = location.distance(from: rule.location)
+                    if dist <= rule.radius + ruleTolerance {
+                        pendingRuleEntry = nil
+                        ruleEntryRetryTask?.cancel()
+                        ruleEntryRetryTask = nil
+                        if let existing = openStay {
+                            let existingDist = rule.location.distance(from: existing.location)
+                            let alreadySame = existingDist <= rule.radius + 15 || existing.customName == rule.name || existing.placeName == rule.name
+                            if alreadySame {
+                                activity = .stationary
+                                continue
+                            }
+                            close(existing, at: location.timestamp)
+                            clearStayFence()
+                        }
+                        needsInitialCoarseStay = false
+                        pendingManualCoarseCheckAt = nil
+                        beginStay(from: (location, location.timestamp, location.coordinate.latitude, location.coordinate.longitude, 1), matchedRule: rule)
+                        setStayFence(around: location.coordinate)
+                        activity = .stationary
+                        recordDiagnosticEvent(kind: "围栏复核", detail: "实测进入 \(rule.name)（距中心 \(Int(dist))m，精度 \(Int(location.horizontalAccuracy.rounded()))m）")
+                    } else {
+                        // 省电模式不再后台挂起 35 秒重试，直接释放让系统尽快休眠省电
+                        pendingRuleEntry = nil
+                        ruleEntryRetryTask?.cancel()
+                        ruleEntryRetryTask = nil
+                        recordDiagnosticEvent(kind: "忽略漂移", detail: "围栏 \(rule.name) 复核未通过（实测距中心 \(Int(dist))m）")
+                    }
+                    continue
+                } else {
+                    pendingRuleEntry = nil
+                    ruleEntryRetryTask?.cancel()
+                    ruleEntryRetryTask = nil
+                }
+            }
             if openStay == nil {
-                // 省电模式刚开启时也要求精度 ≤80m 才建立初始停留点，避免基站粗定位飞点
-                guard location.horizontalAccuracy <= 80 else { continue }
-                beginStay(from: (location, location.timestamp, location.coordinate.latitude, location.coordinate.longitude, 1))
-                setStayFence(around: location.coordinate)
-                recordDiagnosticEvent(kind: "初始落点", detail: "省电模式精度 \(Int(location.horizontalAccuracy.rounded()))m，已建立临时停留点")
-                continue
+                // 仅在刚开启省电模式时建立一次初始停留点，避免移动途中每次离开停留后把下一个点误建成新停留并切碎轨迹
+                if needsInitialCoarseStay {
+                    guard location.horizontalAccuracy <= 80 else { continue }
+                    needsInitialCoarseStay = false
+                    if location.speed < 0 || location.speed < 2.0 {
+                        pendingManualCoarseCheckAt = nil
+                        let matchedRule = store.activePlaceRule(containing: location, tolerance: ruleTolerance)
+                        beginStay(from: (location, location.timestamp, location.coordinate.latitude, location.coordinate.longitude, 1), matchedRule: matchedRule)
+                        setStayFence(around: location.coordinate)
+                        activity = .stationary
+                        recordDiagnosticEvent(kind: "初始落点", detail: "省电模式精度 \(Int(location.horizontalAccuracy.rounded()))m，已建立临时停留点")
+                        continue
+                    }
+                }
+                // 实测已落入某个活跃常用地点围栏内且处于低速/静止时，直接建立停留
+                if location.horizontalAccuracy <= 80, (location.speed < 0 || location.speed < 2.5),
+                   let rule = store.activePlaceRule(containing: location, tolerance: ruleTolerance) {
+                    pendingManualCoarseCheckAt = nil
+                    beginStay(from: (location, location.timestamp, location.coordinate.latitude, location.coordinate.longitude, 1), matchedRule: rule)
+                    setStayFence(around: location.coordinate)
+                    activity = .stationary
+                    recordDiagnosticEvent(kind: "进入地点", detail: "实测到达 \(rule.name)（精度 \(Int(location.horizontalAccuracy.rounded()))m）")
+                    continue
+                }
+                // 用户手动触发位置复核：若当前高精度且静止/无速度，立即建立当前位置的临时停留
+                if pendingManualCoarseCheckAt != nil, location.horizontalAccuracy <= 80, (location.speed < 0 || location.speed < 2.0) {
+                    pendingManualCoarseCheckAt = nil
+                    let matchedRule = store.activePlaceRule(containing: location, tolerance: ruleTolerance)
+                    beginStay(from: (location, location.timestamp, location.coordinate.latitude, location.coordinate.longitude, 1), matchedRule: matchedRule)
+                    setStayFence(around: location.coordinate)
+                    activity = .stationary
+                    recordDiagnosticEvent(kind: "手动定位", detail: "省电模式手动定位精度 \(Int(location.horizontalAccuracy.rounded()))m，已建立临时停留点")
+                    continue
+                }
+                // 移动途中仅当连续在 120m 范围内停留满当前模式阈值才建立停留，彻底避免每走一点就切出一段碎行程
+                if var current = anchor, location.distance(from: current.location) <= Tuning.stayRadius {
+                    current.latSum += location.coordinate.latitude
+                    current.lonSum += location.coordinate.longitude
+                    current.count += 1
+                    anchor = current
+                    if location.timestamp.timeIntervalSince(current.since) >= currentModeMinDwellDuration {
+                        beginStay(from: current)
+                        setStayFence(around: current.location.coordinate)
+                        activity = .stationary
+                        continue
+                    }
+                } else {
+                    anchor = (location, location.timestamp, location.coordinate.latitude, location.coordinate.longitude, 1)
+                }
+            } else if let stay = openStay {
+                let dist = location.distance(from: stay.location)
+                // 省电模式防室内基站/Wi-Fi夜间漂移误判离开：要求复核精度 ≤100m，且超出 max(围栏半径, 80m) + max(定位精度, 35m)
+                let threshold = max(effectiveStayRadius(for: stay.location), 80) + max(location.horizontalAccuracy, 35)
+                let confirmedLeave = (location.horizontalAccuracy <= 100 && dist > threshold) || (location.horizontalAccuracy <= 1500 && dist > max(threshold * 2, 1200))
+                if confirmedLeave && location.timestamp > stay.arrival {
+                    if isLockedByShortcut {
+                        continue
+                    }
+                    // 充电锁定时，若速度 >= 18km/h 或实测已远离停留点超过 1.5km（如车载充电/CarPlay 开车离开），自动破锁放行
+                    let chargingLocked = antiDriftConfig.enableChargingLock && AntiDriftGuard.isDeviceCharging()
+                    let clearlyDrivingAway = (location.speed >= 5.0) || (dist > max(threshold * 3, 1500))
+                    if chargingLocked && !clearlyDrivingAway {
+                        continue
+                    }
+                    close(stay, at: location.timestamp)
+                    clearStayFence()
+                    if location.horizontalAccuracy <= 80, (location.speed < 0 || location.speed < 2.5),
+                       let rule = store.activePlaceRule(containing: location, tolerance: ruleTolerance) {
+                        pendingManualCoarseCheckAt = nil
+                        needsInitialCoarseStay = false
+                        beginStay(from: (location, location.timestamp, location.coordinate.latitude, location.coordinate.longitude, 1), matchedRule: rule)
+                        setStayFence(around: location.coordinate)
+                        activity = .stationary
+                        recordDiagnosticEvent(kind: "切换地点", detail: "离开旧停留并实测到达 \(rule.name)（精度 \(Int(location.horizontalAccuracy.rounded()))m）")
+                        continue
+                    }
+                    if pendingManualCoarseCheckAt != nil, location.horizontalAccuracy <= 80, (location.speed < 0 || location.speed < 2.0) {
+                        pendingManualCoarseCheckAt = nil
+                        needsInitialCoarseStay = false
+                        let matchedRule = store.activePlaceRule(containing: location, tolerance: ruleTolerance)
+                        beginStay(from: (location, location.timestamp, location.coordinate.latitude, location.coordinate.longitude, 1), matchedRule: matchedRule)
+                        setStayFence(around: location.coordinate)
+                        activity = .stationary
+                        recordDiagnosticEvent(kind: "手动定位", detail: "仅停留模式手动定位已离开旧停留，并建立新停留（精度 \(Int(location.horizontalAccuracy.rounded()))m）")
+                        continue
+                    }
+                    anchor = (location, location.timestamp, location.coordinate.latitude, location.coordinate.longitude, 1)
+                    activity = .moving
+                } else {
+                    if location.horizontalAccuracy <= 65,
+                       store.activePlaceRule(containing: stay.location) == nil,
+                       let rule = store.activePlaceRule(containing: location, tolerance: ruleTolerance) {
+                        var snapped = syncedStay(stay)
+                        snapped.latitude = location.coordinate.latitude
+                        snapped.longitude = location.coordinate.longitude
+                        store.applyKnownName(to: &snapped, preferredRule: rule)
+                        store.upsertStay(snapped)
+                        openStay = snapped
+                        setStayFence(around: snapped.coordinate)
+                        pendingManualCoarseCheckAt = nil
+                        recordDiagnosticEvent(kind: "二次吸附", detail: "定位收敛落入 \(rule.name)，已自动归并至该活跃地点")
+                    } else if pendingManualCoarseCheckAt != nil {
+                        pendingManualCoarseCheckAt = nil
+                    }
+                    continue
+                }
             }
-            if let stay = openStay,
-               location.timestamp > stay.arrival,
-               location.distance(from: stay.location) > effectiveStayRadius(for: stay.location) + location.horizontalAccuracy {
-                close(stay, at: location.timestamp)
-                clearStayFence()
-                activity = .moving
-            }
+            // 「仅停留」模式完全不保存 GPS 轨迹点，彻底杜绝直线或三点折线；交通段将在到达新停留点时由协处理器事后反查生成
+            if isStayOnlyMode { continue }
             if let last = pendingPoints.last?.location {
                 let gap = location.timestamp.timeIntervalSince(last.timestamp)
-                // 过滤乱序旧点；若距上一个待落盘点超过 10 分钟（如隔夜残留点），先清空/切片，避免把 18:26 与次日 07:37 拼进同一段轨迹
                 if gap < 0 { continue }
-                if gap > Tuning.gapBreak {
-                    flushChunk(carryOver: false)
+                if gap > Tuning.coarseGapBreak {
+                    if pendingPoints.count >= 2 || gap > 2 * 3600 {
+                        flushChunk(carryOver: false)
+                    }
                 } else if location.distance(from: last) < Tuning.coarseMinStepDistance && gap < 5 * 60 {
                     continue
                 }
@@ -989,8 +1589,8 @@ final class LocationEngine: ObservableObject {
                 PendingTrackStore.save(pendingPoints)
             }
         }
-        if let first = pendingPoints.first, pendingPoints.count >= 2,
-           pendingPoints.count >= 6 || Date().timeIntervalSince(first.timestamp) >= 5 * 60 {
+        if !isStayOnlyMode, let first = pendingPoints.first, pendingPoints.count >= 2,
+           pendingPoints.count >= 30 || engineNow.timeIntervalSince(first.timestamp) >= Tuning.chunkMaxDuration {
             flushChunk(carryOver: true)
         }
         persistDiagnostics(force: false)
@@ -999,6 +1599,13 @@ final class LocationEngine: ObservableObject {
     private func handleVisit(_ visit: CLVisit) {
         ensureDiagnosticsDay()
         diagnostics.visitCallbackCount += 1
+        runWithBackgroundTask(named: "waytrace16.antidrift.visit") { [weak self] in
+            guard let self else { return }
+            await self.processVisitWithAntiDrift(visit)
+        }
+    }
+
+    private func processVisitWithAntiDrift(_ visit: CLVisit) async {
         if isSettled, visit.departureDate != .distantFuture {
             let visitAge = Date().timeIntervalSince(visit.departureDate)
             let visitLoc = CLLocation(latitude: visit.coordinate.latitude, longitude: visit.coordinate.longitude)
@@ -1009,8 +1616,19 @@ final class LocationEngine: ObservableObject {
                 nearOpenStay = true
             }
             if visitAge >= -60, visitAge <= 20 * 60, nearOpenStay {
+                let decision = await driftGuard.evaluateDepartureEvent(
+                    config: antiDriftConfig,
+                    isLockedByShortcut: isLockedByShortcut,
+                    hasOpenStay: openStay != nil,
+                    classifier: classifier,
+                    eventLabel: "CLVisit 离开"
+                )
+                if case .block(let kind, let reason) = decision {
+                    recordDiagnosticEvent(kind: kind, detail: reason)
+                    return
+                }
                 recordDiagnosticEvent(kind: "到访离开", detail: "CLVisit 触发离开，唤醒记录", wake: true)
-                leftFence()
+                performLeftFence()
             }
         }
         guard !usesContinuousGPS, isRecording else { return }
@@ -1018,14 +1636,38 @@ final class LocationEngine: ObservableObject {
         let location = CLLocation(latitude: visit.coordinate.latitude, longitude: visit.coordinate.longitude)
 
         if visit.departureDate == .distantFuture {
+            let refLoc = openStay?.location ?? lastClosedStay()?.location ?? currentLocation
+            let decision = await driftGuard.evaluateVisitArrival(
+                visit,
+                config: antiDriftConfig,
+                isLockedByShortcut: isLockedByShortcut,
+                referenceLocation: refLoc,
+                classifier: classifier
+            )
+            if case .block(let kind, let reason) = decision {
+                recordDiagnosticEvent(kind: kind, detail: reason)
+                return
+            }
             guard openStay == nil else { return }
             beginStay(from: (location, arrived, visit.coordinate.latitude, visit.coordinate.longitude, 1))
             setStayFence(around: visit.coordinate)
-            recordDiagnosticEvent(kind: "到访到达", detail: "CLVisit 识别新停留点")
+            activity = .stationary
+            recordDiagnosticEvent(kind: "到访到达", detail: "CLVisit 识别新停留点（精度 ±\(Int(visit.horizontalAccuracy.rounded()))m）")
             return
         }
 
         if let stay = openStay, location.distance(from: stay.location) <= 200 {
+            let decision = await driftGuard.evaluateDepartureEvent(
+                config: antiDriftConfig,
+                isLockedByShortcut: isLockedByShortcut,
+                hasOpenStay: true,
+                classifier: classifier,
+                eventLabel: "CLVisit 离开"
+            )
+            if case .block(let kind, let reason) = decision {
+                recordDiagnosticEvent(kind: kind, detail: reason)
+                return
+            }
             if visit.departureDate > stay.arrival {
                 close(stay, at: visit.departureDate)
                 clearStayFence()
@@ -1037,6 +1679,18 @@ final class LocationEngine: ObservableObject {
         guard visit.arrivalDate != .distantPast,
               visit.departureDate.timeIntervalSince(visit.arrivalDate) >= minDuration,
               !hasStay(overlapping: visit.arrivalDate, visit.departureDate) else { return }
+
+        let decision = await driftGuard.evaluateVisitArrival(
+            visit,
+            config: antiDriftConfig,
+            isLockedByShortcut: isLockedByShortcut,
+            referenceLocation: openStay?.location ?? currentLocation,
+            classifier: classifier
+        )
+        if case .block(let kind, let reason) = decision {
+            recordDiagnosticEvent(kind: kind, detail: reason)
+            return
+        }
 
         var stay = Stay(arrival: visit.arrivalDate, departure: visit.departureDate, coordinate: visit.coordinate)
         store.applyKnownName(to: &stay)
@@ -1066,6 +1720,8 @@ final class LocationEngine: ObservableObject {
     private func record(_ location: CLLocation) {
         if let last = lastAcceptedLocation ?? pendingPoints.last?.location {
             let gap = location.timestamp.timeIntervalSince(last.timestamp)
+            // 过滤乱序旧时间戳，防止落盘时生成 startDate > endDate 的异常轨迹
+            if gap < 0 { return }
             if gap > Tuning.gapBreak { flushChunk(carryOver: false) }
             let step = location.distance(from: last)
             let minStep = max(currentMinStepDistance, location.horizontalAccuracy * 0.45)
@@ -1087,11 +1743,22 @@ final class LocationEngine: ObservableObject {
     }
 
     private func flushChunk(carryOver: Bool) {
-        let points = pendingPoints
+        let rawPoints = pendingPoints
+        // 保证落盘轨迹点时间单调不减，彻底杜绝 startDate > endDate 倒挂切片
+        var points: [TrackPoint] = []
+        points.reserveCapacity(rawPoints.count)
+        for pt in rawPoints {
+            if let last = points.last, pt.timestamp < last.timestamp { continue }
+            points.append(pt)
+        }
         pendingPoints = carryOver ? Array(points.suffix(1)) : []
         if !carryOver { lastAcceptedLocation = nil }
         PendingTrackStore.save(pendingPoints)
-        guard points.count >= 2, TrackPoint.distance(of: points) > 15 else { return }
+        guard points.count >= 2,
+              let firstTS = points.first?.timestamp,
+              let lastTS = points.last?.timestamp,
+              lastTS > firstTS,
+              TrackPoint.distance(of: points) > 15 else { return }
 
         let tripID = activeTripID
         let initialMode = MotionClassifier.mode(forSpeeds: points.map(\.speed))
@@ -1100,7 +1767,7 @@ final class LocationEngine: ObservableObject {
 
         Task {
             let legs = await classifier.legs(of: points)
-            let validLegs = legs.filter { $0.points.count >= 2 }
+            let validLegs = legs.filter { $0.points.count >= 2 && ($0.points.last?.timestamp ?? .distantPast) > ($0.points.first?.timestamp ?? .distantFuture) }
             if validLegs.count > 1 {
                 store.deleteChunk(id: chunk.id)
                 for leg in validLegs {
@@ -1168,6 +1835,8 @@ final class LocationEngine: ObservableObject {
 
         let drove = from.speed > Tuning.drivingSpeed
         let known = from.timestamp
+        // Nothing accepted since GPS came on: GPS was off for a stay or relaunch, not a subway tunnel.
+        let wasAway = (lastAcceptedLocation == nil)
         let tripID = activeTripID
         flushChunk(carryOver: false)
         Task {
@@ -1182,6 +1851,8 @@ final class LocationEngine: ObservableObject {
             let mode: MovementMode
             if let said = journey?.mode, [.walking, .running, .cycling, .automotive].contains(said) {
                 mode = said
+            } else if wasAway {
+                mode = journey?.mode ?? MotionClassifier.mode(forSpeeds: [speed])
             } else if drove || speed >= 3.5 {
                 mode = .automotive
             } else if speed >= 2.2 {
@@ -1234,7 +1905,7 @@ final class LocationEngine: ObservableObject {
         current.lonSum += location.coordinate.longitude
         current.count += 1
         anchor = current
-        if location.timestamp.timeIntervalSince(current.since) >= Tuning.stayMinimumDwell {
+        if location.timestamp.timeIntervalSince(current.since) >= currentModeMinDwellDuration {
             beginStay(from: current)
         }
     }
@@ -1242,9 +1913,13 @@ final class LocationEngine: ObservableObject {
     private func setAnchor(_ location: CLLocation) {
         anchor = (location, location.timestamp, location.coordinate.latitude, location.coordinate.longitude, 1)
         dwellTask?.cancel()
+        #if DEBUG
+        if debugIsReplayingGPX { return }
+        #endif
         let since = location.timestamp
+        let targetDwell = currentModeMinDwellDuration
         dwellTask = Task { [weak self] in
-            let wait = max(1, Tuning.stayMinimumDwell - Date().timeIntervalSince(since))
+            let wait = max(1, targetDwell - Date().timeIntervalSince(since))
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
             guard let self, !Task.isCancelled, self.openStay == nil,
                   let current = self.anchor, current.since == since, self.isRecording else { return }
@@ -1262,30 +1937,85 @@ final class LocationEngine: ObservableObject {
         }
     }
 
-    private func beginStay(from anchor: (location: CLLocation, since: Date, latSum: Double, lonSum: Double, count: Int)) {
+    private func beginStay(from anchor: (location: CLLocation, since: Date, latSum: Double, lonSum: Double, count: Int), matchedRule: PlaceRule? = nil) {
         dwellTask?.cancel()
         let center = CLLocationCoordinate2D(latitude: anchor.latSum / Double(anchor.count),
                                             longitude: anchor.lonSum / Double(anchor.count))
+        let centerLoc = CLLocation(latitude: center.latitude, longitude: center.longitude)
         self.anchor = nil
         flushChunk(carryOver: true)
 
         if var previous = lastClosedStay(),
-           let left = previous.departure,
-           anchor.since.timeIntervalSince(left) < Tuning.stayMergeGap,
-           previous.location.distance(from: CLLocation(latitude: center.latitude, longitude: center.longitude)) < Tuning.stayRadius {
-            previous.departure = nil
-            openStay = previous
-            store.upsertStay(previous)
-            scheduleSettle()
-            return
+           let left = previous.departure {
+            let gap = anchor.since.timeIntervalSince(left)
+            let prevRule = store.activePlaceRule(containing: previous.location, tolerance: 20)
+            let currRule = matchedRule ?? store.activePlaceRule(containing: centerLoc, tolerance: 20)
+            let sameRule = (prevRule != nil && prevRule?.id == currRule?.id)
+            let mergeRadius = max(Tuning.stayRadius, prevRule?.radius ?? 0, currRule?.radius ?? 0)
+            let samePlace = sameRule || previous.location.distance(from: centerLoc) < mergeRadius
+            let hasTravelBetween: Bool = {
+                guard gap > 0 else { return false }
+                return store.chunks.contains { chunk in
+                    chunk.endDate > left && chunk.startDate < anchor.since && chunk.distance > 50
+                }
+            }()
+            if samePlace && (gap < Tuning.stayMergeGap || (gap < 3 * 3600 && !hasTravelBetween)) {
+                previous.departure = nil
+                openStay = previous
+                store.upsertStay(previous)
+                scheduleSettle()
+                return
+            }
         }
 
+        let previousClosed = lastClosedStay()
         var stay = Stay(arrival: anchor.since, coordinate: center, sampleCount: anchor.count)
-        store.applyKnownName(to: &stay)
+        store.applyKnownName(to: &stay, preferredRule: matchedRule, tolerance: 20)
         store.upsertStay(stay)
         openStay = stay
         tagger.enqueue()
         scheduleSettle()
+
+        // 「仅停留」模式：到达新停留点时，利用运动协处理器事后反查 [上一地点离开 T1, 本次到达 T2] 生成无轨迹交通段（对齐 Rond）
+        if isStayOnlyMode, let prev = previousClosed, let leftAt = prev.departure, anchor.since > leftAt {
+            let fromLoc = prev.location
+            let toLoc = centerLoc
+            let arrivedAt = anchor.since
+            runWithBackgroundTask(named: "waytrace16.stayonly.transit") { [weak self] in
+                await self?.generateStayOnlyTransitSegments(from: leftAt, to: arrivedAt, fromLocation: fromLoc, toLocation: toLoc)
+            }
+        }
+    }
+
+    /// 仅停留模式事后反查协处理器生成无轨迹交通段（零额外耗电）
+    private func generateStayOnlyTransitSegments(from start: Date, to end: Date, fromLocation: CLLocation, toLocation: CLLocation) async {
+        let span = end.timeIntervalSince(start)
+        guard span >= 60, span <= 12 * 3600 else { return }
+        let alreadyHasSegment = store.chunks.contains { chunk in
+            chunk.endDate > start.addingTimeInterval(30) && chunk.startDate < end.addingTimeInterval(-30)
+        }
+        guard !alreadyHasSegment else { return }
+
+        let straightDistance = toLocation.distance(from: fromLocation)
+        if straightDistance > Tuning.flightDistance && (straightDistance / span) > Tuning.flightSpeed {
+            store.insertChunk(TrackChunk(startDate: start, endDate: end, mode: .flying, distance: 0))
+            recordDiagnosticEvent(kind: "仅停留交通", detail: "生成无轨迹飞行段（\(Int((span / 60).rounded())) 分钟）")
+            return
+        }
+
+        let segments = await classifier.transitSegments(from: start, to: end)
+        if !segments.isEmpty {
+            for seg in segments {
+                store.insertChunk(TrackChunk(startDate: seg.start, endDate: seg.end, mode: seg.mode, distance: 0))
+            }
+            let desc = segments.map { "\($0.mode.title)\(max(1, Int($0.end.timeIntervalSince($0.start) / 60)))分" }.joined(separator: " → ")
+            recordDiagnosticEvent(kind: "仅停留交通", detail: "协处理器反查生成 \(segments.count) 段交通：\(desc)")
+        } else if straightDistance >= 150 {
+            let impliedSpeed = straightDistance / span
+            let fallbackMode = MotionClassifier.mode(forSpeed: impliedSpeed)
+            store.insertChunk(TrackChunk(startDate: start, endDate: end, mode: fallbackMode, distance: 0))
+            recordDiagnosticEvent(kind: "仅停留交通", detail: "按起止耗时补录 \(fallbackMode.title) 交通段（\(max(1, Int(span / 60))) 分钟）")
+        }
     }
 
     private func effectiveStayRadius(for location: CLLocation) -> CLLocationDistance {
@@ -1295,8 +2025,15 @@ final class LocationEngine: ObservableObject {
         return min(Tuning.stayRadius, effectiveDefaultFenceRadius)
     }
 
+    private var currentModeMinDwellDuration: TimeInterval {
+        VisitRule.dwellDuration(forModeRaw: precision.rawValue)
+    }
+
     private func effectiveMinDwellDuration(for location: CLLocation) -> TimeInterval {
-        store.activePlaceRule(containing: location)?.minDwellSeconds ?? Tuning.stayMinimumDuration
+        if let ruleSeconds = store.activePlaceRule(containing: location)?.minDwellSeconds {
+            return ruleSeconds
+        }
+        return currentModeMinDwellDuration
     }
 
     /// 回写数据库前合并 DataStore 中已由 PlaceTagger 或用户更新的地点名称/类型/心情/备注，避免旧 openStay 覆盖新识别结果
@@ -1308,23 +2045,28 @@ final class LocationEngine: ObservableObject {
         return latest
     }
 
-    private func close(_ stay: Stay, at date: Date) {
+    private func close(_ stay: Stay, at date: Date, preserveShortStay: Bool = false) {
         // 绝不用早于到达时间的乱序/过期缓存时间戳关闭或误删既有停留
         guard date >= stay.arrival else { return }
         openStay = nil
         let minDuration = effectiveMinDwellDuration(for: stay.location)
-        let effectiveDuration = max(date.timeIntervalSince(stay.arrival), Date().timeIntervalSince(stay.arrival))
-        if effectiveDuration < minDuration {
+        let effectiveDuration = max(date.timeIntervalSince(stay.arrival), engineNow.timeIntervalSince(stay.arrival))
+        if effectiveDuration < minDuration && !preserveShortStay {
             store.deleteStay(id: stay.id)
         } else {
             var closed = syncedStay(stay)
-            closed.departure = max(date, stay.arrival.addingTimeInterval(minDuration))
+            closed.departure = preserveShortStay
+                ? max(date, stay.arrival.addingTimeInterval(1))
+                : max(date, stay.arrival.addingTimeInterval(minDuration))
             store.upsertStay(closed)
         }
     }
 
     private func scheduleSettle() {
-        guard let stay = openStay, activeTripID == nil, usesContinuousGPS, !isSettled else { return }
+        #if DEBUG
+        if debugIsReplayingGPX { return }
+        #endif
+        guard let stay = openStay, allowsSettleSleep, !isSettled else { return }
         settleTask?.cancel()
         let targetDelay = currentSettleDelay
         let waitFromArrival = max(0, targetDelay - Date().timeIntervalSince(stay.arrival))
@@ -1353,9 +2095,11 @@ final class LocationEngine: ObservableObject {
     }
 
     private func settle() {
-        guard let stay = openStay, isRecording, activeTripID == nil, usesContinuousGPS, !isSettled else { return }
+        guard let stay = openStay, isRecording, allowsSettleSleep, !isSettled else { return }
         settleTask?.cancel()
         settleTask = nil
+        startingTimeoutTask?.cancel()
+        startingTimeoutTask = nil
         idleGuardTask?.cancel()
         idleGuardTask = nil
         // 休眠前把内存中收敛后的中心点落盘一次（保留 PlaceTagger 已识别的名称与用户修改）
@@ -1364,11 +2108,15 @@ final class LocationEngine: ObservableObject {
         store.upsertStay(merged, notify: false)
         commitRunningDurations()
         isSettled = true
+        lastFixAt = nil
         settledSessionStartedAt = Date()
         stopContinuousGPS()
+        refreshWatch()
         flushChunk(carryOver: false)
         setStayFence(around: stay.coordinate)
-        manager.startMonitoringVisits()
+        if !isHardwareGPSBlocked {
+            manager.startMonitoringVisits()
+        }
         isMonitoringVisits = true
         activity = .stationary
         let fenceR = Int(effectiveFenceRadius(for: stay.location).rounded())
@@ -1396,20 +2144,41 @@ final class LocationEngine: ObservableObject {
 
     private func leftFence() {
         guard isSettled || !usesContinuousGPS else { return }
+        #if DEBUG
+        if debugJoystickActive || debugIsReplayingGPX {
+            performLeftFence()
+            return
+        }
+        #endif
+        runWithBackgroundTask(named: "waytrace16.antidrift.fence") { [weak self] in
+            guard let self else { return }
+            let decision = await self.driftGuard.evaluateDepartureEvent(
+                config: self.antiDriftConfig,
+                isLockedByShortcut: self.isLockedByShortcut,
+                hasOpenStay: self.openStay != nil,
+                classifier: self.classifier,
+                eventLabel: "停留围栏离开"
+            )
+            if case .block(let kind, let reason) = decision {
+                self.recordDiagnosticEvent(kind: kind, detail: reason)
+                return
+            }
+            self.performLeftFence()
+        }
+    }
+
+    private func performLeftFence() {
+        guard isSettled || !usesContinuousGPS else { return }
         lastWakeAt = Date()
         ensureDiagnosticsDay()
         diagnostics.fenceExitCount += 1
-        if isRecording, let stay = openStay, pendingPoints.isEmpty {
+        if isRecording, !isStayOnlyMode, let stay = openStay, pendingPoints.isEmpty {
             pendingPoints = [TrackPoint(CLLocation(coordinate: stay.coordinate, altitude: 0, horizontalAccuracy: 10,
                                                    verticalAccuracy: -1, timestamp: Date()))]
         }
         if !usesContinuousGPS {
-            if let stay = openStay {
-                close(stay, at: Date())
-            }
-            clearStayFence()
-            activity = .moving
-            recordDiagnosticEvent(kind: "离开围栏", detail: "省电模式离开停留点围栏", wake: true)
+            requestSingleLocation(accuracy: kCLLocationAccuracyHundredMeters, isManual: false)
+            recordDiagnosticEvent(kind: "离开围栏", detail: "仅停留模式触发停留围栏离开，正在低功耗复核", wake: true)
             return
         }
         let fenceR = lastFenceRadius.map { Int($0.rounded()) } ?? Int(effectiveDefaultFenceRadius.rounded())
@@ -1421,8 +2190,14 @@ final class LocationEngine: ObservableObject {
         clearStayFence()
         guard CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self) else { return }
         let centerLoc = CLLocation(latitude: center.latitude, longitude: center.longitude)
+        // 若当前停留已落在某个活跃地点规则内，该地点本身已注册活跃地理围栏，避免重复注册同心围栏导致双倍唤醒耗电
+        if let activeRule = store.activePlaceRule(containing: centerLoc, tolerance: 20) {
+            lastFenceRadius = activeRule.radius
+            return
+        }
         let fenceRadius = effectiveFenceRadius(for: centerLoc)
         lastFenceRadius = fenceRadius
+        guard !isHardwareGPSBlocked else { return }
         let region = CLCircularRegion(center: center, radius: fenceRadius, identifier: Self.fenceID)
         region.notifyOnEntry = false
         region.notifyOnExit = true
@@ -1443,7 +2218,7 @@ final class LocationEngine: ObservableObject {
 
     private func syncPlaceRuleFences() {
         clearPlaceRuleFences()
-        guard isRecording, hasAnyPermission,
+        guard !isHardwareGPSBlocked, isRecording, hasAnyPermission,
               CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self) else { return }
         let activeRules = store.placeRules.filter { $0.isActive }
         guard !activeRules.isEmpty else { return }
@@ -1466,33 +2241,86 @@ final class LocationEngine: ObservableObject {
         }
     }
 
-    private func enteredPlaceRuleFence(id: UUID) {
-        guard isRecording, let rule = store.placeRules.first(where: { $0.id == id && $0.isActive }) else { return }
-        recordDiagnosticEvent(kind: "进入地点", detail: "触发活跃围栏：\(rule.name)（\(Int(rule.radius))m）", wake: true)
-        guard !usesContinuousGPS, openStay == nil else { return }
-        let loc = CLLocation(latitude: rule.latitude, longitude: rule.longitude)
-        beginStay(from: (loc, Date(), rule.latitude, rule.longitude, 1))
-    }
-
-    private func exitedPlaceRuleFence(id: UUID) {
-        guard isRecording, let rule = store.placeRules.first(where: { $0.id == id && $0.isActive }) else { return }
-        recordDiagnosticEvent(kind: "离开地点", detail: "离开活跃围栏：\(rule.name)", wake: true)
-        if let stay = openStay, rule.location.distance(from: stay.location) <= max(rule.radius, 150) {
-            close(stay, at: Date())
-            if isSettled, usesContinuousGPS {
-                leftFence()
-            } else {
-                activity = .moving
+    func syncOpenStayAfterMerge(mergedStay: Stay, removedIDs: Set<UUID>) {
+        if let current = openStay, current.id == mergedStay.id || removedIDs.contains(current.id) {
+            openStay = mergedStay.departure == nil ? mergedStay : nil
+            if let stay = openStay, isSettled || !usesContinuousGPS {
+                setStayFence(around: stay.coordinate)
             }
         }
     }
 
+    private func enteredPlaceRuleFence(id: UUID) {
+        guard isRecording, let rule = store.placeRules.first(where: { $0.id == id && $0.isActive }) else { return }
+        recordDiagnosticEvent(kind: "进入地点", detail: "触发活跃围栏：\(rule.name)（\(Int(rule.radius))m）", wake: true)
+        guard !usesContinuousGPS else { return }
+        // 若当前 openStay 已属于该规则则无需重复复核；若是不同地点（例如近距离两地先触发进入新围栏、后触发离开旧围栏），必须照常拉取单次定位复核并切换
+        if let stay = openStay {
+            let distToRule = rule.location.distance(from: stay.location)
+            let nameMatches = (stay.customName == rule.name || stay.placeName == rule.name)
+            if distToRule <= rule.radius + 15 || (nameMatches && distToRule <= max(rule.radius * 2, 120)) {
+                return
+            }
+        }
+        // 省电模式下用百米级低功耗单次复核（带 60 秒冷却），确认确实进入活跃地点围栏且不额外烧 GPS 电量
+        ruleEntryRetryTask?.cancel()
+        ruleEntryRetryTask = nil
+        pendingRuleEntry = (rule.id, Date(), 0)
+        requestSingleLocation(accuracy: kCLLocationAccuracyHundredMeters, isManual: false)
+    }
+
+    private func exitedPlaceRuleFence(id: UUID) {
+        guard isRecording, let rule = store.placeRules.first(where: { $0.id == id && $0.isActive }) else { return }
+        #if DEBUG
+        if debugJoystickActive || debugIsReplayingGPX {
+            performExitedPlaceRuleFence(rule: rule)
+            return
+        }
+        #endif
+        runWithBackgroundTask(named: "waytrace16.antidrift.placefence") { [weak self] in
+            guard let self else { return }
+            let decision = await self.driftGuard.evaluateDepartureEvent(
+                config: self.antiDriftConfig,
+                isLockedByShortcut: self.isLockedByShortcut,
+                hasOpenStay: self.openStay != nil,
+                classifier: self.classifier,
+                eventLabel: "离开「\(rule.name)」围栏"
+            )
+            if case .block(let kind, let reason) = decision {
+                self.recordDiagnosticEvent(kind: kind, detail: reason)
+                return
+            }
+            self.performExitedPlaceRuleFence(rule: rule)
+        }
+    }
+
+    private func performExitedPlaceRuleFence(rule: PlaceRule) {
+        recordDiagnosticEvent(kind: "离开地点", detail: "离开活跃围栏：\(rule.name)", wake: true)
+        pruneDeletedOpenStayIfNeeded()
+        guard let stay = openStay else { return }
+        let distToRule = rule.location.distance(from: stay.location)
+        let nameMatches = (stay.customName == rule.name || stay.placeName == rule.name)
+        let belongsToRule = distToRule <= rule.radius + 20 || (nameMatches && distToRule <= max(rule.radius * 2, 120))
+        guard belongsToRule else { return }
+
+        if !usesContinuousGPS {
+            requestSingleLocation(accuracy: kCLLocationAccuracyHundredMeters, isManual: false)
+            return
+        }
+        close(stay, at: Date())
+        if isSettled {
+            performLeftFence()
+        } else {
+            activity = .moving
+        }
+    }
+
     private func lastClosedStay() -> Stay? {
-        store.stays.first { $0.departure != nil && !$0.isFromPhotos }
+        store.stays.first { $0.departure != nil && !$0.isRecalled }
     }
 
     private func restoreOpenStay() {
-        guard isRecording else { openStay = nil; return }
+        guard isRecording || isLockedByShortcut else { openStay = nil; return }
         let open = store.stays.filter { $0.departure == nil }
         openStay = open.first
         for var stale in open.dropFirst() {
@@ -1500,6 +2328,785 @@ final class LocationEngine: ObservableObject {
             store.upsertStay(stale)
         }
     }
+
+    private var engineNow: Date {
+        #if DEBUG
+        return debugVirtualNow ?? Date()
+        #else
+        return Date()
+        #endif
+    }
+
+    #if DEBUG
+    // MARK: - Debug 定位 / 漂移 / 走走停停 / GPX 虚拟时钟回放器（仅 Xcode 调试包生效，正式包自动剔除）
+
+    enum DebugGPXReplaySpeed: String, CaseIterable, Identifiable {
+        case fast10x = "10x"
+        case turbo60x = "60x"
+        case instant = "极速"
+        var id: String { rawValue }
+
+        /// 每帧之间在 UI 上的渲染等待（纳秒）
+        var frameDelayNanoseconds: UInt64 {
+            switch self {
+            case .fast10x: return 65_000_000     // ~15 点/秒
+            case .turbo60x: return 18_000_000    // ~55 点/秒
+            case .instant: return 0              // 批量瞬跑
+            }
+        }
+    }
+
+    enum DebugGPSSignalLevel: Int, CaseIterable, Identifiable {
+        case excellent = 0
+        case good = 1
+        case fair = 2
+        case weak = 3
+        case drift = 4
+
+        var id: Int { rawValue }
+
+        var title: String {
+            switch self {
+            case .excellent: return "极佳"
+            case .good: return "良好"
+            case .fair: return "一般"
+            case .weak: return "弱信号"
+            case .drift: return "极差漂移"
+            }
+        }
+
+        var accuracyMeters: CLLocationAccuracy {
+            switch self {
+            case .excellent: return 5
+            case .good: return 15
+            case .fair: return 45
+            case .weak: return 150
+            case .drift: return 250
+            }
+        }
+
+        var bars: Int {
+            switch self {
+            case .excellent: return 4
+            case .good: return 3
+            case .fair: return 2
+            case .weak: return 1
+            case .drift: return 0
+            }
+        }
+
+        func next() -> DebugGPSSignalLevel {
+            let all = Self.allCases
+            return all[(rawValue + 1) % all.count]
+        }
+    }
+
+    @Published private(set) var debugSimStatus: String?
+    @Published private(set) var debugJoystickActive: Bool = false
+    @Published var debugJoystickSpeedKmh: Double = 5.0
+    @Published var debugJoystickSignalLevel: DebugGPSSignalLevel = .excellent
+    @Published private(set) var debugJoystickMoving: Bool = false
+    @Published private(set) var debugJoystickHeading: Double = 0
+    @Published var debugJoystickTapToMoveEnabled: Bool = false
+    @Published private(set) var debugJoystickTarget: CLLocationCoordinate2D? = nil
+
+    private enum DebugJoystickKeys {
+        static let active = "wt16.debug.joystick.active"
+        static let lat = "wt16.debug.joystick.lat"
+        static let lon = "wt16.debug.joystick.lon"
+        static let speed = "wt16.debug.joystick.speed"
+        static let signal = "wt16.debug.joystick.signal"
+    }
+
+    private var debugSimTask: Task<Void, Never>?
+    private var debugJoystickTask: Task<Void, Never>?
+    private var debugJoystickCoord: CLLocationCoordinate2D?
+    private var debugJoystickVector: CGVector = .zero
+    private var debugInsideRuleIDs: Set<UUID> = []
+    private var debugLastSLCLocation: CLLocation?
+    private var debugStationarySince: Date?
+    private var debugIsReplayingGPX = false
+    private var debugVirtualNow: Date?
+    private var debugLastJoystickPersistAt: Date = .distantPast
+    private var debugLastIdlePublishAt: Date = .distantPast
+
+    private var debugBaseCoordinate: CLLocationCoordinate2D {
+        currentLocation?.coordinate ?? openStay?.coordinate ?? CLLocationCoordinate2D(latitude: 28.13800, longitude: 120.28900)
+    }
+
+    private func suppressHardwareLocationManager() {
+        manager.stopUpdatingLocation()
+        manager.stopMonitoringVisits()
+        manager.stopMonitoringSignificantLocationChanges()
+        clearStayFence()
+        clearPlaceRuleFences()
+    }
+
+    private func persistDebugJoystickState() {
+        let defaults = UserDefaults.standard
+        defaults.set(debugJoystickActive, forKey: DebugJoystickKeys.active)
+        if let coord = debugJoystickCoord {
+            defaults.set(coord.latitude, forKey: DebugJoystickKeys.lat)
+            defaults.set(coord.longitude, forKey: DebugJoystickKeys.lon)
+        }
+        defaults.set(debugJoystickSpeedKmh, forKey: DebugJoystickKeys.speed)
+        defaults.set(debugJoystickSignalLevel.rawValue, forKey: DebugJoystickKeys.signal)
+        debugLastJoystickPersistAt = Date()
+    }
+
+    private func clearPersistedDebugJoystickState() {
+        let defaults = UserDefaults.standard
+        defaults.set(false, forKey: DebugJoystickKeys.active)
+        defaults.removeObject(forKey: DebugJoystickKeys.lat)
+        defaults.removeObject(forKey: DebugJoystickKeys.lon)
+    }
+
+    private func restorePersistedDebugJoystickStateIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: DebugJoystickKeys.active) else { return }
+        let lat = defaults.double(forKey: DebugJoystickKeys.lat)
+        let lon = defaults.double(forKey: DebugJoystickKeys.lon)
+        let restoredCoord = (lat != 0 || lon != 0)
+            ? CLLocationCoordinate2D(latitude: lat, longitude: lon)
+            : debugBaseCoordinate
+        let savedSpeed = defaults.double(forKey: DebugJoystickKeys.speed)
+        if savedSpeed >= 1 {
+            debugJoystickSpeedKmh = min(150, savedSpeed)
+        }
+        if let sig = DebugGPSSignalLevel(rawValue: defaults.integer(forKey: DebugJoystickKeys.signal)) {
+            debugJoystickSignalLevel = sig
+        }
+        debugJoystickCoord = restoredCoord
+        debugJoystickActive = true
+        debugJoystickMoving = false
+        debugJoystickVector = .zero
+        let startLoc = CLLocation(latitude: restoredCoord.latitude, longitude: restoredCoord.longitude)
+        debugLastSLCLocation = startLoc
+        debugInsideRuleIDs = Set(store.placeRules.filter { $0.isActive && startLoc.distance(from: $0.location) <= $0.radius }.map(\.id))
+        if let loc = makeDebugJoystickLocation() {
+            currentLocation = loc
+        }
+        debugSimStatus = "摇杆已恢复 · \(Int(debugJoystickSpeedKmh)) km/h · \(debugJoystickSignalLevel.title) ±\(Int(debugJoystickSignalLevel.accuracyMeters))m"
+        recordDiagnosticEvent(kind: "DEBUG摇杆", detail: "冷启动自动恢复虚拟摇杆坐标，继续完全屏蔽真机 GPS")
+    }
+
+    private func startDebugJoystickLoop() {
+        debugJoystickTask?.cancel()
+        debugJoystickTask = Task { @MainActor [weak self] in
+            let dt: TimeInterval = 0.5
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(dt * 1_000_000_000))
+                guard let self, !Task.isCancelled, self.debugJoystickActive else { return }
+                self.debugJoystickTick(dt: dt)
+            }
+        }
+    }
+
+    func debugStopSimulation() {
+        debugSimTask?.cancel()
+        debugSimTask = nil
+        debugJoystickTask?.cancel()
+        debugJoystickTask = nil
+        debugJoystickActive = false
+        debugJoystickMoving = false
+        debugJoystickTapToMoveEnabled = false
+        debugJoystickTarget = nil
+        debugJoystickVector = .zero
+        debugJoystickCoord = nil
+        debugInsideRuleIDs.removeAll()
+        debugLastSLCLocation = nil
+        debugStationarySince = nil
+        debugIsReplayingGPX = false
+        debugVirtualNow = nil
+        debugSimStatus = nil
+        clearPersistedDebugJoystickState()
+    }
+
+    func debugStartJoystick() {
+        debugStopSimulation()
+        if !isEnabled { isEnabled = true }
+        let startCoord = debugBaseCoordinate
+        debugJoystickCoord = startCoord
+        debugJoystickActive = true
+        debugJoystickMoving = false
+        debugJoystickVector = .zero
+        debugStationarySince = nil
+
+        suppressHardwareLocationManager()
+        let startLoc = CLLocation(latitude: startCoord.latitude, longitude: startCoord.longitude)
+        debugLastSLCLocation = startLoc
+        debugInsideRuleIDs = Set(store.placeRules.filter { $0.isActive && startLoc.distance(from: $0.location) <= $0.radius }.map(\.id))
+        if let loc = makeDebugJoystickLocation() {
+            currentLocation = loc
+        }
+        persistDebugJoystickState()
+        debugSimStatus = "摇杆已开启 · \(Int(debugJoystickSpeedKmh)) km/h · ±\(Int(debugJoystickSignalLevel.accuracyMeters))m"
+        recordDiagnosticEvent(kind: "DEBUG摇杆", detail: "已开启虚拟 GPS 摇杆（完全停止并屏蔽真机硬件定位）")
+        startDebugJoystickLoop()
+    }
+
+    func debugStopJoystick() {
+        guard debugJoystickActive else { return }
+        recordDiagnosticEvent(kind: "DEBUG摇杆", detail: "已关闭虚拟 GPS 摇杆，恢复真机定位")
+        debugStopSimulation()
+        if isRecording, hasAnyPermission {
+            if isSettled, let stay = openStay {
+                manager.startMonitoringSignificantLocationChanges()
+                manager.startMonitoringVisits()
+                setStayFence(around: stay.coordinate)
+                syncPlaceRuleFences()
+                if shortRangeWakeEnabled && usesContinuousGPS {
+                    startShortRangePatrol(for: stay)
+                }
+            } else {
+                start()
+            }
+        }
+    }
+
+    func debugSetJoystickVector(dx: Double, dy: Double) {
+        debugJoystickVector = CGVector(dx: max(-1, min(1, dx)), dy: max(-1, min(1, dy)))
+        let mag = hypot(debugJoystickVector.dx, debugJoystickVector.dy)
+        if mag > 0.08 {
+            debugJoystickTarget = nil
+            debugJoystickMoving = true
+        } else if debugJoystickTarget == nil {
+            debugJoystickMoving = false
+        }
+    }
+
+    /// 点图瞬移定位：点击地图后直接将虚拟小人定位到目标坐标（WGS-84）并立即触发围栏与定位管线
+    func debugTeleportJoystick(to gpsCoordinate: CLLocationCoordinate2D) {
+        guard debugJoystickActive, CLLocationCoordinate2DIsValid(gpsCoordinate) else { return }
+        let prevCoord = debugJoystickCoord ?? debugBaseCoordinate
+        let dist = CLLocation(latitude: prevCoord.latitude, longitude: prevCoord.longitude)
+            .distance(from: CLLocation(latitude: gpsCoordinate.latitude, longitude: gpsCoordinate.longitude))
+
+        debugJoystickCoord = gpsCoordinate
+        debugJoystickTarget = nil
+        debugJoystickVector = .zero
+        debugJoystickMoving = false
+        debugStationarySince = nil
+        persistDebugJoystickState()
+
+        guard let loc = makeDebugJoystickLocation() else { return }
+        let trueLoc = CLLocation(latitude: gpsCoordinate.latitude, longitude: gpsCoordinate.longitude)
+        currentLocation = loc
+
+        // 立即触发活跃地点围栏进/出检测
+        for rule in store.placeRules where rule.isActive {
+            let d = trueLoc.distance(from: rule.location)
+            let wasInside = debugInsideRuleIDs.contains(rule.id)
+            if !wasInside && d <= rule.radius + 15 {
+                debugInsideRuleIDs.insert(rule.id)
+                enteredPlaceRuleFence(id: rule.id)
+            } else if wasInside && d > rule.radius + 20 {
+                debugInsideRuleIDs.remove(rule.id)
+                exitedPlaceRuleFence(id: rule.id)
+            }
+        }
+        // 立即检测是否走出当前停留围栏
+        if (isSettled || !usesContinuousGPS), let stay = openStay {
+            let fenceR = effectiveFenceRadius(for: stay.location)
+            if trueLoc.distance(from: stay.location) > fenceR + 10 {
+                leftFence()
+            }
+        }
+        // 立即投递定位点到真实引擎
+        if isUpdatingGPS || isShortRangePatrol {
+            handleLocations([loc])
+        } else if !usesContinuousGPS {
+            debugLastSLCLocation = trueLoc
+            handleLocations([loc])
+        }
+
+        debugSimStatus = "已定位至点击位置（距原位 \(Int(dist.rounded()))m）"
+        recordDiagnosticEvent(kind: "DEBUG点图", detail: "点图直接定位到新坐标（距原位置 \(Int(dist.rounded()))m）")
+    }
+
+    func debugCancelJoystickTarget() {
+        guard debugJoystickTarget != nil else { return }
+        debugJoystickTarget = nil
+        let mag = hypot(debugJoystickVector.dx, debugJoystickVector.dy)
+        debugJoystickMoving = mag > 0.08
+        debugSimStatus = "摇杆 · \(Int(debugJoystickSpeedKmh)) km/h · \(debugJoystickSignalLevel.title) ±\(Int(debugJoystickSignalLevel.accuracyMeters))m"
+    }
+
+    func debugAdjustJoystickSpeed(delta: Double) {
+        let next = max(1, min(150, (debugJoystickSpeedKmh + delta).rounded()))
+        debugJoystickSpeedKmh = next
+        if debugJoystickActive {
+            persistDebugJoystickState()
+            debugSimStatus = "摇杆 · \(Int(next)) km/h · \(debugJoystickSignalLevel.title) ±\(Int(debugJoystickSignalLevel.accuracyMeters))m"
+        }
+    }
+
+    func debugCycleJoystickSpeedPreset() {
+        let presets: [Double] = [5, 18, 60, 120]
+        if let next = presets.first(where: { $0 > debugJoystickSpeedKmh + 0.5 }) {
+            debugJoystickSpeedKmh = next
+        } else {
+            debugJoystickSpeedKmh = presets[0]
+        }
+        if debugJoystickActive {
+            persistDebugJoystickState()
+            debugSimStatus = "摇杆 · \(Int(debugJoystickSpeedKmh)) km/h · \(debugJoystickSignalLevel.title) ±\(Int(debugJoystickSignalLevel.accuracyMeters))m"
+        }
+    }
+
+    func debugCycleJoystickSignal() {
+        debugJoystickSignalLevel = debugJoystickSignalLevel.next()
+        if debugJoystickActive {
+            persistDebugJoystickState()
+            debugSimStatus = "摇杆 · \(Int(debugJoystickSpeedKmh)) km/h · \(debugJoystickSignalLevel.title) ±\(Int(debugJoystickSignalLevel.accuracyMeters))m"
+            recordDiagnosticEvent(kind: "DEBUG信号", detail: "模拟 GPS 精度切换为 \(debugJoystickSignalLevel.title)（±\(Int(debugJoystickSignalLevel.accuracyMeters))m）")
+        }
+    }
+
+    private func makeDebugJoystickLocation() -> CLLocation? {
+        guard let base = debugJoystickCoord else { return nil }
+        let acc = debugJoystickSignalLevel.accuracyMeters
+        var lat = base.latitude
+        var lon = base.longitude
+        // 弱信号/极差漂移时引入符合精度半径的随机抖动，方便实测室内漂移过滤
+        if acc >= 45 {
+            let jitterRadius = acc * (acc >= 150 ? 0.55 : 0.25)
+            let angle = Double.random(in: 0..<(2 * .pi))
+            let r = Double.random(in: 0...jitterRadius)
+            lat += (r * cos(angle)) / 111_320.0
+            lon += (r * sin(angle)) / (111_320.0 * max(0.1, cos(base.latitude * .pi / 180.0)))
+        }
+        let mag = hypot(debugJoystickVector.dx, debugJoystickVector.dy)
+        let speedMS: Double
+        if mag > 0.08 {
+            speedMS = (debugJoystickSpeedKmh / 3.6) * min(1.0, mag)
+        } else if debugJoystickTarget != nil {
+            speedMS = debugJoystickSpeedKmh / 3.6
+        } else {
+            speedMS = 0.0
+        }
+        return CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon),
+            altitude: 25,
+            horizontalAccuracy: acc,
+            verticalAccuracy: max(6, acc * 0.5),
+            course: debugJoystickHeading,
+            speed: speedMS,
+            timestamp: Date()
+        )
+    }
+
+    private func debugJoystickTick(dt: TimeInterval) {
+        guard var coord = debugJoystickCoord else { return }
+        let dx = Double(debugJoystickVector.dx)
+        let dy = Double(debugJoystickVector.dy)
+        let mag = hypot(dx, dy)
+        let wasMoving = debugJoystickMoving
+
+        if mag > 0.08 {
+            if debugJoystickTarget != nil { debugJoystickTarget = nil }
+            if !debugJoystickMoving { debugJoystickMoving = true }
+            debugStationarySince = nil
+            let speedMS = (debugJoystickSpeedKmh / 3.6) * min(1.0, mag)
+            let metersEast = (dx / mag) * speedMS * dt
+            let metersNorth = (dy / mag) * speedMS * dt
+            coord.latitude += metersNorth / 111_320.0
+            coord.longitude += metersEast / (111_320.0 * max(0.1, cos(coord.latitude * .pi / 180.0)))
+            debugJoystickCoord = coord
+            var deg = atan2(dx, dy) * 180.0 / .pi
+            if deg < 0 { deg += 360.0 }
+            if abs(deg - debugJoystickHeading) >= 1.0 {
+                debugJoystickHeading = deg
+            }
+            if Date().timeIntervalSince(debugLastJoystickPersistAt) >= 1.5 {
+                persistDebugJoystickState()
+            }
+        } else if let target = debugJoystickTarget {
+            let currentLoc = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
+            let targetLoc = CLLocation(latitude: target.latitude, longitude: target.longitude)
+            let remaining = currentLoc.distance(from: targetLoc)
+            let speedMS = debugJoystickSpeedKmh / 3.6
+            let stepMeters = max(0.5, speedMS * dt)
+
+            if remaining <= max(3.0, stepMeters) {
+                coord = target
+                debugJoystickCoord = coord
+                debugJoystickTarget = nil
+                if debugJoystickMoving { debugJoystickMoving = false }
+                persistDebugJoystickState()
+                debugSimStatus = "已到达目标 · \(Int(debugJoystickSpeedKmh)) km/h · \(debugJoystickSignalLevel.title)"
+                recordDiagnosticEvent(kind: "DEBUG点图", detail: "点图移动已到达目标位置")
+            } else {
+                if !debugJoystickMoving { debugJoystickMoving = true }
+                debugStationarySince = nil
+                let dNorth = (target.latitude - coord.latitude) * 111_320.0
+                let dEast = (target.longitude - coord.longitude) * 111_320.0 * max(0.1, cos(coord.latitude * .pi / 180.0))
+                let norm = max(0.001, hypot(dEast, dNorth))
+                let moveEast = (dEast / norm) * stepMeters
+                let moveNorth = (dNorth / norm) * stepMeters
+                coord.latitude += moveNorth / 111_320.0
+                coord.longitude += moveEast / (111_320.0 * max(0.1, cos(coord.latitude * .pi / 180.0)))
+                debugJoystickCoord = coord
+                var deg = atan2(dEast, dNorth) * 180.0 / .pi
+                if deg < 0 { deg += 360.0 }
+                if abs(deg - debugJoystickHeading) >= 1.0 {
+                    debugJoystickHeading = deg
+                }
+                let remLeft = max(0, Int((remaining - stepMeters).rounded()))
+                debugSimStatus = "点图移动中 · 剩 \(remLeft)m · \(Int(debugJoystickSpeedKmh)) km/h"
+                if Date().timeIntervalSince(debugLastJoystickPersistAt) >= 1.5 {
+                    persistDebugJoystickState()
+                }
+            }
+        } else {
+            if debugJoystickMoving { debugJoystickMoving = false }
+            if wasMoving {
+                persistDebugJoystickState()
+                debugLastIdlePublishAt = .distantPast
+            } else if currentLocation != nil,
+                      debugJoystickSignalLevel.accuracyMeters < 45 {
+                // 静止且未开启弱信号漂移测试时彻底跳过 @Published 广播，避免每 0.5 秒触发全 App 视图重绘掉帧
+                if !usesContinuousGPS, isRecording, openStay == nil {
+                    let now = Date()
+                    if let since = debugStationarySince {
+                        if now.timeIntervalSince(since) >= 30 {
+                            debugStationarySince = nil
+                            let trueLoc = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
+                            debugLastSLCLocation = trueLoc
+                            ensureDiagnosticsDay()
+                            diagnostics.visitCallbackCount += 1
+                            let matchedRule = store.activePlaceRule(containing: trueLoc, tolerance: 20)
+                            beginStay(from: (trueLoc, since, coord.latitude, coord.longitude, 1), matchedRule: matchedRule)
+                            setStayFence(around: coord)
+                            setActivityIfChanged(.stationary)
+                            recordDiagnosticEvent(kind: "DEBUG到访", detail: "省电摇杆静止 30 秒，模拟 CLVisit 触发落点")
+                        }
+                    } else {
+                        debugStationarySince = now
+                    }
+                }
+                return
+            }
+            debugLastIdlePublishAt = Date()
+        }
+
+        guard let loc = makeDebugJoystickLocation() else { return }
+        let trueLoc = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
+        publishLocationIfNeeded(loc, force: debugJoystickMoving)
+
+        // 1. 模拟活跃常用地点围栏进/出（按真实围栏边界触发）
+        for rule in store.placeRules where rule.isActive {
+            let d = trueLoc.distance(from: rule.location)
+            let wasInside = debugInsideRuleIDs.contains(rule.id)
+            if !wasInside && d <= rule.radius + 15 {
+                debugInsideRuleIDs.insert(rule.id)
+                enteredPlaceRuleFence(id: rule.id)
+            } else if wasInside && d > rule.radius + 20 {
+                debugInsideRuleIDs.remove(rule.id)
+                exitedPlaceRuleFence(id: rule.id)
+            }
+        }
+
+        // 2. 模拟当前停留点地理围栏离开（休眠态/省电态走出围栏即唤醒）
+        if (isSettled || !usesContinuousGPS), let stay = openStay {
+            let fenceR = effectiveFenceRadius(for: stay.location)
+            if trueLoc.distance(from: stay.location) > fenceR + 10 {
+                leftFence()
+            }
+        }
+
+        // 3. 按当前真实引擎状态投递定位回调
+        if isUpdatingGPS || isShortRangePatrol {
+            handleLocations([loc])
+        } else if !usesContinuousGPS {
+            if let lastSLC = debugLastSLCLocation, trueLoc.distance(from: lastSLC) >= 500 {
+                debugLastSLCLocation = trueLoc
+                handleLocations([loc])
+            }
+            // 省电模式摇杆松手静止满 30 秒且尚未落点时，模拟系统 CLVisit 触发到达落点
+            if !debugJoystickMoving, isRecording, openStay == nil {
+                let now = Date()
+                if let since = debugStationarySince {
+                    if now.timeIntervalSince(since) >= 30 {
+                        debugStationarySince = nil
+                        debugLastSLCLocation = trueLoc
+                        ensureDiagnosticsDay()
+                        diagnostics.visitCallbackCount += 1
+                        let matchedRule = store.activePlaceRule(containing: trueLoc, tolerance: 20)
+                        beginStay(from: (trueLoc, since, coord.latitude, coord.longitude, 1), matchedRule: matchedRule)
+                        setStayFence(around: coord)
+                        activity = .stationary
+                        recordDiagnosticEvent(kind: "DEBUG到访", detail: "省电摇杆静止 30 秒，模拟 CLVisit 触发落点")
+                    }
+                } else {
+                    debugStationarySince = now
+                }
+            } else {
+                debugStationarySince = nil
+            }
+        }
+    }
+
+    /// 导入任意 GPX（支持 <trkpt> 和 <wpt>），使用虚拟时钟按原始时间戳快速回放，并自动平移到今天以便在「今天」页面实时验收
+    func debugReplayGPX(from url: URL, speed: DebugGPXReplaySpeed) {
+        debugStopSimulation()
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+        guard let data = try? Data(contentsOf: url) else {
+            debugSimStatus = "读取 GPX 失败：无法访问文件"
+            return
+        }
+        let rawPoints = DebugGPXParser.parse(data: data)
+        guard rawPoints.count >= 2 else {
+            debugSimStatus = "GPX 无有效轨迹点（需至少 2 个 <trkpt> 或 <wpt>）"
+            return
+        }
+
+        // 自动裁掉开头/结尾超过 10 分钟的零星静止空档（前/后 10 点内），让回放一启动就进入真实行程
+        var startIdx = 0
+        let headLimit = min(rawPoints.count - 1, 10)
+        for i in 0..<headLimit {
+            if rawPoints[i + 1].timestamp.timeIntervalSince(rawPoints[i].timestamp) > 600 {
+                startIdx = i + 1
+            }
+        }
+        var endIdx = rawPoints.count - 1
+        let tailLimit = max(startIdx, rawPoints.count - 1 - 10)
+        if endIdx > tailLimit {
+            for i in stride(from: rawPoints.count - 1, to: tailLimit, by: -1) {
+                if rawPoints[i].timestamp.timeIntervalSince(rawPoints[i - 1].timestamp) > 600 {
+                    endIdx = i - 1
+                }
+            }
+        }
+        let activePoints = Array(rawPoints[startIdx...endIdx])
+        guard activePoints.count >= 2, let lastOriginalTS = activePoints.last?.timestamp else {
+            debugSimStatus = "裁切后点数不足，无法回放"
+            return
+        }
+
+        // 将整段轨迹时间平移到「以当前时刻结束」，保留全部原始相对时间间隔，直接在「今天」地图与时间线上实时可见
+        let timeShift = Date().timeIntervalSince(lastOriginalTS)
+        var locations: [CLLocation] = []
+        locations.reserveCapacity(activePoints.count)
+        for i in 0..<activePoints.count {
+            let pt = activePoints[i]
+            let shiftedTS = pt.timestamp.addingTimeInterval(timeShift)
+            var spd = pt.speed
+            if spd < 0, i > 0 {
+                let prev = activePoints[i - 1]
+                let dt = pt.timestamp.timeIntervalSince(prev.timestamp)
+                if dt > 0 {
+                    let d = CLLocation(latitude: pt.lat, longitude: pt.lon)
+                        .distance(from: CLLocation(latitude: prev.lat, longitude: prev.lon))
+                    spd = min(d / dt, 45)
+                }
+            }
+            let loc = CLLocation(
+                coordinate: CLLocationCoordinate2D(latitude: pt.lat, longitude: pt.lon),
+                altitude: pt.ele,
+                horizontalAccuracy: 10,
+                verticalAccuracy: 8,
+                course: 0,
+                speed: max(0, spd),
+                timestamp: shiftedTS
+            )
+            locations.append(loc)
+        }
+
+        if !isEnabled { isEnabled = true }
+        unsettle()
+        needsInitialCoarseStay = false
+        // 若当前已有一个时间更晚的 openStay，先闭合，避免新回放的早期点被过滤
+        if let existing = openStay, let firstTS = locations.first?.timestamp, firstTS < existing.arrival {
+            close(existing, at: existing.arrival.addingTimeInterval(1), preserveShortStay: true)
+        }
+        anchor = nil
+        lastAcceptedLocation = nil
+        pendingPoints = []
+
+        // 省电模式下模拟 iOS 显著位置变化（SLC：约 500m 或 4 分钟触发一次），避免把 900 个高频 GPS 点原样灌入误导评估
+        let replayLocations: [CLLocation]
+        let isBatteryReplay = !usesContinuousGPS
+        if isBatteryReplay {
+            var throttled: [CLLocation] = []
+            throttled.reserveCapacity(locations.count / 4)
+            for (idx, loc) in locations.enumerated() {
+                if idx == 0 || idx == locations.count - 1 {
+                    throttled.append(loc)
+                } else if let prev = throttled.last {
+                    let dist = loc.distance(from: prev)
+                    let dt = loc.timestamp.timeIntervalSince(prev.timestamp)
+                    if dist >= 500 || dt >= 240 {
+                        throttled.append(loc)
+                    }
+                }
+            }
+            replayLocations = throttled
+        } else {
+            replayLocations = locations
+        }
+
+        debugIsReplayingGPX = true
+        let rawCount = locations.count
+        let total = replayLocations.count
+        let modeHint = isBatteryReplay ? "省电模拟 " : ""
+        debugSimStatus = "GPX \(modeHint)(\(speed.rawValue)) 0/\(total)…"
+        recordDiagnosticEvent(
+            kind: "DEBUG回放",
+            detail: isBatteryReplay
+                ? "开始省电抽稀回放 \(url.lastPathComponent)（原始 \(rawCount) -> \(total) 点）"
+                : "开始 \(speed.rawValue) 回放 \(url.lastPathComponent)（\(total) 点）"
+        )
+
+        let delayNS = speed.frameDelayNanoseconds
+        let fileName = url.lastPathComponent
+
+        debugSimTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            for (idx, loc) in replayLocations.enumerated() {
+                guard !Task.isCancelled else {
+                    self.debugIsReplayingGPX = false
+                    self.debugVirtualNow = nil
+                    return
+                }
+                self.debugVirtualNow = loc.timestamp
+                self.handleLocations([loc])
+
+                if speed == .instant {
+                    if idx % 40 == 0 || idx == total - 1 {
+                        self.debugSimStatus = "GPX \(modeHint)极速回放 \(idx + 1)/\(total)…"
+                        await Task.yield()
+                    }
+                } else {
+                    if idx % 5 == 0 || idx == total - 1 {
+                        let hm = Formatters.timeHM(loc.timestamp)
+                        self.debugSimStatus = "GPX \(modeHint)(\(speed.rawValue)) \(idx + 1)/\(total) · \(hm)"
+                    }
+                    if delayNS > 0 {
+                        try? await Task.sleep(nanoseconds: delayNS)
+                    }
+                }
+            }
+            self.flushChunk(carryOver: false)
+            self.debugIsReplayingGPX = false
+            self.debugVirtualNow = nil
+            self.recordDiagnosticEvent(kind: "DEBUG回放", detail: "已完成 \(fileName) 回放（\(total) 点）")
+            self.debugSimStatus = isBatteryReplay
+                ? "省电回放完成：\(rawCount) -> \(total) 点（可查看今天地图与时间线）"
+                : "回放完成：\(total) 点（可查看今天地图与时间线）"
+            self.debugSimTask = nil
+        }
+    }
+
+    /// 模拟完整「原地停留 -> 步行 360m -> 到达 B 点停下」流程（约 10 秒走完，直接走真实定位管线）
+    func debugStartStopAndGoSimulation() {
+        debugStopSimulation()
+        if !isEnabled { isEnabled = true }
+        let base = debugBaseCoordinate
+        debugSimStatus = "模拟中：原地建立停留…"
+        recordDiagnosticEvent(kind: "DEBUG模拟", detail: "开始「走走停停」行程模拟")
+
+        debugSimTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            func makeLoc(dLat: Double, dLon: Double, speed: CLLocationSpeed, acc: CLLocationAccuracy = 10) -> CLLocation {
+                CLLocation(
+                    coordinate: CLLocationCoordinate2D(latitude: base.latitude + dLat, longitude: base.longitude + dLon),
+                    altitude: 25,
+                    horizontalAccuracy: acc,
+                    verticalAccuracy: 8,
+                    course: 45,
+                    speed: speed,
+                    timestamp: Date()
+                )
+            }
+
+            // 1. 原地静止 3 帧
+            for _ in 0..<3 {
+                guard !Task.isCancelled else { return }
+                self.handleLocations([makeLoc(dLat: 0, dLon: 0, speed: 0)])
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+
+            // 2. 步行 12 步（约 360 米，步速 1.5 m/s）
+            self.debugSimStatus = "模拟中：步行移动 360m…"
+            for step in 1...12 {
+                guard !Task.isCancelled else { return }
+                let frac = Double(step) / 12.0
+                let dLat = 0.0024 * frac
+                let dLon = 0.0026 * frac
+                self.handleLocations([makeLoc(dLat: dLat, dLon: dLon, speed: 1.5)])
+                try? await Task.sleep(nanoseconds: 550_000_000)
+            }
+
+            // 3. 到达 B 点停下并落盘轨迹
+            self.debugSimStatus = "模拟中：到达 B 点停下…"
+            for _ in 0..<3 {
+                guard !Task.isCancelled else { return }
+                self.handleLocations([makeLoc(dLat: 0.0024, dLon: 0.0026, speed: 0)])
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+            self.flushChunk(carryOver: false)
+            self.recordDiagnosticEvent(kind: "DEBUG模拟", detail: "「走走停停」模拟完成（已落盘步行段）")
+            self.debugSimStatus = "已完成：可返回「今天」查看地图与时间线"
+            self.debugSimTask = nil
+        }
+    }
+
+    /// 注入单次 GPS 漂移（可测高精度飞点 isJump，也可测 160m 室内基站粗定位过滤）
+    func debugInjectGPSDrift(distanceMeters: Double, accuracy: CLLocationAccuracy) {
+        if !isEnabled { isEnabled = true }
+        let base = debugBaseCoordinate
+        let dLat = distanceMeters / 111_000.0
+        let drifted = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: base.latitude + dLat, longitude: base.longitude),
+            altitude: 25,
+            horizontalAccuracy: accuracy,
+            verticalAccuracy: 15,
+            course: 0,
+            speed: accuracy <= 30 ? 0.5 : -1,
+            timestamp: Date()
+        )
+        recordDiagnosticEvent(
+            kind: "DEBUG漂移",
+            detail: "注入偏移 \(Int(distanceMeters))m / 精度 \(Int(accuracy))m 定位点"
+        )
+        handleLocations([drifted])
+        debugSimStatus = "已注入偏移 \(Int(distanceMeters))m（精度 \(Int(accuracy))m）漂移点"
+    }
+
+    /// 注入乱序旧时间戳（验证不会生成 startDate > endDate 的倒挂轨迹）
+    func debugInjectOutOfOrderPoint() {
+        if !isEnabled { isEnabled = true }
+        let base = debugBaseCoordinate
+        let stale = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: base.latitude + 0.0012, longitude: base.longitude + 0.0012),
+            altitude: 25,
+            horizontalAccuracy: 12,
+            verticalAccuracy: 8,
+            course: 0,
+            speed: 1.2,
+            timestamp: Date().addingTimeInterval(-30)
+        )
+        recordDiagnosticEvent(kind: "DEBUG乱序", detail: "注入 30 秒前乱序时间戳点（应被过滤）")
+        handleLocations([stale])
+        debugSimStatus = "已注入乱序旧时间戳，可核对时间线无倒挂切片"
+    }
+
+    /// 模拟夜间活跃围栏误触发（先离开再进入），验证不会误关家里停留或盲建公司停留
+    func debugSimulateRuleFenceDrift() {
+        if !isEnabled { isEnabled = true }
+        guard let rule = store.placeRules.first(where: { $0.isActive }) else {
+            debugSimStatus = "当前没有活跃地点规则（请先在某地点开启围栏规则）"
+            return
+        }
+        recordDiagnosticEvent(kind: "DEBUG围栏", detail: "模拟「\(rule.name)」夜间误出/误入围栏")
+        exitedPlaceRuleFence(id: rule.id)
+        enteredPlaceRuleFence(id: rule.id)
+        debugSimStatus = "已触发「\(rule.name)」围栏漂移测试，请看下方日志"
+    }
+    #endif
 }
 
 private final class LocationDelegate: NSObject, CLLocationManagerDelegate {
@@ -1536,3 +3143,87 @@ enum PendingTrackStore {
         return TrackCodec.decode(data)
     }
 }
+
+#if DEBUG
+/// 轻量 GPX 解析器（同时兼容 <trkpt> 和 <wpt>，供 DEBUG 虚拟时钟回放使用）
+private final class DebugGPXParser: NSObject, XMLParserDelegate {
+    struct Point {
+        let lat: Double
+        let lon: Double
+        let ele: Double
+        let speed: Double
+        let timestamp: Date
+    }
+
+    private var points: [Point] = []
+    private var inPoint = false
+    private var curLat: Double?
+    private var curLon: Double?
+    private var curEle: Double = 0
+    private var curSpeed: Double = -1
+    private var curTime: Date?
+    private var currentElement = ""
+    private var currentText = ""
+
+    private let isoFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private let isoBasic: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    static func parse(data: Data) -> [Point] {
+        let delegate = DebugGPXParser()
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        parser.parse()
+        return delegate.points.sorted { $0.timestamp < $1.timestamp }
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String,
+                namespaceURI: String?, qualifiedName qName: String?,
+                attributes attributeDict: [String: String] = [:]) {
+        currentElement = elementName
+        currentText = ""
+        if elementName == "trkpt" || elementName == "wpt" {
+            inPoint = true
+            curLat = attributeDict["lat"].flatMap(Double.init)
+            curLon = attributeDict["lon"].flatMap(Double.init)
+            curEle = 0
+            curSpeed = -1
+            curTime = nil
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if inPoint { currentText += string }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String,
+                namespaceURI: String?, qualifiedName qName: String?) {
+        guard inPoint else { return }
+        let trimmed = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch elementName {
+        case "ele":
+            if let v = Double(trimmed) { curEle = v }
+        case "speed":
+            if let v = Double(trimmed) { curSpeed = v }
+        case "time":
+            curTime = isoFractional.date(from: trimmed) ?? isoBasic.date(from: trimmed)
+        case "trkpt", "wpt":
+            if let lat = curLat, let lon = curLon {
+                let ts = curTime ?? Date().addingTimeInterval(Double(points.count) * 5)
+                points.append(Point(lat: lat, lon: lon, ele: curEle, speed: curSpeed, timestamp: ts))
+            }
+            inPoint = false
+        default:
+            break
+        }
+        currentText = ""
+    }
+}
+#endif

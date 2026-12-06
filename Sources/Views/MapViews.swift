@@ -5,6 +5,20 @@ final class StyledPolyline: MKPolyline {
     var color: UIColor = .systemBlue
     var isDashed: Bool = false
     var lineWidth: CGFloat = 4
+    var isLiveOverlay: Bool = false
+}
+
+final class StyledMultiPolyline: MKMultiPolyline {
+    let color: UIColor
+    let isDashed: Bool
+    let lineWidth: CGFloat
+
+    init(_ polylines: [MKPolyline], color: UIColor, isDashed: Bool, lineWidth: CGFloat) {
+        self.color = color
+        self.isDashed = isDashed
+        self.lineWidth = lineWidth
+        super.init(polylines)
+    }
 }
 
 final class StayAnnotation: NSObject, MKAnnotation {
@@ -18,6 +32,90 @@ final class StayAnnotation: NSObject, MKAnnotation {
         self.coordinate = stay.coordinate.onMap
     }
 }
+
+#if DEBUG
+/// 仅 Debug 模拟时显示的虚拟定位光标（摇杆模式下显示独立小人指示）
+final class DebugCursorAnnotation: NSObject, MKAnnotation {
+    @objc dynamic var coordinate: CLLocationCoordinate2D
+    var isWalker: Bool
+    var speedKmh: Double
+    var isMoving: Bool
+
+    init(coordinate: CLLocationCoordinate2D, isWalker: Bool = false, speedKmh: Double = 0, isMoving: Bool = false) {
+        self.coordinate = coordinate
+        self.isWalker = isWalker
+        self.speedKmh = speedKmh
+        self.isMoving = isMoving
+        super.init()
+    }
+}
+
+/// 摇杆模式下的模拟 GPS 精度半径圆
+final class DebugAccuracyCircle: MKCircle {
+    var strokeUIColor: UIColor = .systemGreen
+}
+
+final class DebugCursorAnnotationView: MKAnnotationView {
+    private let halo = UIView()
+    private let badge = UIView()
+    private let iconView = UIImageView()
+
+    override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
+        super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
+        frame = CGRect(x: 0, y: 0, width: 40, height: 40)
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        canShowCallout = false
+        displayPriority = .required
+
+        halo.frame = CGRect(x: 2, y: 2, width: 36, height: 36)
+        halo.layer.cornerRadius = 18
+        addSubview(halo)
+
+        badge.frame = CGRect(x: 7, y: 7, width: 26, height: 26)
+        badge.layer.cornerRadius = 13
+        badge.layer.borderWidth = 2.5
+        badge.layer.borderColor = UIColor.white.cgColor
+        badge.layer.shadowColor = UIColor.black.cgColor
+        badge.layer.shadowOpacity = 0.28
+        badge.layer.shadowRadius = 4
+        badge.layer.shadowOffset = CGSize(width: 0, height: 1.5)
+        addSubview(badge)
+
+        iconView.frame = CGRect(x: 5, y: 5, width: 16, height: 16)
+        iconView.contentMode = .scaleAspectFit
+        iconView.tintColor = .white
+        badge.addSubview(iconView)
+
+        applyStyle(from: annotation as? DebugCursorAnnotation)
+    }
+
+    func applyStyle(from ann: DebugCursorAnnotation?) {
+        let isWalker = ann?.isWalker ?? false
+        if isWalker {
+            let speed = ann?.speedKmh ?? 0
+            let moving = ann?.isMoving ?? false
+            let symbol = !moving ? "figure.stand" : (speed >= 30 ? "car.fill" : (speed >= 12 ? "bicycle" : "figure.walk"))
+            let tint: UIColor = moving ? .systemOrange : .systemIndigo
+            halo.backgroundColor = tint.withAlphaComponent(0.24)
+            badge.backgroundColor = tint
+            badge.frame = CGRect(x: 5, y: 5, width: 30, height: 30)
+            badge.layer.cornerRadius = 15
+            iconView.frame = CGRect(x: 6, y: 6, width: 18, height: 18)
+            iconView.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(weight: .bold))
+            iconView.isHidden = false
+        } else {
+            halo.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.22)
+            badge.backgroundColor = .systemBlue
+            badge.frame = CGRect(x: 12, y: 12, width: 16, height: 16)
+            badge.layer.cornerRadius = 8
+            iconView.isHidden = true
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+}
+#endif
 
 extension MKCoordinateRegion {
     /// 计算防崩溃、支持跨太平洋/跨日界线的安全地图取景范围（绝不触发 MKMapView setRegion Invalid Region 异常）
@@ -64,22 +162,36 @@ struct DayRouteMapView: UIViewRepresentable {
     let pendingPoints: [TrackPoint]
     let stays: [Stay]
     let currentLocation: CLLocation?
+    var dayKey: Date? = nil
+    var useFlatElevation: Bool = false
     var isSleeping: Bool = false
     var sleepingStayID: UUID? = nil
     var isFollowingUser: Binding<Bool> = .constant(false)
     var centerOnUserToken: Int = 0
+    var isDebugSimulating: Bool = false
+    var isDebugWalker: Bool = false
+    var debugWalkerMoving: Bool = false
+    var debugWalkerSpeedKmh: Double = 0
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
     func makeUIView(context: Context) -> MKMapView {
         let map = MKMapView()
-        let config = MKStandardMapConfiguration(elevationStyle: .realistic)
+        let config = MKStandardMapConfiguration(elevationStyle: useFlatElevation ? .flat : .realistic)
         config.pointOfInterestFilter = .excludingAll
         map.preferredConfiguration = config
         map.delegate = context.coordinator
-        map.showsUserLocation = (currentLocation != nil && !isSleeping)
+        map.showsUserLocation = (currentLocation != nil && !isDebugSimulating)
         map.showsCompass = true
         return map
+    }
+
+    static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
+        coordinator.pendingRegionWorkItem?.cancel()
+        coordinator.pendingRegionWorkItem = nil
+        map.removeOverlays(map.overlays)
+        map.removeAnnotations(map.annotations)
+        map.delegate = nil
     }
 
     func updateUIView(_ map: MKMapView, context: Context) {
@@ -88,26 +200,50 @@ struct DayRouteMapView: UIViewRepresentable {
         map.isZoomEnabled = true
         map.isScrollEnabled = true
 
-        let showLive = (currentLocation != nil && !isSleeping)
+        let showLive = (currentLocation != nil && !isDebugSimulating)
         if map.showsUserLocation != showLive {
             map.showsUserLocation = showLive
+        }
+        #if DEBUG
+        context.coordinator.syncDebugCursor(
+            map: map,
+            active: isDebugSimulating,
+            coordinate: currentLocation?.coordinate.onMap,
+            isWalker: isDebugWalker,
+            speedKmh: debugWalkerSpeedKmh,
+            isMoving: debugWalkerMoving,
+            accuracyMeters: isDebugWalker ? (currentLocation?.horizontalAccuracy ?? 0) : 0
+        )
+        #endif
+
+        // 切换日期时直接复用同一个 MKMapView（不再通过 .id 销毁重建），仅重置取景标记并取消未执行的旧取景任务
+        let isDaySwitch = (dayKey != context.coordinator.lastDayKey)
+        let hadPreviousDay = (context.coordinator.lastDayKey != nil)
+        if isDaySwitch {
+            context.coordinator.lastDayKey = dayKey
+            context.coordinator.hasFittedInitialRegion = false
+            context.coordinator.userHasInteracted = false
+            context.coordinator.pendingRegionWorkItem?.cancel()
+            context.coordinator.pendingRegionWorkItem = nil
         }
 
         let activeSleepID = isSleeping ? sleepingStayID : nil
         context.coordinator.sleepingStayID = activeSleepID
-        let staysSig = stays.map { "\($0.id.uuidString):\($0.displayName):\($0.categoryRaw ?? ""):\($0.isLandmark)" }.joined(separator: ",")
-        let signature = "\(chunks.map(\.id.uuidString).joined())|\(pendingPoints.count)|\(staysSig)|\(showLive)|\(activeSleepID?.uuidString ?? "")"
+        let chunksSig = chunks.map {
+            "\($0.id.uuidString):\($0.pointCount):\(Int($0.distance.rounded())):\($0.modeRaw)"
+        }.joined(separator: ",")
+        let staysSig = stays.map { "\($0.id.uuidString):\($0.displayName):\($0.categoryRaw ?? ""):\($0.isLandmark)" }.joined(separator: ",") + "|\(activeSleepID?.uuidString ?? "")"
+        let liveCoordKey = currentLocation.map { String(format: "%.5f,%.5f", $0.coordinate.latitude, $0.coordinate.longitude) } ?? ""
+        let liveSig = "\(pendingPoints.count)|\(liveCoordKey)|\(chunks.last?.id.uuidString ?? "")|\(chunks.last?.pointCount ?? 0)"
         var allCoords: [CLLocationCoordinate2D] = []
 
-        // 轨迹/停留点/实时点有变化时，只刷新绘制内容，不动视角
-        if context.coordinator.lastSignature != signature {
-            context.coordinator.lastSignature = signature
+        // 分离历史轨迹层、实时轨迹层与停留标注层：GPS 刷新时不再全量重建历史轨迹与标注
+        if context.coordinator.lastChunksSignature != chunksSig {
+            context.coordinator.lastChunksSignature = chunksSig
+            let oldChunks = map.overlays.compactMap { $0 as? StyledPolyline }.filter { !$0.isLiveOverlay }
+            if !oldChunks.isEmpty { map.removeOverlays(oldChunks) }
 
-            map.removeOverlays(map.overlays)
-            map.removeAnnotations(map.annotations.filter { !($0 is MKUserLocation) })
-
-            var lastTrackCoord: CLLocationCoordinate2D?
-
+            var lastCoord: CLLocationCoordinate2D?
             for chunk in chunks {
                 let pts = chunk.points
                 guard pts.count >= 2 else { continue }
@@ -116,37 +252,51 @@ struct DayRouteMapView: UIViewRepresentable {
                 poly.color = chunk.mode.uiColor
                 poly.isDashed = (chunk.mode == .subway || chunk.mode == .flying)
                 poly.lineWidth = chunk.mode == .flying ? 2.5 : 4.5
+                poly.isLiveOverlay = false
                 map.addOverlay(poly)
-                allCoords.append(contentsOf: coords)
-                lastTrackCoord = coords.last
+                if !context.coordinator.hasFittedInitialRegion {
+                    allCoords.append(contentsOf: coords)
+                }
+                lastCoord = coords.last
             }
+            context.coordinator.lastChunkEndCoord = lastCoord
+        }
 
+        if context.coordinator.lastLiveSignature != liveSig {
+            context.coordinator.lastLiveSignature = liveSig
+            let oldLive = map.overlays.compactMap { $0 as? StyledPolyline }.filter { $0.isLiveOverlay }
+            if !oldLive.isEmpty { map.removeOverlays(oldLive) }
+
+            var lastTrackCoord = context.coordinator.lastChunkEndCoord
             if pendingPoints.count >= 2 {
                 var coords = pendingPoints.map { $0.coordinate.onMap }
                 let poly = StyledPolyline(coordinates: &coords, count: coords.count)
                 poly.color = .systemBlue
                 poly.lineWidth = 4.5
+                poly.isLiveOverlay = true
                 map.addOverlay(poly)
-                allCoords.append(contentsOf: coords)
+                if !context.coordinator.hasFittedInitialRegion {
+                    allCoords.append(contentsOf: coords)
+                }
                 lastTrackCoord = coords.last
             } else if let pending = pendingPoints.last {
                 let pt = pending.coordinate.onMap
-                allCoords.append(pt)
+                if !context.coordinator.hasFittedInitialRegion { allCoords.append(pt) }
                 if let prev = lastTrackCoord {
                     var bridge = [prev, pt]
                     let poly = StyledPolyline(coordinates: &bridge, count: 2)
                     poly.color = UIColor.systemBlue.withAlphaComponent(0.6)
                     poly.isDashed = true
                     poly.lineWidth = 3.0
+                    poly.isLiveOverlay = true
                     map.addOverlay(poly)
                 }
                 lastTrackCoord = pt
             }
 
-            // Visually bridge small live GPS gap (<= 2.5 km) to user's current blue dot
             if let loc = currentLocation {
                 let liveCoord = loc.coordinate.onMap
-                allCoords.append(liveCoord)
+                if !context.coordinator.hasFittedInitialRegion { allCoords.append(liveCoord) }
                 if let last = lastTrackCoord {
                     let d = CLLocation(latitude: last.latitude, longitude: last.longitude)
                         .distance(from: CLLocation(latitude: liveCoord.latitude, longitude: liveCoord.longitude))
@@ -156,20 +306,43 @@ struct DayRouteMapView: UIViewRepresentable {
                         poly.color = UIColor.systemBlue.withAlphaComponent(0.55)
                         poly.isDashed = true
                         poly.lineWidth = 3.0
+                        poly.isLiveOverlay = true
                         map.addOverlay(poly)
                     }
                 }
             }
+        }
 
+        if context.coordinator.lastStaysSignature != staysSig {
+            context.coordinator.lastStaysSignature = staysSig
+            let oldStays = map.annotations.filter { $0 is StayAnnotation }
+            if !oldStays.isEmpty { map.removeAnnotations(oldStays) }
             for stay in stays {
                 let ann = StayAnnotation(stay: stay)
                 map.addAnnotation(ann)
-                allCoords.append(ann.coordinate)
+                if !context.coordinator.hasFittedInitialRegion {
+                    allCoords.append(ann.coordinate)
+                }
             }
         }
 
         // 苹果地图同款跟随模式：开启时使用 MKUserTrackingMode.follow 平滑跟随蓝点，手动拖动地图后自动解除
         if isFollowingUser.wrappedValue {
+            #if DEBUG
+            if isDebugSimulating {
+                if let target = currentLocation?.coordinate.onMap, CLLocationCoordinate2DIsValid(target) {
+                    if centerOnUserToken != context.coordinator.lastCenterUserToken {
+                        context.coordinator.lastCenterUserToken = centerOnUserToken
+                        let region = MKCoordinateRegion(center: target, latitudinalMeters: 900, longitudinalMeters: 900)
+                        map.setRegion(region, animated: true)
+                    } else {
+                        map.setCenter(target, animated: true)
+                    }
+                    context.coordinator.hasFittedInitialRegion = true
+                }
+                return
+            }
+            #endif
             if map.showsUserLocation {
                 if map.userTrackingMode != .follow {
                     map.setUserTrackingMode(.follow, animated: true)
@@ -193,24 +366,49 @@ struct DayRouteMapView: UIViewRepresentable {
             map.setUserTrackingMode(.none, animated: false)
         }
 
-        // 仅在首次加载（或外部通过 .id 重置 Coordinator）时自动取景一次。
-        // 此后无论 pendingPoints / currentLocation 如何刷新，都不再重置用户视角。
+        // 仅在首次加载或切换日期时自动取景一次；此后无论 pendingPoints / currentLocation 如何刷新，都不再重置用户视角。
         guard !context.coordinator.hasFittedInitialRegion else { return }
 
+        if allCoords.isEmpty && !stays.isEmpty {
+            allCoords = stays.map { $0.coordinate.onMap }
+        }
+
         // 使用支持跨日界线且严格限幅的安全区域计算，防止跨洲轨迹触发 MKMapView Invalid Region 闪退
+        let targetRegion: MKCoordinateRegion?
         if let region = MKCoordinateRegion.safeFitting(allCoords, paddingFactor: 1.55, minDelta: 0.008) {
-            map.setRegion(region, animated: false)
-            context.coordinator.hasFittedInitialRegion = true
+            targetRegion = region
         } else if let loc = currentLocation, CLLocationCoordinate2DIsValid(loc.coordinate.onMap) {
-            let region = MKCoordinateRegion(center: loc.coordinate.onMap, latitudinalMeters: 2000, longitudinalMeters: 2000)
-            map.setRegion(region, animated: false)
+            targetRegion = MKCoordinateRegion(center: loc.coordinate.onMap, latitudinalMeters: 2000, longitudinalMeters: 2000)
+        } else {
+            targetRegion = nil
+        }
+
+        if let region = targetRegion {
             context.coordinator.hasFittedInitialRegion = true
+            context.coordinator.pendingRegionWorkItem?.cancel()
+            if isDaySwitch && hadPreviousDay {
+                // 快速连点翻天时对地图取景做 90ms 防抖，避免中间一闪而过的日期反复拉取地图瓦片导致 CPU 飙升与发热
+                let coordinator = context.coordinator
+                let work = DispatchWorkItem { [weak map, weak coordinator] in
+                    guard let map, let coordinator, !coordinator.userHasInteracted else { return }
+                    map.setRegion(region, animated: false)
+                }
+                coordinator.pendingRegionWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: work)
+            } else {
+                map.setRegion(region, animated: false)
+            }
         }
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
         var parent: DayRouteMapView
-        var lastSignature: String = ""
+        var lastDayKey: Date?
+        var pendingRegionWorkItem: DispatchWorkItem?
+        var lastChunksSignature: String = ""
+        var lastLiveSignature: String = ""
+        var lastStaysSignature: String = ""
+        var lastChunkEndCoord: CLLocationCoordinate2D?
         /// 是否已经完成首次自动取景（只允许一次）
         var hasFittedInitialRegion = false
         var lastCenterUserToken: Int = 0
@@ -218,6 +416,81 @@ struct DayRouteMapView: UIViewRepresentable {
         var userHasInteracted = false
         /// 休眠态下需要挂 Zzz 睡眠动画的当前停留点 ID
         var sleepingStayID: UUID?
+        #if DEBUG
+        private var debugCursorAnnotation: DebugCursorAnnotation?
+        private var debugAccuracyCircle: DebugAccuracyCircle?
+        private var lastDebugCircleCoord: CLLocationCoordinate2D?
+        private var lastDebugCircleAccuracy: Double = 0
+
+        func syncDebugCursor(
+            map: MKMapView,
+            active: Bool,
+            coordinate: CLLocationCoordinate2D?,
+            isWalker: Bool = false,
+            speedKmh: Double = 0,
+            isMoving: Bool = false,
+            accuracyMeters: Double = 0
+        ) {
+            guard active, let coord = coordinate, CLLocationCoordinate2DIsValid(coord) else {
+                if let existing = debugCursorAnnotation {
+                    map.removeAnnotation(existing)
+                    debugCursorAnnotation = nil
+                }
+                if let circle = debugAccuracyCircle {
+                    map.removeOverlay(circle)
+                    debugAccuracyCircle = nil
+                }
+                lastDebugCircleCoord = nil
+                lastDebugCircleAccuracy = 0
+                return
+            }
+            if let existing = debugCursorAnnotation {
+                let coordChanged = abs(existing.coordinate.latitude - coord.latitude) > 1e-6
+                    || abs(existing.coordinate.longitude - coord.longitude) > 1e-6
+                let styleChanged = existing.isWalker != isWalker || existing.isMoving != isMoving || abs(existing.speedKmh - speedKmh) > 0.5
+                existing.isWalker = isWalker
+                existing.speedKmh = speedKmh
+                existing.isMoving = isMoving
+                if coordChanged {
+                    UIView.animate(withDuration: 0.35) {
+                        existing.coordinate = coord
+                    }
+                }
+                if styleChanged, let view = map.view(for: existing) as? DebugCursorAnnotationView {
+                    view.applyStyle(from: existing)
+                }
+            } else {
+                let ann = DebugCursorAnnotation(coordinate: coord, isWalker: isWalker, speedKmh: speedKmh, isMoving: isMoving)
+                debugCursorAnnotation = ann
+                map.addAnnotation(ann)
+            }
+            let targetAccuracy = isWalker ? accuracyMeters : 0
+            let circleChanged: Bool = {
+                if targetAccuracy <= 0 { return debugAccuracyCircle != nil }
+                guard let prev = lastDebugCircleCoord, debugAccuracyCircle != nil else { return true }
+                return abs(prev.latitude - coord.latitude) > 1e-6
+                    || abs(prev.longitude - coord.longitude) > 1e-6
+                    || abs(lastDebugCircleAccuracy - targetAccuracy) > 0.5
+            }()
+            if circleChanged {
+                if let oldCircle = debugAccuracyCircle {
+                    map.removeOverlay(oldCircle)
+                    debugAccuracyCircle = nil
+                }
+                if targetAccuracy > 0 {
+                    let circle = DebugAccuracyCircle(center: coord, radius: targetAccuracy)
+                    circle.strokeUIColor = targetAccuracy <= 15 ? .systemGreen : (targetAccuracy <= 45 ? .systemYellow : (targetAccuracy <= 150 ? .systemOrange : .systemRed))
+                    debugAccuracyCircle = circle
+                    lastDebugCircleCoord = coord
+                    lastDebugCircleAccuracy = targetAccuracy
+                    map.addOverlay(circle)
+                } else {
+                    lastDebugCircleCoord = nil
+                    lastDebugCircleAccuracy = 0
+                }
+            }
+        }
+        #endif
 
         init(parent: DayRouteMapView) {
             self.parent = parent
@@ -251,10 +524,25 @@ struct DayRouteMapView: UIViewRepresentable {
         func mapView(_ mapView: MKMapView, regionWillChangeAnimated animated: Bool) {
             if Self.hasActiveGesture(in: mapView) {
                 userHasInteracted = true
+                #if DEBUG
+                if parent.isDebugSimulating && parent.isFollowingUser.wrappedValue {
+                    let binding = parent.isFollowingUser
+                    DispatchQueue.main.async { binding.wrappedValue = false }
+                }
+                #endif
             }
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            #if DEBUG
+            if let circle = overlay as? DebugAccuracyCircle {
+                let r = MKCircleRenderer(circle: circle)
+                r.fillColor = circle.strokeUIColor.withAlphaComponent(0.12)
+                r.strokeColor = circle.strokeUIColor.withAlphaComponent(0.65)
+                r.lineWidth = 1.5
+                return r
+            }
+            #endif
             if let poly = overlay as? StyledPolyline {
                 let renderer = MKPolylineRenderer(polyline: poly)
                 renderer.strokeColor = poly.color
@@ -268,6 +556,16 @@ struct DayRouteMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            #if DEBUG
+            if let debugAnn = annotation as? DebugCursorAnnotation {
+                let id = "debugCursor"
+                let view = (mapView.dequeueReusableAnnotationView(withIdentifier: id) as? DebugCursorAnnotationView)
+                    ?? DebugCursorAnnotationView(annotation: debugAnn, reuseIdentifier: id)
+                view.annotation = debugAnn
+                view.applyStyle(from: debugAnn)
+                return view
+            }
+            #endif
             guard let stayAnn = annotation as? StayAnnotation else { return nil }
             let id = "stayPin"
             let view = (mapView.dequeueReusableAnnotationView(withIdentifier: id) as? MKMarkerAnnotationView)
@@ -350,7 +648,7 @@ struct WorldFootprintMapView: UIViewRepresentable {
     func makeUIView(context: Context) -> MKMapView {
         let map = MKMapView()
         map.delegate = context.coordinator
-        let config = MKStandardMapConfiguration(elevationStyle: .realistic, emphasisStyle: .muted)
+        let config = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
         config.pointOfInterestFilter = .excludingAll
         map.preferredConfiguration = config
         map.showsCompass = false
@@ -359,30 +657,64 @@ struct WorldFootprintMapView: UIViewRepresentable {
         return map
     }
 
+    static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
+        coordinator.routeBuildTask?.cancel()
+        coordinator.routeBuildTask = nil
+        map.removeOverlays(map.overlays)
+        map.removeAnnotations(map.annotations)
+        map.delegate = nil
+    }
+
     func updateUIView(_ map: MKMapView, context: Context) {
         let sig = "\(stays.count)|\(chunks.count)|\(showRoutes)"
         guard context.coordinator.lastSignature != sig else { return }
         context.coordinator.lastSignature = sig
+        context.coordinator.routeBuildTask?.cancel()
 
         map.removeOverlays(map.overlays)
         map.removeAnnotations(map.annotations)
 
-        var coords: [CLLocationCoordinate2D] = []
-
         if showRoutes {
-            for chunk in chunks {
-                let pts = chunk.points.simplified(tolerance: 30)
-                guard pts.count >= 2 else { continue }
-                var line = pts.map { $0.coordinate.onMap }
-                let poly = StyledPolyline(coordinates: &line, count: line.count)
-                poly.color = chunk.mode.uiColor.withAlphaComponent(0.75)
-                poly.isDashed = (chunk.mode == .flying)
-                poly.lineWidth = 2.5
-                map.addOverlay(poly)
-                if let first = line.first { coords.append(first) }
-                if let last = line.last { coords.append(last) }
+            // 后台抽稀并按交通方式合并为最多 ~6 个 MKMultiPolyline，彻底消除主线程 800ms+ 卡顿与数百个独立瓦片缓存暴涨
+            let chunksSnap = chunks
+            let coordinator = context.coordinator
+            coordinator.routeBuildTask = Task.detached(priority: .userInitiated) { [weak map, weak coordinator] in
+                var grouped: [MovementMode: [MKPolyline]] = [:]
+                var coords: [CLLocationCoordinate2D] = []
+                for chunk in chunksSnap {
+                    if Task.isCancelled { return }
+                    let pts = chunk.points.simplified(tolerance: 120)
+                    guard pts.count >= 2 else { continue }
+                    var line = pts.map { $0.coordinate.onMap }
+                    let poly = (chunk.mode == .flying)
+                        ? MKGeodesicPolyline(coordinates: &line, count: line.count)
+                        : MKPolyline(coordinates: &line, count: line.count)
+                    grouped[chunk.mode, default: []].append(poly)
+                    if let first = line.first { coords.append(first) }
+                    if let last = line.last { coords.append(last) }
+                }
+                let overlays: [MKOverlay] = grouped.map { mode, polys in
+                    StyledMultiPolyline(
+                        polys,
+                        color: mode.uiColor.withAlphaComponent(0.75),
+                        isDashed: mode == .flying,
+                        lineWidth: 2.5
+                    )
+                }
+                let region = Self.computeRegion(for: coords)
+                await MainActor.run { [weak map, weak coordinator] in
+                    guard let map, let coordinator, !Task.isCancelled, coordinator.lastSignature == sig else { return }
+                    map.removeOverlays(map.overlays)
+                    if !overlays.isEmpty {
+                        map.addOverlays(overlays)
+                    }
+                    if let region {
+                        map.setRegion(region, animated: false)
+                    }
+                }
             }
         } else {
+            var coords: [CLLocationCoordinate2D] = []
             // Use fine ~0.18° grid (~18 km) so intercontinental footprints (e.g. China + Canada) don't over-collapse domestic cities
             let validStays = stays.filter { $0.latitude.isFinite && $0.longitude.isFinite }
             let cell = 0.18
@@ -400,48 +732,50 @@ struct WorldFootprintMapView: UIViewRepresentable {
                 map.addAnnotation(ann)
                 coords.append(ann.coordinate)
             }
-        }
-
-        if !coords.isEmpty {
-            let lats = coords.map(\.latitude).sorted()
-            let lons = coords.map(\.longitude).sorted()
-            if let firstLat = lats.first, let lastLat = lats.last,
-               let firstLon = lons.first, let lastLon = lons.last {
-                let rawLonSpan = lastLon - firstLon
-                if rawLonSpan > 150 {
-                    let medLat = lats[lats.count / 2]
-                    let medLon = lons[lons.count / 2]
-                    let localCoords = coords.filter { abs($0.longitude - medLon) < 60 }
-                    let localLats = localCoords.map(\.latitude)
-                    let localLons = localCoords.map(\.longitude)
-                    let minLat = localLats.min() ?? medLat - 15
-                    let maxLat = localLats.max() ?? medLat + 15
-                    let minLon = localLons.min() ?? medLon - 20
-                    let maxLon = localLons.max() ?? medLon + 20
-                    let region = MKCoordinateRegion(
-                        center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2),
-                        span: MKCoordinateSpan(
-                            latitudeDelta: min(75, max(24, (maxLat - minLat) * 1.4)),
-                            longitudeDelta: min(95, max(30, (maxLon - minLon) * 1.4))
-                        )
-                    )
-                    map.setRegion(region, animated: false)
-                } else {
-                    let region = MKCoordinateRegion(
-                        center: CLLocationCoordinate2D(latitude: (firstLat + lastLat) / 2, longitude: (firstLon + lastLon) / 2),
-                        span: MKCoordinateSpan(
-                            latitudeDelta: min(120, max(12, (lastLat - firstLat) * 1.4)),
-                            longitudeDelta: min(175, max(16, rawLonSpan * 1.4))
-                        )
-                    )
-                    map.setRegion(region, animated: false)
-                }
+            if let region = Self.computeRegion(for: coords) {
+                map.setRegion(region, animated: false)
             }
+        }
+    }
+
+    nonisolated private static func computeRegion(for coords: [CLLocationCoordinate2D]) -> MKCoordinateRegion? {
+        guard !coords.isEmpty else { return nil }
+        let lats = coords.map(\.latitude).sorted()
+        let lons = coords.map(\.longitude).sorted()
+        guard let firstLat = lats.first, let lastLat = lats.last,
+              let firstLon = lons.first, let lastLon = lons.last else { return nil }
+        let rawLonSpan = lastLon - firstLon
+        if rawLonSpan > 150 {
+            let medLat = lats[lats.count / 2]
+            let medLon = lons[lons.count / 2]
+            let localCoords = coords.filter { abs($0.longitude - medLon) < 60 }
+            let localLats = localCoords.map(\.latitude)
+            let localLons = localCoords.map(\.longitude)
+            let minLat = localLats.min() ?? medLat - 15
+            let maxLat = localLats.max() ?? medLat + 15
+            let minLon = localLons.min() ?? medLon - 20
+            let maxLon = localLons.max() ?? medLon + 20
+            return MKCoordinateRegion(
+                center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2),
+                span: MKCoordinateSpan(
+                    latitudeDelta: min(75, max(24, (maxLat - minLat) * 1.4)),
+                    longitudeDelta: min(95, max(30, (maxLon - minLon) * 1.4))
+                )
+            )
+        } else {
+            return MKCoordinateRegion(
+                center: CLLocationCoordinate2D(latitude: (firstLat + lastLat) / 2, longitude: (firstLon + lastLon) / 2),
+                span: MKCoordinateSpan(
+                    latitudeDelta: min(120, max(12, (lastLat - firstLat) * 1.4)),
+                    longitudeDelta: min(175, max(16, rawLonSpan * 1.4))
+                )
+            )
         }
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
         var lastSignature = ""
+        var routeBuildTask: Task<Void, Never>?
 
         private lazy var footprintDotImage: UIImage = Self.makeFootprintDotImage()
 
@@ -463,6 +797,15 @@ struct WorldFootprintMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            if let multi = overlay as? StyledMultiPolyline {
+                let r = MKMultiPolylineRenderer(multiPolyline: multi)
+                r.strokeColor = multi.color
+                r.lineWidth = multi.lineWidth
+                r.lineCap = .round
+                r.lineJoin = .round
+                if multi.isDashed { r.lineDashPattern = [5, 5] }
+                return r
+            }
             if let poly = overlay as? StyledPolyline {
                 let r = MKPolylineRenderer(polyline: poly)
                 r.strokeColor = poly.color

@@ -7,6 +7,8 @@ import CoreLocation
 struct GPSSignalBadge: View {
     let location: CLLocation?
     var showAccuracyText: Bool = false
+    var isBatteryMode: Bool = false
+    var onRefresh: (() -> Void)? = nil
 
     @State private var popoverTrigger = 0
     @State private var showHelp = false
@@ -40,7 +42,7 @@ struct GPSSignalBadge: View {
         case 3: return "信号良好"
         case 2: return "信号一般"
         case 1: return "信号较弱"
-        default: return "等待定位"
+        default: return isBatteryMode ? "待检测" : "等待定位"
         }
     }
 
@@ -76,12 +78,14 @@ struct GPSSignalBadge: View {
         }
         .buttonStyle(.plain)
         .background(
-            AlwaysPopoverAnchor(trigger: popoverTrigger, layoutTrigger: showHelp) {
+            AlwaysPopoverAnchor(trigger: popoverTrigger, layoutTrigger: showHelp, width: 268) {
                 GPSSignalPopoverContent(
                     location: location,
                     level: level,
                     barColor: barColor,
                     statusTitle: statusTitle,
+                    isBatteryMode: isBatteryMode,
+                    onRefresh: onRefresh,
                     showHelp: $showHelp
                 )
             }
@@ -95,9 +99,12 @@ private struct GPSSignalPopoverContent: View {
     let level: Int
     let barColor: Color
     let statusTitle: String
+    let isBatteryMode: Bool
+    let onRefresh: (() -> Void)?
     @Binding var showHelp: Bool
 
     @State private var copied = false
+    @State private var probing = false
 
     private var accuracyMetersText: String {
         guard let acc = location?.horizontalAccuracy, acc > 0 else { return "--" }
@@ -111,9 +118,7 @@ private struct GPSSignalPopoverContent: View {
 
     private var timeText: String {
         guard let ts = location?.timestamp else { return "—" }
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        return f.string(from: ts)
+        return Formatters.string(ts, format: "yyyy-MM-dd HH:mm:ss", localeID: "en_US_POSIX")
     }
 
     var body: some View {
@@ -147,6 +152,34 @@ private struct GPSSignalPopoverContent: View {
                             .padding(.vertical, 3)
                             .background(barColor, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         Spacer(minLength: 4)
+                        if let onRefresh {
+                            Button {
+                                Haptics.selection()
+                                probing = true
+                                onRefresh()
+                                Task {
+                                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                                    await MainActor.run { probing = false }
+                                }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    if probing {
+                                        ProgressView().scaleEffect(0.65)
+                                    } else {
+                                        Image(systemName: "arrow.clockwise")
+                                            .font(.system(size: 11, weight: .semibold))
+                                    }
+                                    Text(probing ? "检测中" : "测信号")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .foregroundColor(.blue)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.blue.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(probing)
+                        }
                         Button {
                             Haptics.selection()
                             showHelp.toggle()
@@ -195,7 +228,9 @@ private struct GPSSignalPopoverContent: View {
             }
 
             if showHelp {
-                Text("精度表示 GPS 水平误差半径（米）。≤15 米为极佳，≤35 米为良好，≤80 米为一般；室内或省电模式下数值可能偏大。")
+                Text(isBatteryMode
+                     ? "省电模式不常驻 GPS，此处显示最近一次定位信号；点击「测信号」可单次测试当前定位精度（≤15m 极佳，≤35m 良好，≤80m 一般），测完即关不增耗电。"
+                     : "精度表示 GPS 水平误差半径（米）。≤15 米为极佳，≤35 米为良好，≤80 米为一般；室内或省电模式下数值可能偏大。")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -203,7 +238,7 @@ private struct GPSSignalPopoverContent: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .frame(width: 260, alignment: .leading)
+        .frame(width: 268, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
     }
 }
@@ -243,6 +278,7 @@ private final class PopoverPresenter: NSObject, UIPopoverPresentationControllerD
 
         let doPresent: () -> Void = { [weak self, weak anchor, weak presenter] in
             guard let self, self.requestID == currentID, let anchor, anchor.window != nil, let presenter else { return }
+            guard !presenter.isBeingDismissed, !presenter.isBeingPresented, presenter.transitionCoordinator == nil, presenter.presentedViewController == nil else { return }
             let host = PopoverHostingController(rootView: content)
             host.modalPresentationStyle = .popover
             host.view.backgroundColor = .clear
@@ -267,14 +303,13 @@ private final class PopoverPresenter: NSObject, UIPopoverPresentationControllerD
         }
 
         if let existing = presenter.presentedViewController {
+            // 严禁越权 dismiss 非本 PopoverPresenter 持有的 SwiftUI Sheet / Alert / Menu
+            guard existing === self.activeController else { return }
             if existing.isBeingDismissed {
-                // Wait for UIKit's in-flight dismissal animation to complete before presenting.
                 if let tc = existing.transitionCoordinator {
                     tc.animate(alongsideTransition: nil) { _ in
                         DispatchQueue.main.async { doPresent() }
                     }
-                } else {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { doPresent() }
                 }
             } else if existing.isBeingPresented {
                 if let tc = existing.transitionCoordinator {
@@ -283,11 +318,6 @@ private final class PopoverPresenter: NSObject, UIPopoverPresentationControllerD
                             guard self.requestID == currentID else { return }
                             existing.dismiss(animated: false) { doPresent() }
                         }
-                    }
-                } else {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-                        guard self.requestID == currentID else { return }
-                        existing.dismiss(animated: false) { doPresent() }
                     }
                 }
             } else {
@@ -389,7 +419,7 @@ struct OnThisDayMemoryCard: View {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(Color(.tertiarySystemFill))
                     if didLoadPhoto {
-                        PlaceIcon(category: memory.stay.category, isLandmark: memory.stay.isLandmark, size: 26)
+                        PlaceIcon(category: memory.stay.category, categoryRaw: memory.stay.categoryRaw, isLandmark: memory.stay.isLandmark, size: 26)
                     } else {
                         Image(systemName: "photo")
                             .font(.subheadline)
@@ -401,11 +431,12 @@ struct OnThisDayMemoryCard: View {
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             VStack(alignment: .leading, spacing: 3) {
-                Text("\(memory.year) 年（\(memory.yearsAgo) 年前）")
+                Text("\(String(memory.year)) 年（\(memory.yearsAgo) 年前）")
                     .font(.caption2.bold())
                     .foregroundColor(.orange)
                 Text(memory.stay.displayName)
                     .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.primary)
                     .lineLimit(1)
                 if let sub = memory.stay.subtitle {
                     Text(sub)
@@ -414,9 +445,15 @@ struct OnThisDayMemoryCard: View {
                         .lineLimit(1)
                 }
             }
+
+            Spacer(minLength: 2)
+
+            Image(systemName: "chevron.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundColor(Color(.tertiaryLabel))
         }
         .padding(12)
-        .frame(minWidth: 170, maxWidth: 230, alignment: .leading)
+        .frame(minWidth: 178, maxWidth: 240, alignment: .leading)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .task(id: memory.id) {
             photoItem = await StintPhotoFetcher.shared.dayPhotoItem(
@@ -497,11 +534,40 @@ struct PassportDataEditorSheet: View {
     @State private var cityGroups: [CityGroup] = []
     @State private var isLoading = true
 
-    @State private var editingBorder: BorderStampRecord?
-    @State private var showAddBorder = false
-    @State private var renamingCity: CityGroup?
+    private enum ActiveSheet: Identifiable {
+        case editBorder(BorderStampRecord)
+        case addBorder
+
+        var id: String {
+            switch self {
+            case .editBorder(let r): return "edit.\(r.id)"
+            case .addBorder: return "add"
+            }
+        }
+    }
+
+    private enum ActiveAlert: Identifiable {
+        case renameCity(CityGroup)
+        case confirmDelete(DeleteTarget)
+
+        var id: String {
+            switch self {
+            case .renameCity(let c): return "rename.\(c.id)"
+            case .confirmDelete(let t): return "delete.\(t.id.uuidString)"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .renameCity: return "批量修改城市名称"
+            case .confirmDelete: return "确定删除吗？"
+            }
+        }
+    }
+
+    @State private var activeSheet: ActiveSheet?
+    @State private var activeAlert: ActiveAlert?
     @State private var newCityName = ""
-    @State private var confirmDeleteTarget: DeleteTarget?
 
     struct CountryGroup: Identifiable, Sendable {
         let id: String // code
@@ -581,7 +647,7 @@ struct PassportDataEditorSheet: View {
                     if tab == .borders {
                         Button {
                             Haptics.selection()
-                            showAddBorder = true
+                            activeSheet = .addBorder
                         } label: {
                             Label("添加", systemImage: "plus")
                         }
@@ -597,40 +663,47 @@ struct PassportDataEditorSheet: View {
             .task(id: "\(store.stays.count)-\(borderOverrides.revision)") {
                 await reloadData()
             }
-            .sheet(item: $editingBorder) { record in
-                BorderStampEditForm(
-                    initial: record,
-                    isNew: false,
-                    visitedCountryCodes: countryGroups.map(\.id)
-                ) { saved in
-                    borderOverrides.saveStamp(saved)
-                    Haptics.success()
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .editBorder(let record):
+                    BorderStampEditForm(
+                        initial: record,
+                        isNew: false,
+                        visitedCountryCodes: countryGroups.map(\.id)
+                    ) { saved in
+                        borderOverrides.saveStamp(saved)
+                        Haptics.success()
+                    }
+                case .addBorder:
+                    let defaultCode = countryGroups.first(where: { $0.id != "CN" })?.id ?? "JP"
+                    BorderStampEditForm(
+                        initial: BorderStampRecord(
+                            id: "manual.\(UUID().uuidString)",
+                            isEntry: true,
+                            countryCode: defaultCode,
+                            date: Date(),
+                            port: "",
+                            byAir: true,
+                            days: 1
+                        ),
+                        isNew: true,
+                        visitedCountryCodes: countryGroups.map(\.id)
+                    ) { saved in
+                        borderOverrides.saveStamp(saved)
+                        Haptics.success()
+                    }
                 }
             }
-            .sheet(isPresented: $showAddBorder) {
-                let defaultCode = countryGroups.first(where: { $0.id != "CN" })?.id ?? "JP"
-                BorderStampEditForm(
-                    initial: BorderStampRecord(
-                        id: "manual.\(UUID().uuidString)",
-                        isEntry: true,
-                        countryCode: defaultCode,
-                        date: Date(),
-                        port: "",
-                        byAir: true,
-                        days: 1
-                    ),
-                    isNew: true,
-                    visitedCountryCodes: countryGroups.map(\.id)
-                ) { saved in
-                    borderOverrides.saveStamp(saved)
-                    Haptics.success()
-                }
-            }
-            .alert("批量修改城市名称", isPresented: Binding(get: { renamingCity != nil }, set: { if !$0 { renamingCity = nil } })) {
-                TextField("新的城市名", text: $newCityName)
-                Button("取消", role: .cancel) { renamingCity = nil }
-                Button("保存") {
-                    if let target = renamingCity {
+            .alert(
+                activeAlert?.title ?? "",
+                isPresented: Binding(get: { activeAlert != nil }, set: { if !$0 { activeAlert = nil } }),
+                presenting: activeAlert
+            ) { alert in
+                switch alert {
+                case .renameCity(let target):
+                    TextField("新的城市名", text: $newCityName)
+                    Button("取消", role: .cancel) { activeAlert = nil }
+                    Button("保存") {
                         let cleaned = newCityName.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !cleaned.isEmpty && cleaned != target.city {
                             let updated = store.stays.filter { target.stayIDs.contains($0.id) }.map { stay -> Stay in
@@ -641,27 +714,23 @@ struct PassportDataEditorSheet: View {
                             store.updateStaysBatch(updated)
                             Haptics.success()
                         }
+                        activeAlert = nil
                     }
-                    renamingCity = nil
+                case .confirmDelete(let target):
+                    Button("确认删除", role: .destructive) {
+                        store.deleteStays(ids: target.stayIDs)
+                        Haptics.success()
+                        activeAlert = nil
+                    }
+                    Button("取消", role: .cancel) { activeAlert = nil }
                 }
-            } message: {
-                Text("将「\(renamingCity?.city ?? "")」的 \(renamingCity?.stayCount ?? 0) 条记录统一修改为新名称（与已有城市同名则自动合并）。")
-            }
-            .alert(
-                "确定删除吗？",
-                isPresented: Binding(get: { confirmDeleteTarget != nil }, set: { if !$0 { confirmDeleteTarget = nil } }),
-                presenting: confirmDeleteTarget
-            ) { target in
-                Button("确认删除", role: .destructive) {
-                    store.deleteStays(ids: target.stayIDs)
-                    Haptics.success()
-                    confirmDeleteTarget = nil
+            } message: { alert in
+                switch alert {
+                case .renameCity(let target):
+                    Text("将「\(target.city)」的 \(target.stayCount) 条记录统一修改为新名称（与已有城市同名则自动合并）。")
+                case .confirmDelete(let target):
+                    Text("将删除\(target.title)，且照片记录不会再次自动导入。此操作不可撤销。")
                 }
-                Button("取消", role: .cancel) {
-                    confirmDeleteTarget = nil
-                }
-            } message: { target in
-                Text("将删除\(target.title)，且照片记录不会再次自动导入。此操作不可撤销。")
             }
         }
     }
@@ -731,7 +800,7 @@ struct PassportDataEditorSheet: View {
 
                         Button {
                             Haptics.selection()
-                            editingBorder = BorderStampRecord.from(stamp)
+                            activeSheet = .editBorder(BorderStampRecord.from(stamp))
                         } label: {
                             Image(systemName: "pencil")
                                 .font(.subheadline.weight(.semibold))
@@ -849,10 +918,10 @@ struct PassportDataEditorSheet: View {
                     Spacer()
                     Button(role: .destructive) {
                         Haptics.warning()
-                        confirmDeleteTarget = DeleteTarget(
+                        activeAlert = .confirmDelete(DeleteTarget(
                             title: "「\(group.name)」的全部 \(group.stayCount) 条记录",
                             stayIDs: group.stayIDs
-                        )
+                        ))
                     } label: {
                         Text("删除")
                             .font(.caption.weight(.semibold))
@@ -865,10 +934,10 @@ struct PassportDataEditorSheet: View {
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                     Button(role: .destructive) {
-                        confirmDeleteTarget = DeleteTarget(
+                        activeAlert = .confirmDelete(DeleteTarget(
                             title: "「\(group.name)」的全部 \(group.stayCount) 条记录",
                             stayIDs: group.stayIDs
-                        )
+                        ))
                     } label: {
                         Label("删除", systemImage: "trash")
                     }
@@ -912,8 +981,8 @@ struct PassportDataEditorSheet: View {
                     Spacer()
                     Button {
                         Haptics.selection()
-                        renamingCity = group
                         newCityName = group.city
+                        activeAlert = .renameCity(group)
                     } label: {
                         Text("改名")
                             .font(.caption.weight(.semibold))
@@ -926,10 +995,10 @@ struct PassportDataEditorSheet: View {
 
                     Button(role: .destructive) {
                         Haptics.warning()
-                        confirmDeleteTarget = DeleteTarget(
+                        activeAlert = .confirmDelete(DeleteTarget(
                             title: "「\(group.city)」的全部 \(group.stayCount) 条记录",
                             stayIDs: group.stayIDs
-                        )
+                        ))
                     } label: {
                         Image(systemName: "trash")
                             .font(.caption.weight(.semibold))
@@ -941,10 +1010,10 @@ struct PassportDataEditorSheet: View {
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                     Button(role: .destructive) {
-                        confirmDeleteTarget = DeleteTarget(
+                        activeAlert = .confirmDelete(DeleteTarget(
                             title: "「\(group.city)」的全部 \(group.stayCount) 条记录",
                             stayIDs: group.stayIDs
-                        )
+                        ))
                     } label: {
                         Label("删除", systemImage: "trash")
                     }
@@ -1113,8 +1182,8 @@ struct GPXShareItem: Identifiable {
     let url: URL
 }
 
-/// 系统分享面板（用于把导出的 .gpx 存到「文件」或发给其他 App）
-struct GPXActivityShareSheet: UIViewControllerRepresentable {
+/// 统一系统分享面板（供全应用图片、GPX、数据库备份分享复用）
+struct SystemShareSheet: UIViewControllerRepresentable {
     let items: [Any]
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
@@ -1122,4 +1191,147 @@ struct GPXActivityShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+typealias GPXActivityShareSheet = SystemShareSheet
+
+// MARK: - iOS 16.1 Compatible Frosted Glass Sheet Backdrop
+
+/// 清空系统 Sheet 容器的实色背景，让 SwiftUI `.ultraThinMaterial` 在 iOS 16.0/16.1 上透出下方页面
+struct FrostedSheetBackdrop: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> ClearSheetVC { ClearSheetVC() }
+
+    func updateUIViewController(_ uiViewController: ClearSheetVC, context: Context) {
+        uiViewController.clearSheetBackground()
+    }
+
+    final class ClearSheetVC: UIViewController {
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            clearSheetBackground()
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            clearSheetBackground()
+        }
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            clearSheetBackground()
+        }
+
+        func clearSheetBackground() {
+            view.backgroundColor = .clear
+            var current: UIViewController? = self
+            while let vc = current {
+                vc.view.backgroundColor = .clear
+                if let sheet = vc.sheetPresentationController {
+                    sheet.presentedView?.backgroundColor = .clear
+                    sheet.presentedViewController.view.backgroundColor = .clear
+                    break
+                }
+                current = vc.parent
+            }
+        }
+    }
+}
+
+// MARK: - Native UIKit Year + Month Unified Wheel Picker (Single Full-Width Selection Bar)
+
+/// 原生 UIPickerView 双列年月滚轮（与系统日历一致的整条高亮选区，兼容 iOS 16）
+struct NativeYearMonthWheelPicker: UIViewRepresentable {
+    @Binding var displayedMonth: Date
+    var minYear: Int = 2012
+    var maxDate: Date = Date()
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeUIView(context: Context) -> UIPickerView {
+        let picker = UIPickerView()
+        picker.dataSource = context.coordinator
+        picker.delegate = context.coordinator
+        picker.backgroundColor = .clear
+        context.coordinator.syncSelection(in: picker, animated: false)
+        return picker
+    }
+
+    func updateUIView(_ picker: UIPickerView, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.syncSelection(in: picker, animated: false)
+    }
+
+    final class Coordinator: NSObject, UIPickerViewDataSource, UIPickerViewDelegate {
+        var parent: NativeYearMonthWheelPicker
+        private let cal = Calendar.current
+        private var lastSyncedYear: Int = -1
+        private var lastSyncedMonth: Int = -1
+
+        init(parent: NativeYearMonthWheelPicker) {
+            self.parent = parent
+        }
+
+        private var maxYear: Int { max(parent.minYear, cal.component(.year, from: parent.maxDate)) }
+        private var maxMonthInMaxYear: Int { cal.component(.month, from: parent.maxDate) }
+        private var years: [Int] { Array(parent.minYear...maxYear) }
+
+        private func selectedYear(in picker: UIPickerView) -> Int {
+            let idx = max(0, min(years.count - 1, picker.selectedRow(inComponent: 0)))
+            return years[idx]
+        }
+
+        private func maxMonth(for year: Int) -> Int {
+            year >= maxYear ? maxMonthInMaxYear : 12
+        }
+
+        func syncSelection(in picker: UIPickerView, animated: Bool) {
+            let y = max(parent.minYear, min(maxYear, cal.component(.year, from: parent.displayedMonth)))
+            let m = max(1, min(maxMonth(for: y), cal.component(.month, from: parent.displayedMonth)))
+            guard y != lastSyncedYear || m != lastSyncedMonth else { return }
+            let yearChanged = (y != lastSyncedYear)
+            lastSyncedYear = y
+            lastSyncedMonth = m
+            if let yIdx = years.firstIndex(of: y) {
+                picker.selectRow(yIdx, inComponent: 0, animated: animated)
+            }
+            if yearChanged {
+                picker.reloadComponent(1)
+            }
+            picker.selectRow(m - 1, inComponent: 1, animated: animated)
+        }
+
+        func numberOfComponents(in pickerView: UIPickerView) -> Int { 2 }
+
+        func pickerView(_ pickerView: UIPickerView, numberOfRowsInComponent component: Int) -> Int {
+            if component == 0 { return years.count }
+            return maxMonth(for: selectedYear(in: pickerView))
+        }
+
+        func pickerView(_ pickerView: UIPickerView, titleForRow row: Int, forComponent component: Int) -> String? {
+            if component == 0 {
+                guard row >= 0 && row < years.count else { return nil }
+                return "\(years[row])年"
+            }
+            return "\(row + 1)月"
+        }
+
+        func pickerView(_ pickerView: UIPickerView, didSelectRow row: Int, inComponent component: Int) {
+            let y = selectedYear(in: pickerView)
+            if component == 0 {
+                pickerView.reloadComponent(1)
+            }
+            let allowedMax = maxMonth(for: y)
+            let rawMonth = pickerView.selectedRow(inComponent: 1) + 1
+            let clampedMonth = max(1, min(allowedMax, rawMonth))
+            if clampedMonth != rawMonth {
+                pickerView.selectRow(clampedMonth - 1, inComponent: 1, animated: true)
+            }
+            lastSyncedYear = y
+            lastSyncedMonth = clampedMonth
+            if let next = cal.date(from: DateComponents(year: y, month: clampedMonth, day: 1)) {
+                let maxMonthStart = cal.date(from: cal.dateComponents([.year, .month], from: parent.maxDate)) ?? parent.maxDate
+                parent.displayedMonth = min(next, maxMonthStart)
+            }
+        }
+    }
 }

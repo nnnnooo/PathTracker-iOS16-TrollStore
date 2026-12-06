@@ -15,7 +15,12 @@ enum MustSeePhotos {
     static func cover(_ id: String) async -> UIImage? { await load("mustsee-\(id)") }
     static func thumb(_ id: String) async -> UIImage? { await load("mustsee-\(id)-s") }
 
-    private static let cache = NSCache<NSString, UIImage>()
+    // [第二轮修复] 限制预解码实景图内存缓存上限为 48 张，避免快速滑动 200 处景点列表时位图无限驻留触发 OOM
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 48
+        return c
+    }()
 
     /// Decoded off the main thread, so a list of a hundred scrolls smoothly.
     private static func load(_ name: String) async -> UIImage? {

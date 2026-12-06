@@ -477,6 +477,19 @@ final class VisaStore: ObservableObject {
         for item in visas { scheduleReminders(for: item) }
     }
 
+    /// 合并恢复备份中的签证/护照（本机同 ID 优先保留，补充备份中缺失的记录）
+    func mergeFromBackup(_ records: [VisaRecord]) {
+        var existingIDs = Set(visas.map(\.id))
+        var added: [VisaRecord] = []
+        for item in records where existingIDs.insert(item.id).inserted {
+            visas.append(item)
+            added.append(item)
+        }
+        guard !added.isEmpty else { return }
+        save()
+        for item in added { scheduleReminders(for: item) }
+    }
+
     private func load() {
         guard let data = try? Data(contentsOf: fileURL),
               let decoded = try? JSONDecoder().decode([VisaRecord].self, from: data) else { return }

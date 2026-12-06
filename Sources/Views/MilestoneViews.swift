@@ -323,7 +323,244 @@ struct WayMilestoneProgress {
     }
 }
 
-// MARK: - Rasterized Metallic MilestoneBadge (Smooth 60fps Grid Scrolling)
+// MARK: - CoreGraphics Cached Metallic MilestoneBadge (Crash-Free & 60/120fps Scrolling)
+
+private final class WayMilestoneBadgeImageCache {
+    static let shared = WayMilestoneBadgeImageCache()
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 80
+        return c
+    }()
+
+    func image(for milestone: WayMilestone, isReached: Bool, progress: Double, size: CGFloat) -> UIImage {
+        let pct = Int((min(1, max(0, progress)) * 100).rounded())
+        let key = "\(milestone.id)_\(isReached ? 1 : 0)_\(pct)_\(Int(size.rounded()))" as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        let img = Self.render(milestone: milestone, isReached: isReached, progress: progress, size: size)
+        cache.setObject(img, forKey: key)
+        return img
+    }
+
+    private static func render(milestone: WayMilestone, isReached: Bool, progress: Double, size: CGFloat) -> UIImage {
+        let totalH = size * (isReached ? 1.16 : 1.0)
+        let canvasSize = CGSize(width: size, height: totalH)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = UIScreen.main.scale
+        format.opaque = false
+
+        return UIGraphicsImageRenderer(size: canvasSize, format: format).image { ctx in
+            let cg = ctx.cgContext
+            let space = CGColorSpaceCreateDeviceRGB()
+            let palette = milestone.uiMetal
+            let center = CGPoint(x: size / 2, y: size / 2)
+            let outerR = size * 0.485
+            let faceInset = size * 0.12
+            let sceneR = max(1, size / 2 - faceInset)
+            let strokeW = max(0.75, size * 0.01)
+
+            // 1. Satin Ribbon Tails behind badge
+            if isReached {
+                let ribbonColors = milestone.kind.uiColors
+                let rw = size * 0.21
+                let rh = size * 0.50
+                let topY = size * 0.60
+                let notch = rw * 0.55
+                for side in [-1.0, 1.0] as [CGFloat] {
+                    cg.saveGState()
+                    cg.translateBy(x: center.x + side * size * 0.135, y: topY)
+                    cg.rotate(by: -side * 14.0 * .pi / 180.0)
+                    let rp = UIBezierPath()
+                    rp.move(to: CGPoint(x: -rw / 2, y: 0))
+                    rp.addLine(to: CGPoint(x: rw / 2, y: 0))
+                    rp.addLine(to: CGPoint(x: rw / 2, y: rh))
+                    rp.addLine(to: CGPoint(x: 0, y: rh - notch))
+                    rp.addLine(to: CGPoint(x: -rw / 2, y: rh))
+                    rp.close()
+                    cg.saveGState()
+                    cg.setShadow(offset: CGSize(width: 0, height: 1), blur: 2, color: UIColor.black.withAlphaComponent(0.16).cgColor)
+                    ribbonColors.dark.setFill()
+                    rp.fill()
+                    cg.restoreGState()
+                    cg.saveGState()
+                    rp.addClip()
+                    let rColors = (side < 0 ? [ribbonColors.dark.cgColor, ribbonColors.light.cgColor] : [ribbonColors.light.cgColor, ribbonColors.dark.cgColor]) as CFArray
+                    if let g = CGGradient(colorsSpace: space, colors: rColors, locations: [0, 1]) {
+                        cg.drawLinearGradient(g, start: .zero, end: CGPoint(x: 0, y: rh), options: [])
+                    }
+                    cg.restoreGState()
+                    cg.restoreGState()
+                }
+            }
+
+            // 2. 20-Scallop Metallic Rosette Rim
+            let rosette = UIBezierPath()
+            let pts = 20
+            let steps = pts * 4
+            for i in 0...steps {
+                let a = Double(i) / Double(steps) * 2.0 * Double.pi
+                let wave = 1.0 - cos(Double(pts) * a)
+                let r = outerR * (1.0 - 0.04 * CGFloat(wave) / 2.0)
+                let pt = CGPoint(x: center.x + r * CGFloat(cos(a)), y: center.y + r * CGFloat(sin(a)))
+                if i == 0 { rosette.move(to: pt) } else { rosette.addLine(to: pt) }
+            }
+            rosette.close()
+
+            cg.saveGState()
+            rosette.addClip()
+            if isReached {
+                let rimColors = [palette.light.cgColor, palette.mid.cgColor, UIColor.white.withAlphaComponent(0.92).cgColor, palette.dark.cgColor, palette.light.cgColor] as CFArray
+                if let g = CGGradient(colorsSpace: space, colors: rimColors, locations: [0, 0.25, 0.5, 0.78, 1]) {
+                    cg.drawLinearGradient(g, start: .zero, end: CGPoint(x: size, y: size), options: [])
+                }
+            } else {
+                UIColor.secondaryLabel.withAlphaComponent(0.14).setFill()
+                cg.fill(CGRect(x: 0, y: 0, width: size, height: size))
+            }
+            cg.restoreGState()
+
+            (isReached ? UIColor.white.withAlphaComponent(0.65) : UIColor.secondaryLabel.withAlphaComponent(0.20)).setStroke()
+            rosette.lineWidth = strokeW * 1.15
+            rosette.stroke()
+
+            if isReached {
+                let innerBezelR = sceneR + size * 0.032
+                let bezelRect = CGRect(x: center.x - innerBezelR, y: center.y - innerBezelR, width: innerBezelR * 2, height: innerBezelR * 2)
+                let bezelPath = UIBezierPath(ovalIn: bezelRect)
+                cg.saveGState()
+                bezelPath.addClip()
+                let bColors = [palette.dark.cgColor, palette.light.cgColor, palette.dark.withAlphaComponent(0.85).cgColor] as CFArray
+                if let g = CGGradient(colorsSpace: space, colors: bColors, locations: [0, 0.5, 1]) {
+                    cg.drawLinearGradient(g, start: bezelRect.origin, end: CGPoint(x: bezelRect.maxX, y: bezelRect.maxY), options: [])
+                }
+                cg.restoreGState()
+            }
+
+            // 3. Painted Enamel Center Scene
+            let sceneRect = CGRect(x: center.x - sceneR, y: center.y - sceneR, width: sceneR * 2, height: sceneR * 2)
+            cg.saveGState()
+            UIBezierPath(ovalIn: sceneRect).addClip()
+            if !isReached { cg.setAlpha(0.45) }
+            WayMedal3DSceneView.drawCGMedalScene(in: cg, rect: sceneRect, kind: milestone.kind, tier: milestone.tier, isReached: isReached)
+            if milestone.kind == .countries {
+                let cfg = UIImage.SymbolConfiguration(pointSize: sceneRect.width * 0.14, weight: .bold)
+                if let plane = UIImage(systemName: "airplane", withConfiguration: cfg)?.withTintColor(.white, renderingMode: .alwaysOriginal) {
+                    cg.saveGState()
+                    cg.translateBy(x: sceneRect.minX + sceneRect.width * 0.74, y: sceneRect.minY + sceneRect.height * 0.30)
+                    cg.rotate(by: -20.0 * .pi / 180.0)
+                    plane.draw(at: CGPoint(x: -plane.size.width / 2, y: -plane.size.height / 2))
+                    cg.restoreGState()
+                }
+            }
+            let glossColors = [UIColor.white.withAlphaComponent(0.36).cgColor, UIColor.white.withAlphaComponent(0).cgColor] as CFArray
+            if let g = CGGradient(colorsSpace: space, colors: glossColors, locations: [0, 1]) {
+                cg.drawLinearGradient(g, start: CGPoint(x: sceneRect.midX, y: sceneRect.minY), end: CGPoint(x: sceneRect.midX, y: sceneRect.midY), options: [])
+            }
+            cg.restoreGState()
+
+            UIColor.black.withAlphaComponent(0.16).setStroke()
+            let sceneBorder = UIBezierPath(ovalIn: sceneRect)
+            sceneBorder.lineWidth = strokeW
+            sceneBorder.stroke()
+
+            // 4. Progress Ring (unreached next badge)
+            if !isReached && progress > 0 {
+                let arc = UIBezierPath(
+                    arcCenter: center,
+                    radius: sceneR + size * 0.01,
+                    startAngle: -.pi / 2,
+                    endAngle: -.pi / 2 + CGFloat(min(1, progress)) * .pi * 2,
+                    clockwise: true
+                )
+                arc.lineWidth = size * 0.045
+                arc.lineCapStyle = .round
+                milestone.kind.uiColors.dark.setStroke()
+                arc.stroke()
+            }
+
+            // 5. Top Tier Stars
+            let starCount = min(milestone.tier + 1, 5)
+            let starSpacing = size * 0.082
+            let startX = center.x - CGFloat(starCount - 1) * starSpacing / 2
+            for idx in 0..<starCount {
+                let isMid = (idx == starCount / 2)
+                let starR = size * (isMid ? 0.044 : 0.035)
+                let sy = center.y - size * 0.325 + abs(CGFloat(idx) - CGFloat(starCount - 1) / 2) * size * 0.018
+                let starPath = WayMedal3DSceneView.makeStarBezierPath(center: CGPoint(x: startX + CGFloat(idx) * starSpacing, y: sy), outerRadius: starR, innerRadius: starR * 0.46)
+                cg.saveGState()
+                if isReached {
+                    cg.setShadow(offset: CGSize(width: 0, height: size * 0.008), blur: size * 0.015, color: UIColor.black.withAlphaComponent(0.35).cgColor)
+                    UIColor.white.setFill()
+                } else {
+                    UIColor.secondaryLabel.withAlphaComponent(0.5).setFill()
+                }
+                starPath.fill()
+                cg.restoreGState()
+            }
+
+            // 6. Scroll Banner + Number & Unit
+            let bw = size * 0.94
+            let bh = size * 0.22
+            let bRect = CGRect(x: center.x - bw / 2, y: center.y + size * 0.27 - bh / 2, width: bw, height: bh)
+            let tail = bw * 0.12
+            let bNotch = tail * 0.45
+            let lift = bh * 0.18
+            let bp = UIBezierPath()
+            bp.move(to: CGPoint(x: bRect.minX + tail, y: bRect.minY + lift))
+            bp.addQuadCurve(to: CGPoint(x: bRect.maxX - tail, y: bRect.minY + lift), controlPoint: CGPoint(x: bRect.midX, y: bRect.minY - lift * 0.6))
+            bp.addLine(to: CGPoint(x: bRect.maxX - tail, y: bRect.maxY - lift))
+            bp.addQuadCurve(to: CGPoint(x: bRect.minX + tail, y: bRect.maxY - lift), controlPoint: CGPoint(x: bRect.midX, y: bRect.maxY - lift * 1.9))
+            bp.close()
+            for side in [0, 1] {
+                let x0: CGFloat = side == 0 ? bRect.minX : bRect.maxX
+                let x1: CGFloat = side == 0 ? bRect.minX + tail * 1.2 : bRect.maxX - tail * 1.2
+                let xn: CGFloat = side == 0 ? bRect.minX + bNotch : bRect.maxX - bNotch
+                bp.move(to: CGPoint(x: x1, y: bRect.minY + lift * 1.8))
+                bp.addLine(to: CGPoint(x: x0, y: bRect.minY + lift * 1.8))
+                bp.addLine(to: CGPoint(x: xn, y: bRect.minY + (bh + lift * 0.8) / 2 + lift * 0.5))
+                bp.addLine(to: CGPoint(x: x0, y: bRect.maxY - lift * 0.2))
+                bp.addLine(to: CGPoint(x: x1, y: bRect.maxY - lift * 0.2))
+                bp.close()
+            }
+
+            cg.saveGState()
+            cg.setShadow(offset: CGSize(width: 0, height: size * 0.015), blur: size * 0.025, color: UIColor.black.withAlphaComponent(isReached ? 0.25 : 0.08).cgColor)
+            (isReached ? palette.mid : UIColor.systemGray5).setFill()
+            bp.fill()
+            cg.restoreGState()
+
+            if isReached {
+                cg.saveGState()
+                bp.addClip()
+                let bgColors = [UIColor.white.withAlphaComponent(0.88).cgColor, palette.light.cgColor, palette.dark.cgColor] as CFArray
+                if let g = CGGradient(colorsSpace: space, colors: bgColors, locations: [0, 0.45, 1]) {
+                    cg.drawLinearGradient(g, start: CGPoint(x: bRect.midX, y: bRect.minY), end: CGPoint(x: bRect.midX, y: bRect.maxY), options: [])
+                }
+                cg.restoreGState()
+            }
+            UIColor.white.withAlphaComponent(isReached ? 0.65 : 0.2).setStroke()
+            bp.lineWidth = strokeW
+            bp.stroke()
+
+            let numFont = UIFont.systemFont(ofSize: size * 0.15, weight: .black)
+            let unitFont = UIFont.systemFont(ofSize: size * 0.065, weight: .heavy)
+            let textColor = isReached ? UIColor.black.withAlphaComponent(0.78) : UIColor.secondaryLabel
+            let attr = NSMutableAttributedString(string: milestone.badgeNumber, attributes: [.font: numFont, .foregroundColor: textColor])
+            if size >= 56 {
+                attr.append(NSAttributedString(string: " " + milestone.kind.badgeUnit, attributes: [.font: unitFont, .foregroundColor: textColor.withAlphaComponent(0.82)]))
+            }
+            let tSize = attr.size()
+            let fitScale = min(1.0, (size * 0.62) / max(1, tSize.width))
+            cg.saveGState()
+            cg.translateBy(x: bRect.midX, y: bRect.midY - size * 0.022)
+            cg.scaleBy(x: fitScale, y: fitScale)
+            attr.draw(at: CGPoint(x: -tSize.width / 2, y: -tSize.height / 2))
+            cg.restoreGState()
+        }
+    }
+}
 
 struct WayMilestoneBadge: View {
     let milestone: WayMilestone
@@ -338,50 +575,31 @@ struct WayMilestoneBadge: View {
     private var strokeWidth: CGFloat { max(0.75, size * 0.01) }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            if isReached {
-                ribbon.offset(y: size * 0.6)
-            }
-            ZStack {
-                rim
-                scene
-                if !isReached && progress > 0 {
-                    progressRing
-                }
-                stars.offset(y: -size * 0.33)
-                banner.offset(y: size * 0.27)
-            }
-            .frame(width: size, height: size)
-        }
-        .frame(width: size, height: size * (isReached ? 1.16 : 1.0), alignment: .top)
-        // Rasterize entire vector badge into a single Metal texture so scrolling 23 badges is 60/120fps
-        .drawingGroup(opaque: false, colorMode: .nonLinear)
-        .shadow(
-            color: isReached ? milestone.kind.colors[1].opacity(0.28) : .clear,
-            radius: size * 0.08,
-            y: size * 0.05
-        )
-        .overlay(alignment: .top) {
-            if shimmers && isReached {
-                LinearGradient(
-                    colors: [.clear, .white.opacity(0.38), .clear],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .frame(width: size * 0.45, height: size * 1.4)
-                .rotationEffect(.degrees(22))
-                .offset(x: sweepOffset * size)
-                .frame(width: size, height: size)
-                .clipShape(Circle())
-                .allowsHitTesting(false)
-                .onAppear {
-                    sweepOffset = -1.2
-                    withAnimation(.easeInOut(duration: 2.6).repeatForever(autoreverses: false).delay(0.8)) {
-                        sweepOffset = 1.2
-                    }
+        Image(uiImage: WayMilestoneBadgeImageCache.shared.image(for: milestone, isReached: isReached, progress: progress, size: size))
+            .resizable()
+            .interpolation(.high)
+            .frame(width: size, height: size * (isReached ? 1.16 : 1.0), alignment: .top)
+            .shadow(
+                color: isReached ? milestone.kind.colors[1].opacity(0.28) : .clear,
+                radius: size * 0.08,
+                y: size * 0.05
+            )
+            .overlay(alignment: .top) {
+                if shimmers && isReached {
+                    // 使用静态柔和高光代替 withAnimation(.repeatForever)，避免 iOS 16 动画事务泄漏到导航栏与拖慢滚动帧率
+                    LinearGradient(
+                        colors: [.clear, .white.opacity(0.24), .clear],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    .frame(width: size * 0.45, height: size * 1.4)
+                    .rotationEffect(.degrees(22))
+                    .offset(x: -size * 0.14)
+                    .frame(width: size, height: size)
+                    .clipShape(Circle())
+                    .allowsHitTesting(false)
                 }
             }
-        }
     }
 
     @ViewBuilder
@@ -824,13 +1042,21 @@ private struct WayMedalSceneView: View {
 
 // MARK: - 1:1 Original MilestonesView (Pre-grouped & GPU-Rasterized)
 
+private struct PreparedMedalSelection: Identifiable {
+    let status: WayMilestoneProgress.Status
+    let scene: SCNScene
+    let medalRoot: SCNNode
+    var id: String { status.id }
+}
+
 struct WayMilestonesDetailView: View {
     let progress: WayMilestoneProgress
     private let earnedCount: Int
     private let lead: WayMilestoneProgress.Status?
     private let itemsByKind: [WayMilestone.Kind: [WayMilestoneProgress.Status]]
 
-    @State private var selected: WayMilestoneProgress.Status?
+    @State private var selected: PreparedMedalSelection?
+    @State private var isPreparingMedal = false
     @State private var appeared = false
 
     init(progress: WayMilestoneProgress) {
@@ -844,9 +1070,20 @@ struct WayMilestonesDetailView: View {
         self.itemsByKind = Dictionary(grouping: progress.all, by: { $0.milestone.kind })
     }
 
+    private func openMedal(_ status: WayMilestoneProgress.Status) {
+        guard !isPreparingMedal else { return }
+        isPreparingMedal = true
+        Haptics.selection()
+        Task { @MainActor in
+            let built = await Medal3DViewPool.shared.obtainPreparedScene(for: status)
+            isPreparingMedal = false
+            selected = PreparedMedalSelection(status: status, scene: built.scene, medalRoot: built.medalRoot)
+        }
+    }
+
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 30) {
+            VStack(alignment: .leading, spacing: 30) {
                 heroSection
                 ForEach(WayMilestone.Kind.allCases, id: \.self) { kind in
                     categorySection(kind)
@@ -858,8 +1095,12 @@ struct WayMilestonesDetailView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle("里程碑")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(item: $selected) { status in
-            WayMilestoneDetailSheet(status: status)
+        .toolbar(.visible, for: .navigationBar)
+        #if DEBUG
+        .debugPerfTrackPage("里程碑")
+        #endif
+        .sheet(item: $selected) { item in
+            WayMilestoneDetailSheet(status: item.status, prebuiltScene: item.scene, prebuiltRoot: item.medalRoot)
                 .presentationDetents([.medium])
                 .presentationDragIndicator(.visible)
         }
@@ -868,10 +1109,13 @@ struct WayMilestonesDetailView: View {
             withAnimation(.spring(response: 0.55, dampingFraction: 0.8)) {
                 appeared = true
             }
-            // 进入里程碑页后在空闲时异步预热 Metal/SceneKit 渲染管线，避免首次点开奖牌卡顿
+            // 进入里程碑页后在空闲时异步预热 Metal/SceneKit 渲染管线并预建首枚主奖牌，点开即秒出真 3D
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 450_000_000)
+                try? await Task.sleep(nanoseconds: 350_000_000)
                 Medal3DViewPool.shared.warmUpIfNeeded()
+                if let lead {
+                    _ = await Medal3DViewPool.shared.obtainPreparedScene(for: lead)
+                }
             }
         }
     }
@@ -879,7 +1123,7 @@ struct WayMilestonesDetailView: View {
     private var heroSection: some View {
         VStack(spacing: 14) {
             if let lead {
-                Button { selected = lead } label: {
+                Button { openMedal(lead) } label: {
                     ZStack {
                         WayHeroGlow(color: lead.milestone.kind.colors[0], isLit: lead.isReached)
                             .frame(width: 260, height: 260)
@@ -973,7 +1217,7 @@ struct WayMilestonesDetailView: View {
                 spacing: 22
             ) {
                 ForEach(items) { item in
-                    Button { selected = item } label: {
+                    Button { openMedal(item) } label: {
                         VStack(spacing: 4) {
                             WayMilestoneBadge(
                                 milestone: item.milestone,
@@ -1035,7 +1279,6 @@ private struct WayHeroGlow: View {
             if isLit {
                 WayRaysShape(count: 14)
                     .fill(RadialGradient(colors: [color.opacity(0.24), color.opacity(0)], center: .center, startRadius: 30, endRadius: 130))
-                    .drawingGroup()
                     .rotationEffect(.degrees(turn ? 360 : 0))
                     .animation(.linear(duration: 60).repeatForever(autoreverses: false), value: turn)
             }
@@ -1076,8 +1319,15 @@ private struct WaySheetMediumEnforcer: UIViewControllerRepresentable {
     }
 
     final class EnforcerVC: UIViewController {
+        private var hasConfiguredSheet = false
+
         override func viewWillAppear(_ animated: Bool) {
             super.viewWillAppear(animated)
+            enforceMediumDetent()
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
             enforceMediumDetent()
         }
 
@@ -1087,18 +1337,30 @@ private struct WaySheetMediumEnforcer: UIViewControllerRepresentable {
         }
 
         func enforceMediumDetent() {
+            if !hasConfiguredSheet {
+                view.backgroundColor = .clear
+            }
             var current: UIViewController? = self
             while let vc = current {
+                if !hasConfiguredSheet {
+                    vc.view.backgroundColor = .clear
+                }
                 if let sheet = vc.sheetPresentationController {
                     if sheet.selectedDetentIdentifier != .medium {
                         sheet.detents = [.medium()]
                         sheet.selectedDetentIdentifier = .medium
                     }
-                    if !sheet.prefersGrabberVisible {
-                        sheet.prefersGrabberVisible = true
-                    }
-                    if sheet.prefersScrollingExpandsWhenScrolledToEdge {
-                        sheet.prefersScrollingExpandsWhenScrolledToEdge = false
+                    if !hasConfiguredSheet {
+                        hasConfiguredSheet = true
+                        if !sheet.prefersGrabberVisible {
+                            sheet.prefersGrabberVisible = true
+                        }
+                        if sheet.prefersScrollingExpandsWhenScrolledToEdge {
+                            sheet.prefersScrollingExpandsWhenScrolledToEdge = false
+                        }
+                        // iOS 16.0/16.1 兼容毛玻璃：清空 sheet 容器实色背景，让 SwiftUI .ultraThinMaterial 透出下方页面
+                        sheet.presentedView?.backgroundColor = .clear
+                        sheet.presentedViewController.view.backgroundColor = .clear
                     }
                     break
                 }
@@ -1131,6 +1393,8 @@ private final class Medal3DViewPool {
 
     private var cachedView: SCNView?
     private var didWarmUp = false
+    private var sceneCache: [String: (scene: SCNScene, medalRoot: SCNNode)] = [:]
+    private var sceneCacheOrder: [String] = []
 
     func obtainView() -> SCNView {
         if let existing = cachedView {
@@ -1164,13 +1428,49 @@ private final class Medal3DViewPool {
         view.prepare([dummy], completionHandler: nil)
     }
 
+    private final class PrepareOnceFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        func claim() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if done { return false }
+            done = true
+            return true
+        }
+    }
+
     func prepareScene(_ scene: SCNScene) async {
         let view = obtainView()
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let flag = PrepareOnceFlag()
             view.prepare([scene]) { _ in
-                cont.resume()
+                if flag.claim() { cont.resume() }
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
+                if flag.claim() { cont.resume() }
             }
         }
+    }
+
+    /// 后台预构建并提前上传 GPU 材质，同时缓存最近查看过的 3D 奖牌场景，确保弹窗首帧即为满帧真 3D
+    func obtainPreparedScene(for status: WayMilestoneProgress.Status) async -> (scene: SCNScene, medalRoot: SCNNode) {
+        let cacheKey = "\(status.id)-\(status.isReached)"
+        if let cached = sceneCache[cacheKey] {
+            cached.medalRoot.removeAllActions()
+            cached.medalRoot.eulerAngles = SCNVector3(0.04, 0, 0)
+            return cached
+        }
+        let built = await Task.detached(priority: .userInitiated) {
+            WayMedal3DSceneView.buildSceneOffMain(for: status)
+        }.value
+        await prepareScene(built.scene)
+        if sceneCacheOrder.count >= 12, let oldest = sceneCacheOrder.first {
+            sceneCacheOrder.removeFirst()
+            sceneCache.removeValue(forKey: oldest)
+        }
+        sceneCache[cacheKey] = built
+        sceneCacheOrder.append(cacheKey)
+        return built
     }
 }
 
@@ -1192,9 +1492,9 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
     func makeUIView(context: Context) -> SCNView {
         let view = Medal3DViewPool.shared.obtainView()
         view.scene = prebuiltScene
-        prebuiltRoot.eulerAngles = SCNVector3(0.04, 0, 0)
         context.coordinator.medalRoot = prebuiltRoot
         context.coordinator.currentMedalID = status.id
+        context.coordinator.playEntranceSpin()
 
         let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
         view.addGestureRecognizer(pan)
@@ -1209,9 +1509,9 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
     func updateUIView(_ uiView: SCNView, context: Context) {
         guard context.coordinator.currentMedalID != status.id else { return }
         uiView.scene = prebuiltScene
-        prebuiltRoot.eulerAngles = SCNVector3(0.04, 0, 0)
         context.coordinator.medalRoot = prebuiltRoot
         context.coordinator.currentMedalID = status.id
+        context.coordinator.playEntranceSpin()
     }
 
     // MARK: - Coordinator (60fps Gesture + Inertia + Snap)
@@ -1227,8 +1527,8 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
             node.removeAllActions()
             baseYaw = 0
             basePitch = 0
-            node.eulerAngles = SCNVector3(0.08, -Float.pi * 1.65, 0)
-            let spin = SCNAction.rotateTo(x: 0.04, y: 0, z: 0, duration: 1.05, usesShortestUnitArc: false)
+            node.eulerAngles = SCNVector3(0.06, -0.48, 0)
+            let spin = SCNAction.rotateTo(x: 0.04, y: 0, z: 0, duration: 0.65, usesShortestUnitArc: true)
             spin.timingMode = .easeOut
             node.runAction(spin)
         }
@@ -1839,7 +2139,7 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
         }
     }
 
-    private nonisolated static func makeStarBezierPath(center: CGPoint, outerRadius: CGFloat, innerRadius: CGFloat) -> UIBezierPath {
+    fileprivate nonisolated static func makeStarBezierPath(center: CGPoint, outerRadius: CGFloat, innerRadius: CGFloat) -> UIBezierPath {
         let p = UIBezierPath()
         for i in 0..<10 {
             let r = (i % 2 == 0) ? outerRadius : innerRadius
@@ -1852,7 +2152,7 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
     }
 
     // CoreGraphics mirror of WayMedalSceneView for crisp 512px PBR front texture
-    private nonisolated static func drawCGMedalScene(in cg: CGContext, rect: CGRect, kind: WayMilestone.Kind, tier: Int, isReached: Bool) {
+    fileprivate nonisolated static func drawCGMedalScene(in cg: CGContext, rect: CGRect, kind: WayMilestone.Kind, tier: Int, isReached: Bool) {
         let s = rect.width
         let ox = rect.minX
         let oy = rect.minY
@@ -2026,8 +2326,9 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
 
 struct WayMilestoneDetailSheet: View {
     let status: WayMilestoneProgress.Status
+    let prebuiltScene: SCNScene
+    let prebuiltRoot: SCNNode
     @Environment(\.dismiss) private var dismiss
-    @State private var prepared3D: (scene: SCNScene, medalRoot: SCNNode)?
 
     var body: some View {
         VStack(spacing: 14) {
@@ -2046,39 +2347,14 @@ struct WayMilestoneDetailSheet: View {
                         .allowsHitTesting(false)
                 }
 
-                if let prepared3D {
-                    WayMedal3DSceneView(
-                        status: status,
-                        prebuiltScene: prepared3D.scene,
-                        prebuiltRoot: prepared3D.medalRoot
-                    )
-                    .frame(width: 230, height: 230)
-                    .transition(.opacity)
-                } else {
-                    WayMilestoneBadge(
-                        milestone: status.milestone,
-                        isReached: status.isReached,
-                        progress: status.fraction,
-                        size: 168
-                    )
-                    .frame(width: 230, height: 230)
-                }
+                WayMedal3DSceneView(
+                    status: status,
+                    prebuiltScene: prebuiltScene,
+                    prebuiltRoot: prebuiltRoot
+                )
+                .frame(width: 230, height: 230)
             }
             .padding(.top, 14)
-            .task(id: status.id) {
-                // 并行等待半屏弹窗滑出动画落稳（0.30s）与后台 3D 场景构建，避免弹窗中途抢占主线程掉帧
-                async let settleAnim: Void = { try? await Task.sleep(nanoseconds: 300_000_000) }()
-                async let builtTask = Task.detached(priority: .userInitiated) {
-                    WayMedal3DSceneView.buildSceneOffMain(for: status)
-                }.value
-                let built = await builtTask
-                await Medal3DViewPool.shared.prepareScene(built.scene)
-                await settleAnim
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeInOut(duration: 0.22)) {
-                    prepared3D = built
-                }
-            }
 
             VStack(spacing: 6) {
                 Text(status.milestone.title)
@@ -2111,14 +2387,19 @@ struct WayMilestoneDetailSheet: View {
             Spacer(minLength: 8)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(WaySheetMediumEnforcer().allowsHitTesting(false))
+        .background {
+            Rectangle()
+                .fill(.thinMaterial)
+                .ignoresSafeArea()
+            WaySheetMediumEnforcer().allowsHitTesting(false)
+        }
         .overlay(alignment: .topTrailing) {
             Button { dismiss() } label: {
                 Image(systemName: "xmark")
                     .font(.subheadline.weight(.bold))
                     .foregroundColor(.primary)
                     .frame(width: 36, height: 36)
-                    .background(Color(.secondarySystemBackground), in: Circle())
+                    .background(.thinMaterial, in: Circle())
             }
             .padding(16)
         }

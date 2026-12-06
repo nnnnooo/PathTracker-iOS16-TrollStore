@@ -1,13 +1,11 @@
 import SwiftUI
 import Charts
-import CoreMotion
 import UIKit
 
 /// 1:1 Original PathTracker (漫迹) Stats Page adapted for iOS 16.
 struct StatsView: View {
     @Binding var showingSettings: Bool
     @EnvironmentObject private var store: DataStore
-    @EnvironmentObject private var tagger: PlaceTagger
 
     enum Period: String, CaseIterable, Identifiable {
         case week = "周"
@@ -18,15 +16,29 @@ struct StatsView: View {
 
     @State private var period: Period = .week
     @State private var selectedMode: MovementMode?
-    @State private var showAllRoutesMap = false
-    @State private var showYearReport = false
-    @State private var weekRealDailySteps: Int?
+    private enum ActiveFullScreen: String, Identifiable {
+        case allRoutesMap, yearReport
+        var id: String { rawValue }
+    }
+    @State private var activeFullScreen: ActiveFullScreen?
+    @State private var cachedGroundMeters: Double = 0
+    @State private var cachedPortrait: WayTravellerPortrait?
+    @State private var cachedFirsts: (firsts: [WayLifeFirst], extremes: WayLifeExtremes)?
+    @State private var cachedMilestoneProgress: WayMilestoneProgress?
+    @State private var cachedPeriodFlightKm: Double = 0
+    @State private var cachedPeriodModeStats: [(mode: MovementMode, km: Double, ratio: Double)] = []
+    @State private var cachedPeriodTotalKm: Double = 0
+    @State private var cachedStackedChartItems: [StackedBarItem] = []
 
     private struct StackedBarItem: Identifiable {
         let id: String
         let label: String
         let mode: MovementMode
         let km: Double
+    }
+
+    private var statsSignature: String {
+        "\(store.stays.count)-\(store.chunks.count)-\(store.privacyZones.count)-\(store.stays.first?.id.uuidString ?? "")"
     }
 
     private var currentYear: Int {
@@ -51,39 +63,38 @@ struct StatsView: View {
         }
     }
 
-    private var periodAllChunks: [TrackChunk] {
-        let win = periodWindow
-        return store.chunks.filter { $0.startDate >= win.start && $0.startDate < win.end }
-    }
+    private var periodFlightKm: Double { cachedPeriodFlightKm }
+    private var periodModeStats: [(mode: MovementMode, km: Double, ratio: Double)] { cachedPeriodModeStats }
+    private var periodTotalKm: Double { cachedPeriodTotalKm }
+    private var stackedChartItems: [StackedBarItem] { cachedStackedChartItems }
 
-    private var periodGroundChunks: [TrackChunk] {
-        periodAllChunks.filter { $0.mode != .flying }
-    }
-
-    private var periodFlightKm: Double {
-        periodAllChunks.filter { $0.mode == .flying }.reduce(0.0) { $0 + $1.distance } / 1000.0
-    }
-
-    private var periodModeStats: [(mode: MovementMode, km: Double, ratio: Double)] {
-        let grouped = Dictionary(grouping: periodGroundChunks) { $0.mode }
+    private nonisolated static func computePeriodMetrics(chunks: [TrackChunk], period: Period) -> (flightKm: Double, totalKm: Double, modeStats: [(mode: MovementMode, km: Double, ratio: Double)], chartItems: [StackedBarItem]) {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let end = cal.date(byAdding: .day, value: 1, to: today) ?? Date()
+        let start: Date
+        switch period {
+        case .week:
+            start = cal.date(byAdding: .day, value: -6, to: today) ?? today
+        case .month:
+            start = cal.date(byAdding: .day, value: -29, to: today) ?? today
+        case .year:
+            let startOfMonth = cal.date(from: cal.dateComponents([.year, .month], from: today)) ?? today
+            start = cal.date(byAdding: .month, value: -11, to: startOfMonth) ?? today
+        }
+        let all = chunks.filter { $0.startDate >= start && $0.startDate < end }
+        let ground = all.filter { $0.mode != .flying }
+        let flightKm = all.filter { $0.mode == .flying }.reduce(0.0) { $0 + $1.distance } / 1000.0
+        let totalKm = ground.reduce(0.0) { $0 + $1.distance } / 1000.0
+        let grouped = Dictionary(grouping: ground) { $0.mode }
         let totals = grouped.map { ($0.key, $0.value.reduce(0.0) { $0 + $1.distance } / 1000.0) }
             .filter { $0.1 > 0.05 }
             .sorted { $0.1 > $1.1 }
         let sum = max(0.01, totals.reduce(0.0) { $0 + $1.1 })
-        return totals.map { ($0.0, $0.1, $0.1 / sum) }
-    }
+        let modeStats = totals.map { ($0.0, $0.1, $0.1 / sum) }
 
-    private var periodTotalKm: Double {
-        periodGroundChunks.reduce(0.0) { $0 + $1.distance } / 1000.0
-    }
-
-    private var stackedChartItems: [StackedBarItem] {
-        let cal = Calendar.current
-        let today = cal.startOfDay(for: Date())
-        let ground = periodGroundChunks
         let weekdayNames = ["", "日", "一", "二", "三", "四", "五", "六"]
         var items: [StackedBarItem] = []
-
         switch period {
         case .week:
             for offset in (0..<7).reversed() {
@@ -136,29 +147,29 @@ struct StatsView: View {
                 }
             }
         }
-        return items
+        return (flightKm, totalKm, modeStats, items)
     }
 
     private var groundLifetimeMeters: Double {
-        store.chunks.filter { $0.mode != .flying }.reduce(0.0) { $0 + $1.distance }
+        cachedGroundMeters
     }
 
     private var portrait: WayTravellerPortrait {
-        WayTravellerPortrait.build(stays: store.stays, chunks: store.chunks, privacyZones: store.privacyZones)
+        cachedPortrait ?? WayTravellerPortrait.build(stays: store.stays, chunks: store.chunks, privacyZones: store.privacyZones)
     }
 
     private var firstsData: (firsts: [WayLifeFirst], extremes: WayLifeExtremes) {
-        WayLifeFirstsEngine.build(stays: store.stays)
+        cachedFirsts ?? WayLifeFirstsEngine.build(stays: store.stays)
     }
 
     private var milestoneProgress: WayMilestoneProgress {
-        WayMilestoneProgress.build(stays: store.stays, chunks: store.chunks)
+        cachedMilestoneProgress ?? WayMilestoneProgress.build(stays: store.stays, chunks: store.chunks)
     }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 16) {
                     AppStoreHeaderBar(title: "统计") {
                         ProfileToolbarButton(showingSettings: $showingSettings, avatarSize: 34)
                     }
@@ -170,16 +181,14 @@ struct StatsView: View {
                     }
                     .pickerStyle(.segmented)
 
+                    milestonesSummaryCard
                     allRoutesBannerCard
                     yearBannerCard
-                    stepsCard
                     distanceChartCard
                     if !periodModeStats.isEmpty {
                         modeDonutCard
                     }
-                    allTimeSection
                     storiesSection
-                    milestonesSummaryCard
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 28)
@@ -188,32 +197,41 @@ struct StatsView: View {
             .background(Color(.systemGroupedBackground))
             .toolbar(.hidden, for: .navigationBar)
             .onChange(of: period) { _ in selectedMode = nil }
-            .fullScreenCover(isPresented: $showAllRoutesMap) {
-                AllRoutesMapScreen()
+            .task(id: "\(statsSignature)|\(period.rawValue)") {
+                let chunksSnap = store.chunks
+                let selectedPeriod = period
+                let metrics = await Task.detached(priority: .userInitiated) {
+                    Self.computePeriodMetrics(chunks: chunksSnap, period: selectedPeriod)
+                }.value
+                cachedPeriodFlightKm = metrics.flightKm
+                cachedPeriodTotalKm = metrics.totalKm
+                cachedPeriodModeStats = metrics.modeStats
+                cachedStackedChartItems = metrics.chartItems
             }
-            .fullScreenCover(isPresented: $showYearReport) {
-                YearReportView()
+            .task(id: statsSignature) {
+                let staysSnap = store.stays
+                let chunksSnap = store.chunks
+                let zonesSnap = store.privacyZones
+                let computed = await Task.detached(priority: .userInitiated) { () -> (Double, WayTravellerPortrait, (firsts: [WayLifeFirst], extremes: WayLifeExtremes), WayMilestoneProgress) in
+                    let meters = chunksSnap.filter { $0.mode != .flying }.reduce(0.0) { $0 + $1.distance }
+                    let p = WayTravellerPortrait.build(stays: staysSnap, chunks: chunksSnap, privacyZones: zonesSnap)
+                    let f = WayLifeFirstsEngine.build(stays: staysSnap)
+                    let m = WayMilestoneProgress.build(stays: staysSnap, chunks: chunksSnap)
+                    return (meters, p, f, m)
+                }.value
+                cachedGroundMeters = computed.0
+                cachedPortrait = computed.1
+                cachedFirsts = computed.2
+                cachedMilestoneProgress = computed.3
             }
-            .task {
-                await loadWeekPedometerSteps()
+            .fullScreenCover(item: $activeFullScreen, onDismiss: { activeFullScreen = nil }) { cover in
+                switch cover {
+                case .allRoutesMap:
+                    AllRoutesMapScreen()
+                case .yearReport:
+                    YearReportView()
+                }
             }
-        }
-    }
-
-    private func loadWeekPedometerSteps() async {
-        guard CMPedometer.isStepCountingAvailable() else { return }
-        let cal = Calendar.current
-        let today = cal.startOfDay(for: Date())
-        guard let start = cal.date(byAdding: .day, value: -6, to: today) else { return }
-        let now = Date()
-        let pedometer = CMPedometer()
-        let total: Int? = await withCheckedContinuation { cont in
-            pedometer.queryPedometerData(from: start, to: now) { data, _ in
-                cont.resume(returning: data?.numberOfSteps.intValue)
-            }
-        }
-        if let total {
-            weekRealDailySteps = Int((Double(total) / 7.0).rounded())
         }
     }
 
@@ -221,7 +239,7 @@ struct StatsView: View {
 
     private var allRoutesBannerCard: some View {
         Button {
-            showAllRoutesMap = true
+            activeFullScreen = .allRoutesMap
         } label: {
             ZStack(alignment: .trailing) {
                 LinearGradient(
@@ -261,7 +279,7 @@ struct StatsView: View {
 
     private var yearBannerCard: some View {
         Button {
-            showYearReport = true
+            activeFullScreen = .yearReport
         } label: {
             HStack(spacing: 14) {
                 Text(String(currentYear))
@@ -293,32 +311,6 @@ struct StatsView: View {
         .buttonStyle(PressableStyle())
     }
 
-    // MARK: - 3. 步数 Card
-
-    private var stepsCard: some View {
-        let walkMeters = periodGroundChunks.filter { $0.mode == .walking || $0.mode == .running }.reduce(0.0) { $0 + $1.distance }
-        let daysInPeriod = period == .week ? 7 : (period == .month ? 30 : 365)
-        let estimatedDailySteps = Int((walkMeters / 0.72 / Double(daysInPeriod)).rounded())
-        let useRealPedometer = (period == .week && weekRealDailySteps != nil)
-        let shownSteps = useRealPedometer ? (weekRealDailySteps ?? estimatedDailySteps) : estimatedDailySteps
-
-        return VStack(alignment: .leading, spacing: 6) {
-            Label("步数", systemImage: "figure.walk")
-                .font(.subheadline.weight(.semibold))
-                .foregroundColor(.orange)
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(Self.formattedInt(shownSteps))
-                    .font(.system(size: 32, weight: .bold, design: .rounded))
-                    .monospacedDigit()
-                Text(useRealPedometer ? "日均" : "日均 · 按步行轨迹估算")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-    }
 
     // MARK: - 4. 移动距离 Stacked Bar Chart Card
 
@@ -364,6 +356,7 @@ struct StatsView: View {
                 .foregroundStyle(item.mode.color)
                 .cornerRadius(4)
             }
+            .animation(.easeInOut(duration: 0.25), value: period)
             .frame(height: 195)
             .chartYAxis {
                 AxisMarks(position: .trailing) { val in
@@ -482,43 +475,6 @@ struct StatsView: View {
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
 
-    // MARK: - 6. 一直以来 Section
-
-    private var allTimeSection: some View {
-        let countriesCount = Set(store.stays.compactMap(\.countryCode)).count
-        let citiesCount = Set(store.stays.compactMap(\.city)).count
-        let firstDate = store.stays.map(\.arrival).min()
-
-        return VStack(alignment: .leading, spacing: 10) {
-            Text("一直以来")
-                .font(.title3.bold())
-                .padding(.horizontal, 4)
-
-            MetricGrid2x2 {
-                MetricTile(title: "国家与地区", value: "\(countriesCount)", symbol: "flag.fill", tint: .red)
-            } topRight: {
-                MetricTile(title: "城市", value: "\(citiesCount)", symbol: "building.2.fill", tint: .indigo)
-            } bottomLeft: {
-                MetricTile(title: "记录天数", value: "\(store.recordedDaysCount)", symbol: "calendar", tint: .teal)
-            } bottomRight: {
-                MetricTile(title: "到访次数", value: "\(store.stays.count)", symbol: "mappin.and.ellipse", tint: .pink)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                if let firstDate {
-                    Text("从 \(Self.zhFullDate(firstDate)) 开始记录")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-                if tagger.pendingCount > 0 {
-                    Label("还有 \(Self.formattedInt(tagger.pendingCount)) 个地点正在识别，国家和城市的数字还会增加。", systemImage: "hourglass")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            }
-            .padding(.horizontal, 6)
-        }
-    }
 
     // MARK: - 7. 你的故事 Section (1:1 Original Portrait + Silk Road Journey + Firsts)
 
@@ -602,12 +558,6 @@ struct StatsView: View {
         return String(format: "%.1f 公里", km)
     }
 
-    private static func zhFullDate(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "yyyy年M月d日"
-        return f.string(from: date)
-    }
 }
 
 // MARK: - 1:1 Original Thick Rounded Sector Donut (Replicating iOS 17 SectorMark on iOS 16)

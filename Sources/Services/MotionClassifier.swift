@@ -4,6 +4,24 @@ import CoreLocation
 
 final class MotionClassifier {
     private let manager = CMMotionActivityManager()
+    private let activityQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "waytrace16.motion.classifier"
+        q.qualityOfService = .utility
+        q.maxConcurrentOperationCount = 1
+        return q
+    }()
+
+    private final class OnceResumeFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        func claim() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if done { return false }
+            done = true
+            return true
+        }
+    }
 
     struct Leg {
         let points: [TrackPoint]
@@ -54,18 +72,94 @@ final class MotionClassifier {
         return Self.journey(in: readings, from: start, to: end)
     }
 
+    struct TransitSegment: Equatable {
+        let start: Date
+        let end: Date
+        let mode: MovementMode
+    }
+
     func isMoving() async -> Bool {
         let readings = await history(from: Date().addingTimeInterval(-30 * 60), to: Date())
         guard let latest = readings.max(by: { $0.start < $1.start }) else { return false }
         return latest.mode != nil && latest.mode != .unknown
     }
 
+    /// 供传感器防漂移校验：近 N 分钟内是否检测到乘车/骑行/跑步等非步行位移
+    func hasVehicleOrActiveMotion(withinMinutes minutes: Int, now: Date = Date()) async -> Bool {
+        let start = now.addingTimeInterval(-Double(minutes) * 60)
+        let readings = await history(from: start, to: now)
+        let sorted = readings.sorted { $0.start < $1.start }
+        var activeSeconds: TimeInterval = 0
+        for (idx, r) in sorted.enumerated() {
+            guard let mode = r.mode, !r.still else { continue }
+            if mode == .automotive || mode == .cycling || mode == .running {
+                let segStart = max(r.start, start)
+                let segEnd = min(idx + 1 < sorted.count ? sorted[idx + 1].start : now, now)
+                if segEnd > segStart {
+                    activeSeconds += segEnd.timeIntervalSince(segStart)
+                }
+            }
+        }
+        return activeSeconds >= 45
+    }
+
+    /// 供夜间静默运动唤醒：近 N 分钟内是否存在连续步行/骑行/乘车 ≥ minimumMotionSeconds（默认 120 秒）
+    func hasSustainedMotion(withinMinutes minutes: Int, minimumMotionSeconds: TimeInterval = 120, now: Date = Date()) async -> Bool {
+        let start = now.addingTimeInterval(-Double(minutes) * 60)
+        let readings = await history(from: start, to: now)
+        let sorted = readings.sorted { $0.start < $1.start }
+        var totalMoving: TimeInterval = 0
+        for (idx, r) in sorted.enumerated() {
+            guard let mode = r.mode, !r.still, mode != .unknown else { continue }
+            let segStart = max(r.start, start)
+            let segEnd = min(idx + 1 < sorted.count ? sorted[idx + 1].start : now, now)
+            if segEnd > segStart {
+                totalMoving += segEnd.timeIntervalSince(segStart)
+            }
+        }
+        return totalMoving >= minimumMotionSeconds
+    }
+
+    /// 供「仅停留」模式事后反查协处理器活动流，聚合 [start, end] 区间内的多段交通方式（对齐 Rond，过滤 <60s 抖动杂讯）
+    func transitSegments(from start: Date, to end: Date) async -> [TransitSegment] {
+        guard end.timeIntervalSince(start) >= 60 else { return [] }
+        let readings = await history(from: start.addingTimeInterval(-120), to: end)
+        let sorted = readings.sorted { $0.start < $1.start }
+        var raw: [TransitSegment] = []
+        for (idx, r) in sorted.enumerated() {
+            guard let mode = r.mode, !r.still, mode != .unknown else { continue }
+            let segStart = max(r.start, start)
+            let segEnd = min(idx + 1 < sorted.count ? sorted[idx + 1].start : end, end)
+            guard segEnd > segStart else { continue }
+            if let last = raw.last, last.mode == mode, segStart.timeIntervalSince(last.end) <= 180 {
+                raw[raw.count - 1] = TransitSegment(start: last.start, end: segEnd, mode: mode)
+            } else {
+                raw.append(TransitSegment(start: segStart, end: segEnd, mode: mode))
+            }
+        }
+        // 过滤小于 60 秒的抖动杂讯，并合并相邻同类型片段
+        let filtered = raw.filter { $0.end.timeIntervalSince($0.start) >= 60 }
+        var merged: [TransitSegment] = []
+        for seg in filtered {
+            if let last = merged.last, last.mode == seg.mode, seg.start.timeIntervalSince(last.end) <= 240 {
+                merged[merged.count - 1] = TransitSegment(start: last.start, end: seg.end, mode: seg.mode)
+            } else {
+                merged.append(seg)
+            }
+        }
+        return merged
+    }
+
     private func history(from start: Date, to end: Date) async -> [Reading] {
         guard CMMotionActivityManager.isActivityAvailable(),
               CMMotionActivityManager.authorizationStatus() != .denied else { return [] }
         let activities: [CMMotionActivity] = await withCheckedContinuation { continuation in
-            manager.queryActivityStarting(from: start, to: end, to: .main) { activities, _ in
-                continuation.resume(returning: activities ?? [])
+            let flag = OnceResumeFlag()
+            manager.queryActivityStarting(from: start, to: end, to: activityQueue) { activities, _ in
+                if flag.claim() { continuation.resume(returning: activities ?? []) }
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5.0) {
+                if flag.claim() { continuation.resume(returning: []) }
             }
         }
         return activities.map { activity in
@@ -118,7 +212,9 @@ final class MotionClassifier {
     static func labels(for points: [TrackPoint], said: [MovementMode?], speeds: [Double]) -> [MovementMode] {
         points.indices.map { index in
             let speed = speeds[index]
-            if speed >= 60 { return .flying }
+            // >= 378 km/h (105 m/s) 判飞机；160~378 km/h (44.5~105 m/s) 判高铁/火车（覆盖苹果协处理器常把高铁标为 automotive 的情况）
+            if speed >= 105 { return .flying }
+            if speed >= 44.5 { return .train }
             switch said[index] {
             case .walking?:
                 return speed > Tuning.notOnFoot ? .automotive : speed > Tuning.notWalking ? .cycling : .walking
@@ -248,8 +344,9 @@ final class MotionClassifier {
 
     static func mode(forSpeed speed: Double) -> MovementMode {
         switch speed {
-        case 60...: return .flying
-        case Tuning.notOnFoot..<60: return .automotive
+        case 105...: return .flying
+        case 44.5..<105: return .train
+        case Tuning.notOnFoot..<44.5: return .automotive
         case 2.6..<Tuning.notOnFoot: return .cycling
         default: return .walking
         }
@@ -258,6 +355,10 @@ final class MotionClassifier {
     static func mode(forSpeeds speeds: [Double]) -> MovementMode {
         let moving = speeds.filter { $0 > 0.3 }.sorted()
         guard !moving.isEmpty else { return .walking }
+        // 高铁/航班进出站或起降拉低中位数时，优先看 P85 巡航速度
+        let p85 = moving[min(moving.count - 1, Int(Double(moving.count) * 0.85))]
+        if p85 >= 105 { return .flying }
+        if p85 >= 44.5 { return .train }
         return mode(forSpeed: moving[moving.count / 2])
     }
 }

@@ -15,11 +15,14 @@ targets:
         excludes:
           - Info.plist
       - path: Resources
+    dependencies:
+      - target: Waytrace16Widgets
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.waytrace.ios16
         PRODUCT_NAME: Waytrace16
-        MARKETING_VERSION: "1.5.6"
+        MARKETING_VERSION: "1.8.35"
         CURRENT_PROJECT_VERSION: "261126"
         SWIFT_VERSION: "5.9"
         INFOPLIST_FILE: Sources/Info.plist
@@ -31,3 +34,27 @@ targets:
         CODE_SIGN_IDENTITY: ""
         OTHER_LDFLAGS:
           - "-lsqlite3"
+
+  Waytrace16Widgets:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.1"
+    sources:
+      - path: Widgets
+        excludes:
+          - Info.plist
+      - path: Sources/Shared/TrackingActivityAttributes.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.waytrace.ios16.widgets
+        PRODUCT_NAME: Waytrace16Widgets
+        MARKETING_VERSION: "1.8.35"
+        CURRENT_PROJECT_VERSION: "261126"
+        SWIFT_VERSION: "5.9"
+        INFOPLIST_FILE: Widgets/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
