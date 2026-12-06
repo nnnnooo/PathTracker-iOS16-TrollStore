@@ -10,6 +10,7 @@ struct SettingsView: View {
     @EnvironmentObject private var store: DataStore
     @EnvironmentObject private var engine: LocationEngine
     @EnvironmentObject private var tagger: PlaceTagger
+    @EnvironmentObject private var liveActivity: LiveActivityManager
     @Environment(\.dismiss) private var dismiss
 
     @AppStorage("wt16.profile.name") private var profileName: String = "漫迹旅人"
@@ -21,29 +22,79 @@ struct SettingsView: View {
     @AppStorage("wt16.notify.arrivals") private var notifyArrivals: Bool = true
     @AppStorage("wt16.notify.milestones") private var notifyMilestones: Bool = true
     @AppStorage("wt16.notify.weekly") private var notifyWeekly: Bool = true
+    @AppStorage(RecordingWatch.settingKey) private var notifyInterruptions: Bool = false
     @AppStorage(PhotoFootprints.autoImportEnabledKey) private var autoImportPhotos: Bool = false
     @AppStorage(StintPhotoFetcher.locatedOnlyKey) private var photosLocatedOnly: Bool = false
     @AppStorage("wt16.onThisDay.enabled") private var showOnThisDay: Bool = true
 
     private enum ImportKind: Identifiable {
-        case gpx, backup
-        var id: Int { self == .gpx ? 0 : 1 }
+        case gpx, backup, rond
+        var id: Int {
+            switch self {
+            case .gpx: return 0
+            case .backup: return 1
+            case .rond: return 2
+            }
+        }
     }
 
-    @State private var showProfileEdit = false
-    @State private var showPhotoImport = false
-    @State private var showClearConfirm = false
-    @State private var retagged = false
     private struct ShareFileItem: Identifiable {
         let id = UUID()
         let url: URL
     }
-    @State private var shareFileItem: ShareFileItem?
-    @State private var activePicker: ImportKind?
-    @State private var pendingBackupURL: URL?
-    @State private var showRestoreModeDialog = false
+
+    private enum ActiveSheet: Identifiable {
+        case profileEdit
+        case photoImport
+        case addVisit
+        case picker(ImportKind)
+        case share(ShareFileItem)
+        case rondPreview(RondImporter.Preview)
+
+        var id: String {
+            switch self {
+            case .profileEdit: return "profileEdit"
+            case .photoImport: return "photoImport"
+            case .addVisit: return "addVisit"
+            case .picker(let kind): return "picker.\(kind.id)"
+            case .share(let item): return "share.\(item.id.uuidString)"
+            case .rondPreview(let p): return "rondPreview.\(p.id.uuidString)"
+            }
+        }
+    }
+
+    private enum ActiveDialog: Identifiable {
+        case restoreMode(URL)
+        case clearConfirm
+
+        var id: String {
+            switch self {
+            case .restoreMode(let url): return "restore.\(url.lastPathComponent)"
+            case .clearConfirm: return "clearConfirm"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .restoreMode: return "选择备份恢复方式"
+            case .clearConfirm: return "删除所有数据？"
+            }
+        }
+    }
+
+    @State private var activeSheet: ActiveSheet?
+    @State private var activeDialog: ActiveDialog?
+    @State private var pendingDialog: ActiveDialog?
+    @State private var retagged = false
     @State private var isImportingGPX = false
     @State private var importProgressText: String?
+    @State private var isTidyingTracks = false
+    @State private var tidyProgressText: String?
+    @State private var isImportingWorkouts = false
+    @State private var workoutProgressText: String?
+    @State private var blockingTaskTitle: String?
+    @State private var blockingTaskDetail: String?
+    @State private var blockingTaskProgress: Double?
     @State private var alertMessage: String?
     @State private var motionAuthStatus: CMAuthorizationStatus = CMPedometer.authorizationStatus()
 
@@ -67,6 +118,9 @@ struct SettingsView: View {
                 aboutSection
             }
             .navigationTitle("设置")
+            #if DEBUG
+            .debugPerfTrackPage("设置")
+            #endif
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -77,50 +131,73 @@ struct SettingsView: View {
                     .fontWeight(.semibold)
                 }
             }
-            .sheet(isPresented: $showProfileEdit) {
-                ProfileEditorSheet(name: $profileName, subtitle: $profileSubtitle, nationalityCode: $nationalityCode)
-            }
-            .sheet(isPresented: $showPhotoImport) {
-                PhotoImportSheet()
-            }
-            .sheet(item: $activePicker) { kind in
-                NativeDocumentPicker(allowMultiple: kind == .gpx) { urls in
-                    guard !urls.isEmpty else { return }
+            .sheet(item: $activeSheet, onDismiss: {
+                activeSheet = nil
+                if let next = pendingDialog {
+                    pendingDialog = nil
                     Task { @MainActor in
-                        if kind == .gpx {
-                            isImportingGPX = true
-                            importProgressText = "正在读取文件…"
-                            let s = await GPXImporter.importFiles(at: urls, into: store) { status in
-                                importProgressText = status
-                            }
-                            isImportingGPX = false
-                            importProgressText = nil
-                            tagger.enqueue()
-                            if let err = s.errorMessage {
-                                alertMessage = "GPX 导入未成功：\(err)"
-                            } else {
-                                alertMessage = "导入完成：共解析 \(s.totalPoints) 个点，新增 \(s.addedChunks) 段轨迹、\(s.addedStays) 个地点（跳过重复 \(s.skippedDuplicates) 项）。"
-                            }
-                        } else {
-                            if let first = urls.first {
-                                if !store.chunks.isEmpty || !store.stays.isEmpty {
-                                    let tempCopy = FileManager.default.temporaryDirectory.appendingPathComponent("wt16-pending-restore-\(UUID().uuidString).sqlite")
-                                    try? FileManager.default.removeItem(at: tempCopy)
-                                    if (try? FileManager.default.copyItem(at: first, to: tempCopy)) != nil {
-                                        pendingBackupURL = tempCopy
-                                        showRestoreModeDialog = true
+                        try? await Task.sleep(nanoseconds: 80_000_000)
+                        if activeDialog == nil {
+                            activeDialog = next
+                        }
+                    }
+                }
+            }) { sheet in
+                switch sheet {
+                case .profileEdit:
+                    ProfileEditorSheet(name: $profileName, subtitle: $profileSubtitle, nationalityCode: $nationalityCode)
+                case .photoImport:
+                    PhotoImportSheet()
+                case .addVisit:
+                    AddVisitSheet()
+                case .picker(let kind):
+                    NativeDocumentPicker(allowMultiple: kind == .gpx) { urls in
+                        guard !urls.isEmpty else { return }
+                        Task { @MainActor in
+                            switch kind {
+                            case .gpx:
+                                activeSheet = nil
+                                await runGPXImport(from: urls)
+                            case .rond:
+                                if let first = urls.first {
+                                    activeSheet = nil
+                                    await runRondImport(from: first)
+                                } else {
+                                    alertMessage = "未选择任何 Rond 文件。"
+                                }
+                            case .backup:
+                                if let first = urls.first {
+                                    if !store.chunks.isEmpty || !store.stays.isEmpty {
+                                        let tempCopy = FileManager.default.temporaryDirectory.appendingPathComponent("wt16-pending-restore-\(UUID().uuidString).sqlite")
+                                        try? FileManager.default.removeItem(at: tempCopy)
+                                        let targetURL: URL = (try? FileManager.default.copyItem(at: first, to: tempCopy)) != nil ? tempCopy : first
+                                        pendingDialog = .restoreMode(targetURL)
+                                        activeSheet = nil
                                     } else {
-                                        pendingBackupURL = first
-                                        showRestoreModeDialog = true
+                                        activeSheet = nil
+                                        await runOverwriteRestore(from: first)
                                     }
                                 } else {
-                                    runOverwriteRestore(from: first)
+                                    alertMessage = "未选择任何备份文件。"
                                 }
-                            } else {
-                                alertMessage = "未选择任何备份文件。"
                             }
                         }
                     }
+                case .share(let item):
+                    SystemShareSheet(items: [item.url])
+                case .rondPreview(let preview):
+                    RondImportPreviewSheet(preview: preview) { mappings in
+                        activeSheet = nil
+                        Task { @MainActor in
+                            await commitRondImport(preview: preview, mappings: mappings)
+                        }
+                    }
+                }
+            }
+            .overlay {
+                if let title = blockingTaskTitle {
+                    blockingProgressOverlay(title: title, detail: blockingTaskDetail, progress: blockingTaskProgress)
+                        .transition(.opacity)
                 }
             }
             .alert("提示", isPresented: Binding(get: { alertMessage != nil }, set: { if !$0 { alertMessage = nil } })) {
@@ -128,42 +205,43 @@ struct SettingsView: View {
             } message: {
                 Text(alertMessage ?? "")
             }
-            .sheet(item: $shareFileItem) { item in
-                NativeActivityShareSheet(items: [item.url])
-            }
-            .confirmationDialog("选择备份恢复方式", isPresented: $showRestoreModeDialog, titleVisibility: .visible) {
-                Button("合并恢复（保留本机今日与已有记录）") {
-                    if let url = pendingBackupURL {
-                        let res = store.mergeBackup(from: url)
-                        if res.success {
-                            engine.reloadAfterRestore()
-                            tagger.enqueue()
+            .confirmationDialog(
+                activeDialog?.title ?? "",
+                isPresented: Binding(get: { activeDialog != nil }, set: { if !$0 { activeDialog = nil } }),
+                titleVisibility: .visible,
+                presenting: activeDialog
+            ) { dialog in
+                switch dialog {
+                case .restoreMode(let url):
+                    Button("合并恢复（保留本机今日与已有记录）") {
+                        activeDialog = nil
+                        Task { @MainActor in
+                            await runMergeRestore(from: url)
                         }
-                        alertMessage = res.summary
-                        pendingBackupURL = nil
+                    }
+                    Button("完全覆盖恢复（清空本机并替换）", role: .destructive) {
+                        activeDialog = nil
+                        Task { @MainActor in
+                            await runOverwriteRestore(from: url)
+                        }
+                    }
+                case .clearConfirm:
+                    Button("删除所有数据", role: .destructive) {
+                        tagger.cancelAll()
+                        retagged = false
+                        store.deleteAllData()
+                        engine.reloadAfterClear()
+                        activeDialog = nil
                     }
                 }
-                Button("完全覆盖恢复（清空本机并替换）", role: .destructive) {
-                    if let url = pendingBackupURL {
-                        runOverwriteRestore(from: url)
-                        pendingBackupURL = nil
-                    }
+                Button("取消", role: .cancel) { activeDialog = nil }
+            } message: { dialog in
+                switch dialog {
+                case .restoreMode:
+                    Text("当前设备已有轨迹或地点记录。推荐使用「合并恢复」，避免覆盖今天刚记录的轨迹。")
+                case .clearConfirm:
+                    Text("所有轨迹、地点、旅程和隐私区域都会从这台设备永久删除，且无法恢复。")
                 }
-                Button("取消", role: .cancel) {
-                    pendingBackupURL = nil
-                }
-            } message: {
-                Text("当前设备已有轨迹或地点记录。推荐使用「合并恢复」，避免覆盖今天刚记录的轨迹。")
-            }
-            .confirmationDialog("删除所有数据？", isPresented: $showClearConfirm, titleVisibility: .visible) {
-                Button("删除所有数据", role: .destructive) {
-                    store.deleteAllData()
-                    engine.reloadAfterClear()
-                    shareFileItem = nil
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("所有轨迹、地点、旅程和隐私区域都会从这台设备永久删除，且无法恢复。")
             }
             .onAppear {
                 motionAuthStatus = CMPedometer.authorizationStatus()
@@ -176,7 +254,7 @@ struct SettingsView: View {
     private var accountSection: some View {
         Section {
             Button {
-                showProfileEdit = true
+                activeSheet = .profileEdit
             } label: {
                 HStack(spacing: 14) {
                     ProfileAvatarView(size: 58, fontSize: 26)
@@ -244,8 +322,20 @@ struct SettingsView: View {
             } label: {
                 SettingsRowLabel(title: "地点类型管理", symbol: "tag.fill", color: .indigo)
             }
+            NavigationLink {
+                AmapPOISettingsView()
+            } label: {
+                HStack(spacing: 12) {
+                    SettingsIconBadge(symbol: "building.2.fill", color: .blue)
+                    Text("高德精准商户识别")
+                    Spacer()
+                    Text(AmapPOIService.isConfigured ? "已开启" : "未配置")
+                        .font(.subheadline)
+                        .foregroundColor(AmapPOIService.isConfigured ? .green : .secondary)
+                }
+            }
         } footer: {
-            Text("在「今天」页顶部展示往年今日的足迹回忆，并可自定义地点类型名称、图标、配色与主菜单顺序（支持本地备份恢复）。")
+            Text("在「今天」页顶部展示往年今日的足迹回忆；支持自定义地点类型，以及填入个人免费高德 Web 服务 Key 精准识别国内底商与门店。")
         }
     }
 
@@ -338,8 +428,12 @@ struct SettingsView: View {
 
             LabeledContent {
                 HStack(spacing: 8) {
-                    if engine.isEnabled && engine.currentLocation != nil {
-                        GPSSignalBadge(location: engine.currentLocation)
+                    if engine.isEnabled {
+                        GPSSignalBadge(
+                            location: engine.currentLocation,
+                            isBatteryMode: engine.precision == .stayOnly || engine.precision == .battery,
+                            onRefresh: { engine.probeSignalNow() }
+                        )
                     }
                     Text(statusText).foregroundColor(.secondary)
                 }
@@ -359,6 +453,33 @@ struct SettingsView: View {
                     Haptics.selection()
                 }
 
+                NavigationLink {
+                    AntiDriftSettingsView()
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(symbol: "moon.stars.fill", color: .indigo)
+                        Text("防漂移与静默保护")
+                        Spacer()
+                        Text(engine.isLockedByShortcut ? "已锁定" : engine.antiDriftConfig.enabledSummary)
+                            .font(.subheadline)
+                            .foregroundColor(engine.isLockedByShortcut ? .indigo : .secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                NavigationLink {
+                    VisitDwellThresholdView(currentPrecision: engine.precision)
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(symbol: "hourglass", color: .orange)
+                        Text("多久算一次到访")
+                        Spacer()
+                        Text(VisitRule.summaryLabel(forModeRaw: engine.precision.rawValue))
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
                 Picker(selection: $engine.defaultFenceRadius) {
                     Text("自动（均衡150m/精细80m）").tag(0.0)
                     Text("50 米").tag(50.0)
@@ -374,13 +495,22 @@ struct SettingsView: View {
                     Haptics.selection()
                 }
 
-                if engine.precision != .battery {
+                if engine.precision != .stayOnly && engine.precision != .battery && engine.precision != .continuous {
                     Toggle(isOn: $engine.shortRangeWakeEnabled) {
                         SettingsRowLabel(title: "近距离地点防漏", symbol: "dot.radiowaves.left.and.right", color: .teal)
                     }
                     .onChange(of: engine.shortRangeWakeEnabled) { enabled in
                         if enabled { Haptics.selection() }
                     }
+                }
+            }
+
+            if engine.isLockedByShortcut {
+                Button {
+                    Haptics.medium()
+                    engine.resumeFromShortcutLock()
+                } label: {
+                    SettingsRowLabel(title: "解除停留锁定（恢复记录）", symbol: "lock.open.fill", color: .indigo, titleColor: .accentColor)
                 }
             }
 
@@ -394,6 +524,15 @@ struct SettingsView: View {
 
             if engine.activeTrip != nil {
                 SettingsRowLabel(title: "手动记录进行中，使用高精度定位", symbol: "record.circle", color: .orange, titleColor: .orange)
+            }
+
+            if #available(iOS 16.1, *) {
+                Toggle(isOn: $liveActivity.isEnabled) {
+                    SettingsRowLabel(title: "锁屏实时活动", symbol: "rectangle.topthird.inset.filled", color: .purple)
+                }
+                .onChange(of: liveActivity.isEnabled) { enabled in
+                    if enabled { Haptics.selection() }
+                }
             }
 
             NavigationLink {
@@ -428,10 +567,17 @@ struct SettingsView: View {
             Toggle(isOn: $notifyWeekly) {
                 SettingsRowLabel(title: "每周一回顾上周", symbol: "calendar", color: .red)
             }
+            Toggle(isOn: $notifyInterruptions) {
+                SettingsRowLabel(title: "记录中断或暂停太久", symbol: "exclamationmark.triangle.fill", color: .orange)
+            }
+            .onChange(of: notifyInterruptions) { _ in
+                Haptics.selection()
+                engine.refreshWatch()
+            }
         } header: {
             Text("通知")
         } footer: {
-            Text("第一次到达新的国家、省份或城市，达成里程碑，以及每周一早上回顾上周。通知在手机上生成，不经过任何服务器。")
+            Text("第一次到达新的国家、省份或城市，达成里程碑，以及每周一早上回顾上周。通知在手机上生成，不经过任何服务器。\n\n「记录中断」：在路上连续记录时漫迹16 被系统关掉或被划掉后台，约 15 分钟内提醒你打开；无限期暂停超过两小时也会提醒一次（需定位权限为「始终允许」）。")
         }
     }
 
@@ -480,7 +626,7 @@ struct SettingsView: View {
             Button {
                 Haptics.selection()
                 if let url = store.exportBackupFile() {
-                    shareFileItem = ShareFileItem(url: url)
+                    activeSheet = .share(ShareFileItem(url: url))
                 } else {
                     alertMessage = "导出本地数据库失败，请稍后重试。"
                 }
@@ -495,7 +641,7 @@ struct SettingsView: View {
             }
 
             Button {
-                activePicker = .backup
+                activeSheet = .picker(.backup)
             } label: {
                 SettingsRowLabel(title: "从备份文件恢复数据库", symbol: "arrow.triangle.2.circlepath", color: .teal, titleColor: .accentColor)
             }
@@ -549,6 +695,7 @@ struct SettingsView: View {
     }
 
     fileprivate static func isUnresolvedStay(_ stay: Stay) -> Bool {
+        if PlaceTagger.isWaterBodyName(stay.placeName ?? stay.street) { return false }
         if stay.tagState == .failed { return true }
         if stay.customName == nil && (stay.countryCode == nil || (stay.city == nil && stay.placeName == nil)) {
             return true
@@ -583,7 +730,7 @@ struct SettingsView: View {
                     stays: store.stays,
                     privacyZones: store.privacyZones
                 ) {
-                    shareFileItem = ShareFileItem(url: url)
+                    activeSheet = .share(ShareFileItem(url: url))
                 }
             } label: {
                 SettingsRowLabel(title: "导出全部轨迹（GPX）", symbol: "square.and.arrow.up", color: .blue, titleColor: .accentColor)
@@ -597,10 +744,10 @@ struct SettingsView: View {
             }
 
             Button {
-                activePicker = .gpx
+                activeSheet = .picker(.gpx)
             } label: {
                 HStack {
-                    SettingsRowLabel(title: "导入 GPX 文件", symbol: "square.and.arrow.down", color: .teal, titleColor: .accentColor)
+                    SettingsRowLabel(title: "导入 GPX 或 CSV 文件", symbol: "square.and.arrow.down", color: .teal, titleColor: .accentColor)
                     Spacer()
                     if isImportingGPX {
                         ProgressView()
@@ -609,7 +756,22 @@ struct SettingsView: View {
                     }
                 }
             }
-            .disabled(isImportingGPX)
+            .disabled(isImportingGPX || blockingTaskTitle != nil)
+
+            Button {
+                Haptics.selection()
+                activeSheet = .picker(.rond)
+            } label: {
+                SettingsRowLabel(title: "导入 Rond 数据（LifeEasy.sqlite / CSV）", symbol: "tray.and.arrow.down.fill", color: .orange, titleColor: .accentColor)
+            }
+            .disabled(blockingTaskTitle != nil)
+
+            Button {
+                Haptics.selection()
+                activeSheet = .addVisit
+            } label: {
+                SettingsRowLabel(title: "添加去过的地方", symbol: "mappin.and.ellipse", color: .indigo, titleColor: .accentColor)
+            }
 
             Toggle(isOn: $autoImportPhotos) {
                 SettingsRowLabel(title: "自动获取新增照片", symbol: "photo.on.rectangle.angled", color: .orange)
@@ -623,10 +785,44 @@ struct SettingsView: View {
             }
 
             Button {
-                showPhotoImport = true
+                activeSheet = .photoImport
             } label: {
                 SettingsRowLabel(title: "重新从相册导入", symbol: "photo.stack", color: .orange, titleColor: .accentColor)
             }
+
+            if WorkoutImporter.isAvailable {
+                Button {
+                    runWorkoutImport()
+                } label: {
+                    HStack {
+                        SettingsRowLabel(title: "从「健康」导入体能训练", symbol: "figure.run", color: .green, titleColor: .accentColor)
+                        Spacer()
+                        if isImportingWorkouts {
+                            if let text = workoutProgressText {
+                                Text(text).font(.caption).foregroundColor(.secondary)
+                            }
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(isImportingWorkouts)
+            }
+
+            Button {
+                runTrackTidy()
+            } label: {
+                HStack {
+                    SettingsRowLabel(title: "整理已有轨迹（清漂移 / 补地点）", symbol: "wand.and.stars", color: .purple, titleColor: .accentColor)
+                    Spacer()
+                    if isTidyingTracks {
+                        if let text = tidyProgressText {
+                            Text(text).font(.caption).foregroundColor(.secondary)
+                        }
+                        ProgressView()
+                    }
+                }
+            }
+            .disabled(isTidyingTracks || store.chunks.isEmpty)
 
             NavigationLink {
                 FailedTaggedStaysView()
@@ -676,7 +872,7 @@ struct SettingsView: View {
             .disabled(tagger.isTagging)
 
             Button(role: .destructive) {
-                showClearConfirm = true
+                activeDialog = .clearConfirm
             } label: {
                 SettingsRowLabel(title: "删除所有数据", symbol: "trash.fill", color: .red, titleColor: .red)
             }
@@ -777,14 +973,62 @@ struct SettingsView: View {
             return "仅手动：只在你从“今天”页开始记录时使用位置，结束后完全不定位。不需要“始终允许”位置权限。"
         }
         var text = engine.precision.subtitle
-        if engine.precision != .battery {
+        text += "\n\n到访阈值（\(engine.precision.title)模式）：\(VisitRule.summaryLabel(forModeRaw: engine.precision.rawValue))，导入轨迹：\(VisitRule.summaryLabel(forModeRaw: "imported"))。各模式可在「多久算一次到访」中分别配置；已导入轨迹可在下方点「整理已有轨迹」按新阈值重算并清理重叠/沿途短停留。"
+        if engine.precision != .stayOnly && engine.precision != .battery && engine.precision != .continuous {
             if engine.shortRangeWakeEnabled {
-                text += " 已开启「近距离地点防漏」：休眠期保持 100m 低功耗巡检，适合相距 100~200 米的近距离通勤。"
+                text += "\n已开启「近距离地点防漏」：休眠期保持 100m 低功耗巡检，适合相距 100~200 米的近距离通勤。"
             } else {
-                text += " 若两个常用地点相距小于 200 米且后台不唤醒，可开启「近距离地点防漏」。"
+                text += "\n若两个常用地点相距小于 200 米且后台不唤醒，可开启「近距离地点防漏」。"
             }
         }
         return text
+    }
+
+    private func runTrackTidy() {
+        guard !isTidyingTracks else { return }
+        Haptics.selection()
+        isTidyingTracks = true
+        tidyProgressText = "整理中…"
+        Task { @MainActor in
+            let res = await TrackTidy.run(in: store) { done, total in
+                if total > 0 { tidyProgressText = "\(done)/\(total)" }
+            }
+            isTidyingTracks = false
+            tidyProgressText = nil
+            if res.places > 0 { tagger.enqueue() }
+            if res.isEmpty {
+                alertMessage = "轨迹已经很干净，没有发现需要清理的漂移点或多余连线。"
+            } else {
+                var lines: [String] = []
+                if res.removedPoints > 0 { lines.append("去掉了 \(res.removedPoints) 个偏移漂移点。") }
+                if res.cuts > 0 { lines.append("断开了 \(res.cuts) 处不该连上的直线。") }
+                if res.removedPlaces > 0 { lines.append("清理了 \(res.removedPlaces) 条过短或时间重叠的冗余到访记录。") }
+                if res.places > 0 { lines.append("从导入轨迹中补充识别了 \(res.places) 个停留地点，正在识别城市。") }
+                alertMessage = lines.joined(separator: "\n")
+            }
+        }
+    }
+
+    private func runWorkoutImport() {
+        guard !isImportingWorkouts else { return }
+        Haptics.selection()
+        isImportingWorkouts = true
+        workoutProgressText = "读取中…"
+        Task { @MainActor in
+            let res = await WorkoutImporter.importAll(into: store) { done, total in
+                if total > 0 { workoutProgressText = "\(done)/\(total)" }
+            }
+            isImportingWorkouts = false
+            workoutProgressText = nil
+            if res.imported > 0 {
+                let km = Formatters.distance(res.distance)
+                alertMessage = "已从「健康」导入 \(res.imported) 条体能训练路线，共 \(km)（跳过已记录 \(res.alreadyRecorded) 条，无路线 \(res.withoutRoute) 条）。"
+            } else if res.total == 0 {
+                alertMessage = "未在「健康」中读取到体能训练记录。请确认已授予漫迹16 读取「体能训练」与「体能训练路线」的权限。"
+            } else {
+                alertMessage = "没有新的体能训练路线可导入（已记录 \(res.alreadyRecorded) 条，无 GPS 路线 \(res.withoutRoute) 条）。"
+            }
+        }
     }
 
     private var locationText: String {
@@ -803,6 +1047,7 @@ struct SettingsView: View {
     }
 
     private var statusText: String {
+        if engine.isLockedByShortcut && engine.activeTrip == nil { return "已锁定（零耗电）" }
         if engine.isPaused && engine.activeTrip == nil { return "已暂停" }
         guard engine.isEnabled || engine.activeTrip != nil else { return "未在记录" }
         switch engine.activity {
@@ -829,11 +1074,85 @@ struct SettingsView: View {
         return "\(ver) (\(build))"
     }
 
-    private func runOverwriteRestore(from url: URL) {
-        let res = store.restoreBackup(from: url)
+    @ViewBuilder
+    private func blockingProgressOverlay(title: String, detail: String?, progress: Double?) -> some View {
+        ZStack {
+            Color.black.opacity(0.32)
+                .ignoresSafeArea()
+            VStack(spacing: 14) {
+                ProgressView()
+                    .controlSize(.large)
+                Text(title)
+                    .font(.headline)
+                    .foregroundColor(.primary)
+                if let progress {
+                    VStack(spacing: 6) {
+                        ProgressView(value: min(1.0, max(0.0, progress)), total: 1.0)
+                            .tint(.accentColor)
+                        Text("\(Int((min(1.0, max(0.0, progress)) * 100).rounded()))%")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundColor(.secondary)
+                    }
+                }
+                if let detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                Text("正在处理数据，请勿退出或划掉后台")
+                    .font(.caption2)
+                    .foregroundColor(Color(.tertiaryLabel))
+                    .padding(.top, 2)
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 22)
+            .frame(maxWidth: 290)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .shadow(color: .black.opacity(0.18), radius: 18, y: 8)
+        }
+    }
+
+    private func runMergeRestore(from url: URL) async {
+        guard blockingTaskTitle == nil else { return }
+        Haptics.selection()
+        blockingTaskTitle = "正在合并恢复备份"
+        blockingTaskProgress = 0.05
+        blockingTaskDetail = "正在准备读取备份文件…"
+        let res = await store.mergeBackupAsync(from: url) { prog, msg in
+            blockingTaskProgress = prog
+            blockingTaskDetail = msg
+        }
+        blockingTaskTitle = nil
+        blockingTaskDetail = nil
+        blockingTaskProgress = nil
         if res.success {
             engine.reloadAfterRestore()
             tagger.enqueue()
+            Haptics.success()
+        } else {
+            Haptics.warning()
+        }
+        alertMessage = res.summary
+    }
+
+    private func runOverwriteRestore(from url: URL) async {
+        guard blockingTaskTitle == nil else { return }
+        Haptics.selection()
+        blockingTaskTitle = "正在覆盖恢复备份"
+        blockingTaskProgress = 0.08
+        blockingTaskDetail = "正在校验备份文件…"
+        let res = await store.restoreBackupAsync(from: url) { prog, msg in
+            blockingTaskProgress = prog
+            blockingTaskDetail = msg
+        }
+        blockingTaskTitle = nil
+        blockingTaskDetail = nil
+        blockingTaskProgress = nil
+        if res.success {
+            engine.reloadAfterRestore()
+            tagger.enqueue()
+            Haptics.success()
             let base = "数据库已覆盖恢复：共载入 \(store.chunks.count) 段轨迹、\(store.stays.count) 个地点、\(store.trips.count) 段旅程"
             if let extras = res.errorMessage, !extras.isEmpty {
                 alertMessage = "\(base)，并同步恢复了 \(extras)。"
@@ -841,7 +1160,98 @@ struct SettingsView: View {
                 alertMessage = "\(base)。"
             }
         } else {
+            Haptics.warning()
             alertMessage = res.errorMessage ?? "恢复失败，请确认选择的是有效的 Waytrace16-Backup.sqlite 文件。"
+        }
+    }
+
+    private func runGPXImport(from urls: [URL]) async {
+        guard blockingTaskTitle == nil else { return }
+        Haptics.selection()
+        isImportingGPX = true
+        blockingTaskTitle = "正在导入 GPX / CSV"
+        blockingTaskProgress = 0.04
+        blockingTaskDetail = "正在准备读取文件…"
+        let s = await GPXImporter.importFiles(
+            at: urls,
+            into: store,
+            onProgress: { prog, msg in
+                blockingTaskProgress = prog
+                blockingTaskDetail = msg
+            }
+        )
+        isImportingGPX = false
+        importProgressText = nil
+        blockingTaskTitle = nil
+        blockingTaskDetail = nil
+        blockingTaskProgress = nil
+        if let err = s.errorMessage {
+            Haptics.warning()
+            alertMessage = "导入未成功：\(err)"
+        } else {
+            tagger.enqueue()
+            Haptics.success()
+            var msg = "导入完成：共解析 \(s.totalPoints) 个点，新增 \(s.addedChunks) 段轨迹、\(s.addedStays) 个地点"
+            if s.removedDrift > 0 { msg += "，清理 \(s.removedDrift) 个漂移点" }
+            if s.skippedDuplicates > 0 { msg += "（跳过重复 \(s.skippedDuplicates) 项）" }
+            msg += "。"
+            alertMessage = msg
+        }
+    }
+
+    private func runRondImport(from url: URL) async {
+        guard blockingTaskTitle == nil else { return }
+        Haptics.selection()
+        blockingTaskTitle = "正在预检 Rond 数据"
+        blockingTaskProgress = 0.05
+        blockingTaskDetail = "正在读取文件并查重…"
+        let preview = await RondImporter.preparePreview(at: url, into: store) { prog, msg in
+            blockingTaskProgress = prog
+            blockingTaskDetail = msg
+        }
+        blockingTaskTitle = nil
+        blockingTaskDetail = nil
+        blockingTaskProgress = nil
+        if let err = preview.errorMessage {
+            Haptics.warning()
+            alertMessage = "解析 Rond 数据失败：\(err)"
+        } else {
+            Haptics.selection()
+            // 延迟 120ms 等待文件选择器彻底退场，避免小体积 Rond 文件解析过快导致预览弹窗被 iOS 16 吞掉
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            activeSheet = .rondPreview(preview)
+        }
+    }
+
+    private func commitRondImport(
+        preview: RondImporter.Preview,
+        mappings: [String: RondImporter.CategoryTarget]
+    ) async {
+        guard blockingTaskTitle == nil else { return }
+        Haptics.selection()
+        blockingTaskTitle = "正在导入 Rond 数据"
+        blockingTaskProgress = 0.05
+        blockingTaskDetail = "正在应用地点类型映射…"
+        let res = await RondImporter.commitImport(preview: preview, mappings: mappings, into: store) { prog, msg in
+            blockingTaskProgress = prog
+            blockingTaskDetail = msg
+        }
+        blockingTaskTitle = nil
+        blockingTaskDetail = nil
+        blockingTaskProgress = nil
+        if let err = res.errorMessage {
+            Haptics.warning()
+            alertMessage = "导入 Rond 数据失败：\(err)"
+        } else {
+            engine.reloadAfterRestore()
+            tagger.enqueue()
+            Haptics.success()
+            var msg = "Rond 数据导入完成：新增 \(res.addedStays) 条到访记录"
+            if res.addedTrips > 0 { msg += "、\(res.addedTrips) 段旅程" }
+            if res.createdCategories > 0 { msg += "、自动新建 \(res.createdCategories) 个自定义类型" }
+            if res.skippedDuplicates > 0 { msg += "（已自动跳过重复 \(res.skippedDuplicates) 条）" }
+            msg += "，省市县足迹正在后台同步点亮。"
+            alertMessage = msg
         }
     }
 
@@ -1106,21 +1516,16 @@ private struct NativeDocumentPicker: UIViewControllerRepresentable {
     }
 }
 
-private struct NativeActivityShareSheet: UIViewControllerRepresentable {
-    let items: [Any]
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
-    }
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
-}
+
 
 // MARK: - Location & Battery Diagnostics Panel
 
-private struct LocationDiagnosticsView: View {
+struct LocationDiagnosticsView: View {
     @EnvironmentObject private var engine: LocationEngine
     @EnvironmentObject private var tagger: PlaceTagger
     @State private var snapshot: LocationDiagnostics = LocationDiagnostics.empty()
     @State private var showResetConfirm = false
+    @State private var copiedLogs = false
 
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -1128,9 +1533,18 @@ private struct LocationDiagnosticsView: View {
         return f
     }()
 
+    private static let fullDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
     var body: some View {
         Form {
             liveStatusSection
+            #if DEBUG
+            debugSimulatorSection
+            #endif
             todaySummarySection
             modeBreakdownSection
             eventLogSection
@@ -1139,6 +1553,12 @@ private struct LocationDiagnosticsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Button {
+                    copyDiagnosticLogs()
+                } label: {
+                    Image(systemName: copiedLogs ? "checkmark" : "doc.on.doc")
+                        .foregroundColor(copiedLogs ? .green : .accentColor)
+                }
                 Button {
                     Haptics.selection()
                     refresh()
@@ -1204,6 +1624,83 @@ private struct LocationDiagnosticsView: View {
         }
     }
 
+    #if DEBUG
+    @AppStorage("wt16.debug.perfHUD.enabled") private var debugPerfHUDEnabled: Bool = true
+
+    private var debugSimulatorSection: some View {
+        Section {
+            Toggle(isOn: $debugPerfHUDEnabled) {
+                Label("性能监控悬浮窗（FPS / CPU / 内存 / 卡顿日志）", systemImage: "gauge.with.dots.needle.67percent")
+            }
+
+            Button {
+                UIPasteboard.general.string = DebugPerfMonitor.shared.exportLogReport()
+                Haptics.success()
+            } label: {
+                Label("复制性能与卡顿诊断日志（\(DebugPerfMonitor.shared.logs.count) 条）", systemImage: "doc.on.doc")
+            }
+
+            Button {
+                Haptics.medium()
+                engine.debugStartStopAndGoSimulation()
+                refresh()
+            } label: {
+                Label("模拟「走走停停」行程（停→走360m→停）", systemImage: "figure.walk.motion")
+            }
+
+            Button {
+                Haptics.light()
+                engine.debugInjectGPSDrift(distanceMeters: 220, accuracy: 12)
+                refresh()
+            } label: {
+                Label("注入瞬时 220m 飞点（测 isJump 过滤）", systemImage: "bolt.horizontal.fill")
+            }
+
+            Button {
+                Haptics.light()
+                engine.debugInjectGPSDrift(distanceMeters: 160, accuracy: 160)
+                refresh()
+            } label: {
+                Label("注入室内 160m 基站粗漂移（精度 160m）", systemImage: "antenna.radiowaves.left.and.right")
+            }
+
+            Button {
+                Haptics.light()
+                engine.debugInjectOutOfOrderPoint()
+                refresh()
+            } label: {
+                Label("注入乱序旧时间戳（测防倒挂）", systemImage: "clock.arrow.2.circlepath")
+            }
+
+            Button {
+                Haptics.light()
+                engine.debugSimulateRuleFenceDrift()
+                refresh()
+            } label: {
+                Label("模拟夜间活跃围栏误进/误出", systemImage: "circle.dashed")
+            }
+
+            if let status = engine.debugSimStatus {
+                HStack(spacing: 8) {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                    Spacer()
+                    Button("停止") {
+                        engine.debugStopSimulation()
+                        refresh()
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+            }
+        } header: {
+            Text("Xcode 调试模拟器（仅 Debug 包可见）")
+        } footer: {
+            Text("直接向真实定位管线注入坐标、精度与围栏事件，点击后可在下方「最近状态流转」与「今天」页核对过滤与记录效果。")
+        }
+    }
+    #endif
+
     private var todaySummarySection: some View {
         Section {
             LabeledContent("连续 GPS 累计开启", value: formatDuration(snapshot.gpsActiveSeconds))
@@ -1227,9 +1724,11 @@ private struct LocationDiagnosticsView: View {
 
     private var modeBreakdownSection: some View {
         let rows: [(key: String, title: String)] = [
+            ("stayOnly", "仅停留模式"),
             ("battery", "省电模式"),
             ("balanced", "均衡模式"),
             ("precise", "精细模式"),
+            ("continuous", "持续模式"),
             ("manual", "手动记录")
         ]
         return Section("按模式对比（今日）") {
@@ -1255,6 +1754,18 @@ private struct LocationDiagnosticsView: View {
 
     private var eventLogSection: some View {
         Section {
+            Button {
+                copyDiagnosticLogs()
+            } label: {
+                HStack {
+                    Label(copiedLogs ? "已复制诊断日志到剪贴板" : "复制诊断日志（含版本与设备信息）", systemImage: copiedLogs ? "checkmark.circle.fill" : "doc.on.doc")
+                        .foregroundColor(copiedLogs ? .green : .accentColor)
+                    Spacer()
+                    Text("\(snapshot.recentEvents.count) 条")
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.secondary)
+                }
+            }
             if snapshot.recentEvents.isEmpty {
                 Text("今日暂无定位状态流转记录")
                     .foregroundColor(.secondary)
@@ -1283,12 +1794,71 @@ private struct LocationDiagnosticsView: View {
                 }
             }
         } header: {
-            Text("最近状态流转（最多 40 条）")
+            Text("最近状态流转（\(snapshot.recentEvents.count)/200 条）")
         }
     }
 
     private func refresh() {
         snapshot = engine.diagnosticsSnapshot()
+    }
+
+    private func copyDiagnosticLogs() {
+        refresh()
+        let bundle = Bundle.main
+        let appName = (bundle.infoDictionary?["CFBundleDisplayName"] as? String)
+            ?? (bundle.infoDictionary?["CFBundleName"] as? String) ?? "漫迹16"
+        let ver = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = bundle.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        let bundleID = bundle.bundleIdentifier ?? "?"
+        #if DEBUG
+        let buildType = "Debug"
+        #else
+        let buildType = "Release"
+        #endif
+        let deviceModel: String = {
+            var sys = utsname()
+            uname(&sys)
+            let mirror = Mirror(reflecting: sys.machine)
+            let id = mirror.children.reduce("") { acc, el in
+                guard let v = el.value as? Int8, v != 0 else { return acc }
+                return acc + String(UnicodeScalar(UInt8(v)))
+            }
+            return id.isEmpty ? UIDevice.current.model : id
+        }()
+        let batteryStr: String = {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            let level = UIDevice.current.batteryLevel
+            return level >= 0 ? "\(Int((level * 100).rounded()))%" : "未知"
+        }()
+
+        var lines: [String] = []
+        lines.append("=== 漫迹定位诊断日志 ===")
+        lines.append("导出时间: \(Self.fullDateFormatter.string(from: Date()))")
+        lines.append("应用版本: \(appName) \(ver) (\(build)) [\(buildType)]")
+        lines.append("Bundle ID: \(bundleID)")
+        lines.append("系统设备: iOS \(UIDevice.current.systemVersion) / \(deviceModel) / 电量 \(batteryStr)")
+        lines.append("当前模式: \(engine.precision.title) | 记录: \(engine.isRecording ? "开" : "关") | 锁定: \(engine.isLockedByShortcut ? "快捷指令锁定" : "否") | 活动: \(engine.activity.title)")
+        lines.append("防漂移: \(engine.antiDriftConfig.enabledSummary) | 夜间静默: \(engine.antiDriftConfig.enableNightSilence ? engine.antiDriftConfig.nightRangeLabel : "关")")
+        lines.append("芯片状态: GPS=\(engine.isUpdatingGPS ? "开" : "关") | 休眠=\(engine.isSettled ? "是" : "否") | 短距巡检=\(engine.isShortRangePatrol ? "开" : "关") | 自动暂停=\(engine.pausesAutomaticallyEnabled ? "开" : "关")")
+        lines.append("围栏配置: \(engine.currentActiveFenceRadiusLabel) | 监听围栏=\(engine.activeFenceCount) | 显著位置=\(engine.isMonitoringSignificant ? "开" : "关") | 到访=\(engine.isMonitoringVisits ? "开" : "关")")
+        lines.append("当前停留: \(engine.openStay?.displayName ?? "无")")
+        lines.append("今日统计 (\(snapshot.dayKey)): GPS \(formatDuration(snapshot.gpsActiveSeconds)) | 休眠 \(formatDuration(snapshot.settledSeconds)) | 回调 \(snapshot.totalLocationCallbacks) | 存点 \(snapshot.totalSavedPoints) | 暂停 \(snapshot.systemPauseCount) | 出围栏 \(snapshot.fenceExitCount) | 到访 \(snapshot.visitCallbackCount)")
+        lines.append("--- 最近状态流转 (\(snapshot.recentEvents.count) 条，最新在前) ---")
+        if snapshot.recentEvents.isEmpty {
+            lines.append("(无记录)")
+        } else {
+            for event in snapshot.recentEvents {
+                let ts = Self.timeFormatter.string(from: event.timestamp)
+                let pct = event.batteryPercent.map { "\($0)%" } ?? "--"
+                lines.append("[\(ts)] [\(pct)] [\(event.kind)] \(event.detail)")
+            }
+        }
+        UIPasteboard.general.string = lines.joined(separator: "\n")
+        Haptics.success()
+        withAnimation(.easeInOut(duration: 0.2)) { copiedLogs = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            withAnimation(.easeInOut(duration: 0.2)) { copiedLogs = false }
+        }
     }
 
     private func formatDuration(_ seconds: TimeInterval) -> String {
@@ -1352,13 +1922,48 @@ struct PlaceCategoryPreferencesView: View {
     @EnvironmentObject private var store: DataStore
     @ObservedObject private var prefs = PlaceCategoryPreferences.shared
 
+    private enum ActiveSheet: Identifiable {
+        case editor(CategoryEditorTarget)
+        case reassign(CustomPlaceCategory)
+
+        var id: String {
+            switch self {
+            case .editor(let target): return "editor.\(target.id)"
+            case .reassign(let custom): return "reassign.\(custom.id)"
+            }
+        }
+    }
+
+    private enum ActiveDialog: Identifiable {
+        case deleteCustom(PendingCustomDelete)
+        case resetPinned
+        case resetOrder
+        case resetStyles
+
+        var id: String {
+            switch self {
+            case .deleteCustom(let item): return "delete.\(item.id)"
+            case .resetPinned: return "resetPinned"
+            case .resetOrder: return "resetOrder"
+            case .resetStyles: return "resetStyles"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .deleteCustom(let item): return "删除「\(item.category.title)」？"
+            case .resetPinned: return "恢复默认主菜单？"
+            case .resetOrder: return "恢复内置类型默认排序？"
+            case .resetStyles: return "恢复内置类型默认样式？"
+            }
+        }
+    }
+
     @State private var editMode: EditMode = .inactive
-    @State private var editorTarget: CategoryEditorTarget?
-    @State private var pendingDelete: PendingCustomDelete?
-    @State private var reassigningCategory: CustomPlaceCategory?
-    @State private var showResetPinnedConfirm = false
-    @State private var showResetStylesConfirm = false
-    @State private var showResetOrderConfirm = false
+    @State private var activeSheet: ActiveSheet?
+    @State private var activeDialog: ActiveDialog?
+    @State private var pendingDialog: ActiveDialog?
+    @State private var pendingSheet: ActiveSheet?
 
     private var allSections: [PlaceCategoryPrefsSection] {
         var sections: [PlaceCategoryPrefsSection] = [
@@ -1423,7 +2028,7 @@ struct PlaceCategoryPreferencesView: View {
                 if prefs.customCategories.isEmpty {
                     Button {
                         Haptics.selection()
-                        editorTarget = .create
+                        activeSheet = .editor(.create)
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "plus.circle.fill")
@@ -1446,7 +2051,7 @@ struct PlaceCategoryPreferencesView: View {
                         HStack(spacing: 12) {
                             Button {
                                 Haptics.selection()
-                                editorTarget = .editCustom(custom)
+                                activeSheet = .editor(.editCustom(custom))
                             } label: {
                                 HStack(spacing: 12) {
                                     categoryBadge(symbol: custom.symbol, tint: custom.tint)
@@ -1492,7 +2097,7 @@ struct PlaceCategoryPreferencesView: View {
 
                     Button {
                         Haptics.selection()
-                        editorTarget = .create
+                        activeSheet = .editor(.create)
                     } label: {
                         Label("新建自定义类型", systemImage: "plus")
                     }
@@ -1510,7 +2115,7 @@ struct PlaceCategoryPreferencesView: View {
                         HStack(spacing: 12) {
                             Button {
                                 Haptics.selection()
-                                editorTarget = .editBuiltIn(entry.id)
+                                activeSheet = .editor(.editBuiltIn(entry.id))
                             } label: {
                                 HStack(spacing: 12) {
                                     categoryBadge(symbol: entry.symbol, tint: entry.tint)
@@ -1562,7 +2167,7 @@ struct PlaceCategoryPreferencesView: View {
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button {
                     Haptics.selection()
-                    editorTarget = .create
+                    activeSheet = .editor(.create)
                 } label: {
                     Image(systemName: "plus")
                 }
@@ -1580,16 +2185,16 @@ struct PlaceCategoryPreferencesView: View {
                 Menu {
                     Button("恢复默认主菜单") {
                         Haptics.selection()
-                        showResetPinnedConfirm = true
+                        activeDialog = .resetPinned
                     }
                     Button("恢复内置类型默认排序") {
                         Haptics.selection()
-                        showResetOrderConfirm = true
+                        activeDialog = .resetOrder
                     }
                     .disabled(prefs.sectionOrders.isEmpty)
                     Button("恢复内置类型默认样式") {
                         Haptics.selection()
-                        showResetStylesConfirm = true
+                        activeDialog = .resetStyles
                     }
                     .disabled(prefs.overrides.isEmpty)
                 } label: {
@@ -1597,80 +2202,100 @@ struct PlaceCategoryPreferencesView: View {
                 }
             }
         }
-        .sheet(item: $editorTarget) { target in
-            PlaceCategoryEditorSheet(target: target) { customToDelete in
-                editorTarget = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    requestDelete(customToDelete)
+        .sheet(item: $activeSheet, onDismiss: {
+            activeSheet = nil
+            if let next = pendingDialog {
+                pendingDialog = nil
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+                    if activeDialog == nil {
+                        activeDialog = next
+                    }
                 }
             }
-        }
-        .sheet(item: $reassigningCategory) { custom in
-            ReassignCategorySheet(deleting: custom) { targetID in
-                store.reassignCategory(from: custom.id, to: targetID)
-                prefs.deleteCustomCategory(id: custom.id)
-                Haptics.success()
+        }) { sheet in
+            switch sheet {
+            case .editor(let target):
+                PlaceCategoryEditorSheet(target: target) { customToDelete in
+                    let used = usageCount(for: customToDelete.id)
+                    pendingDialog = .deleteCustom(PendingCustomDelete(category: customToDelete, stayCount: used.stays, ruleCount: used.rules))
+                    activeSheet = nil
+                }
+            case .reassign(let custom):
+                ReassignCategorySheet(deleting: custom) { targetID in
+                    store.reassignCategory(from: custom.id, to: targetID)
+                    prefs.deleteCustomCategory(id: custom.id)
+                    Haptics.success()
+                }
             }
         }
         .confirmationDialog(
-            pendingDelete.map { "删除「\($0.category.title)」？" } ?? "",
-            isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+            activeDialog?.title ?? "",
+            isPresented: Binding(get: { activeDialog != nil }, set: { if !$0 { activeDialog = nil } }),
             titleVisibility: .visible,
-            presenting: pendingDelete
-        ) { item in
-            if item.isInUse {
-                Button("迁移到其他类型并删除") {
-                    let cat = item.category
-                    pendingDelete = nil
-                    reassigningCategory = cat
+            presenting: activeDialog
+        ) { dialog in
+            switch dialog {
+            case .deleteCustom(let item):
+                if item.isInUse {
+                    Button("迁移到其他类型并删除") {
+                        pendingSheet = .reassign(item.category)
+                        activeDialog = nil
+                    }
+                    Button("清除这些地点的类型并删除", role: .destructive) {
+                        store.reassignCategory(from: item.category.id, to: nil)
+                        prefs.deleteCustomCategory(id: item.category.id)
+                        activeDialog = nil
+                        Haptics.success()
+                    }
+                } else {
+                    Button("删除", role: .destructive) {
+                        prefs.deleteCustomCategory(id: item.category.id)
+                        activeDialog = nil
+                        Haptics.success()
+                    }
                 }
-                Button("清除这些地点的类型并删除", role: .destructive) {
-                    store.reassignCategory(from: item.category.id, to: nil)
-                    prefs.deleteCustomCategory(id: item.category.id)
-                    pendingDelete = nil
+            case .resetPinned:
+                Button("恢复默认", role: .destructive) {
+                    prefs.resetToDefault()
+                    activeDialog = nil
                     Haptics.success()
                 }
-            } else {
-                Button("删除", role: .destructive) {
-                    prefs.deleteCustomCategory(id: item.category.id)
-                    pendingDelete = nil
+            case .resetOrder:
+                Button("恢复默认排序", role: .destructive) {
+                    prefs.resetSectionOrders()
+                    activeDialog = nil
+                    Haptics.success()
+                }
+            case .resetStyles:
+                Button("恢复默认样式", role: .destructive) {
+                    prefs.clearAllOverrides()
+                    activeDialog = nil
                     Haptics.success()
                 }
             }
-            Button("取消", role: .cancel) { pendingDelete = nil }
-        } message: { item in
-            if item.isInUse {
-                Text("当前有 \(item.stayCount) 条停留记录、\(item.ruleCount) 个地点规则正在使用此类型。你可以把它们批量迁移到另一个类型，或直接清除类型标记。")
-            } else {
-                Text("尚无地点使用此自定义类型，删除后不会影响现有记录。")
+            Button("取消", role: .cancel) { activeDialog = nil }
+        } message: { dialog in
+            switch dialog {
+            case .deleteCustom(let item):
+                if item.isInUse {
+                    Text("当前有 \(item.stayCount) 条停留记录、\(item.ruleCount) 个地点规则正在使用此类型。你可以把它们批量迁移到另一个类型，或直接清除类型标记。")
+                } else {
+                    Text("尚无地点使用此自定义类型，删除后不会影响现有记录。")
+                }
+            case .resetPinned:
+                Text("将主菜单恢复为默认 8 项，不会删除你的自定义类型。")
+            case .resetOrder:
+                Text("将「个人与常用」及各内置分组的类型顺序恢复为默认排列，不影响主菜单置顶和自定义样式。")
+            case .resetStyles:
+                Text("清除所有内置类型的自定义名称、图标和颜色，自定义类型不受影响。")
             }
         }
-        .confirmationDialog("恢复默认主菜单？", isPresented: $showResetPinnedConfirm, titleVisibility: .visible) {
-            Button("恢复默认", role: .destructive) {
-                prefs.resetToDefault()
-                Haptics.success()
+        .onChange(of: activeDialog == nil) { isDismissed in
+            if isDismissed, let next = pendingSheet {
+                pendingSheet = nil
+                activeSheet = next
             }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("将主菜单恢复为默认 8 项，不会删除你的自定义类型。")
-        }
-        .confirmationDialog("恢复内置类型默认排序？", isPresented: $showResetOrderConfirm, titleVisibility: .visible) {
-            Button("恢复默认排序", role: .destructive) {
-                prefs.resetSectionOrders()
-                Haptics.success()
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("将「个人与常用」及各内置分组的类型顺序恢复为默认排列，不影响主菜单置顶和自定义样式。")
-        }
-        .confirmationDialog("恢复内置类型默认样式？", isPresented: $showResetStylesConfirm, titleVisibility: .visible) {
-            Button("恢复默认样式", role: .destructive) {
-                prefs.clearAllOverrides()
-                Haptics.success()
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("清除所有内置类型的自定义名称、图标和颜色，自定义类型不受影响。")
         }
     }
 
@@ -1696,9 +2321,9 @@ struct PlaceCategoryPreferencesView: View {
 
     private func openEditor(for id: String) {
         if let custom = prefs.customCategories.first(where: { $0.id == id }) {
-            editorTarget = .editCustom(custom)
+            activeSheet = .editor(.editCustom(custom))
         } else {
-            editorTarget = .editBuiltIn(id)
+            activeSheet = .editor(.editBuiltIn(id))
         }
     }
 
@@ -1710,7 +2335,7 @@ struct PlaceCategoryPreferencesView: View {
 
     private func requestDelete(_ custom: CustomPlaceCategory) {
         let used = usageCount(for: custom.id)
-        pendingDelete = PendingCustomDelete(category: custom, stayCount: used.stays, ruleCount: used.rules)
+        activeDialog = .deleteCustom(PendingCustomDelete(category: custom, stayCount: used.stays, ruleCount: used.rules))
     }
 }
 
@@ -1723,17 +2348,60 @@ private struct PlaceCategoryEditorSheet: View {
     let target: CategoryEditorTarget
     let onRequestDeleteCustom: (CustomPlaceCategory) -> Void
 
-    @State private var title: String = ""
-    @State private var symbol: String = "tag.fill"
-    @State private var color: PlaceCategoryColor = .blue
-    @State private var pinToMainMenu: Bool = true
-    @State private var hasLoaded = false
+    @State private var title: String
+    @State private var symbol: String
+    @State private var color: PlaceCategoryColor
+    @State private var pinToMainMenu: Bool
+    @State private var keywordsText: String
+    @State private var expandedSymbolGroups: Set<String>
+
+    init(target: CategoryEditorTarget, onRequestDeleteCustom: @escaping (CustomPlaceCategory) -> Void) {
+        self.target = target
+        self.onRequestDeleteCustom = onRequestDeleteCustom
+        let prefs = PlaceCategoryPreferences.shared
+        let initTitle: String
+        let initSymbol: String
+        let initColor: PlaceCategoryColor
+        let initKeywords: String
+        switch target {
+        case .create:
+            initTitle = ""
+            initSymbol = "star.fill"
+            initColor = .blue
+            initKeywords = ""
+        case .editCustom(let c):
+            initTitle = c.title
+            initSymbol = c.symbol
+            initColor = c.colorOption
+            initKeywords = prefs.keywords(for: c.id).joined(separator: "、")
+        case .editBuiltIn(let id):
+            let entry = prefs.entry(for: id)
+            let def = PlaceCategoryPreferences.defaultStyle(for: id)
+            let ov = prefs.overrides[id]
+            initTitle = entry.title
+            initSymbol = entry.symbol
+            initColor = ov?.colorOption ?? def.color
+            initKeywords = prefs.keywords(for: id).joined(separator: "、")
+        }
+        var initExpanded = Set<String>()
+        for group in PlaceCategoryPreferences.symbolPalette {
+            if let idx = group.symbols.firstIndex(of: initSymbol), idx >= 11 {
+                initExpanded.insert(group.group)
+            }
+        }
+        _title = State(initialValue: initTitle)
+        _symbol = State(initialValue: initSymbol)
+        _color = State(initialValue: initColor)
+        _pinToMainMenu = State(initialValue: true)
+        _keywordsText = State(initialValue: initKeywords)
+        _expandedSymbolGroups = State(initialValue: initExpanded)
+    }
 
     private var navTitle: String {
         switch target {
         case .create: return "新建自定义类型"
         case .editCustom: return "编辑自定义类型"
-        case .editBuiltIn: return "自定义类型样式"
+        case .editBuiltIn: return "编辑地点类型"
         }
     }
 
@@ -1741,115 +2409,214 @@ private struct PlaceCategoryEditorSheet: View {
         !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var builtInDefaultKeywords: [String] {
+        if case .editBuiltIn(let rawID) = target {
+            return PlaceCategoryPreferences.defaultMatchKeywords[rawID] ?? []
+        }
+        return []
+    }
+
+    private enum SymbolGridCell: Identifiable {
+        case symbol(String)
+        case toggleMore(expanded: Bool)
+        case spacer(Int)
+
+        var id: String {
+            switch self {
+            case .symbol(let s): return "s.\(s)"
+            case .toggleMore(let e): return "m.\(e)"
+            case .spacer(let i): return "p.\(i)"
+            }
+        }
+    }
+
+    private func symbolGridRows(for symbols: [String], hasMore: Bool, isExpanded: Bool) -> [[SymbolGridCell]] {
+        var cells: [SymbolGridCell] = symbols.map { .symbol($0) }
+        if hasMore {
+            cells.append(.toggleMore(expanded: isExpanded))
+        }
+        let remainder = cells.count % 6
+        if remainder != 0 {
+            for i in 0..<(6 - remainder) {
+                cells.append(.spacer(i))
+            }
+        }
+        var rows: [[SymbolGridCell]] = []
+        var idx = 0
+        while idx < cells.count {
+            rows.append(Array(cells[idx..<min(idx + 6, cells.count)]))
+            idx += 6
+        }
+        return rows
+    }
+
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    HStack(spacing: 14) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    // 顶部居中大图标 + 名称输入框（简洁样式）
+                    VStack(spacing: 16) {
                         ZStack {
                             Circle()
                                 .fill(color.color.gradient)
-                                .frame(width: 52, height: 52)
-                                .shadow(color: color.color.opacity(0.28), radius: 6, y: 3)
+                                .frame(width: 78, height: 78)
+                                .shadow(color: color.color.opacity(0.30), radius: 8, y: 4)
                             Image(systemName: symbol)
-                                .font(.system(size: 22, weight: .semibold))
+                                .font(.system(size: 34, weight: .semibold))
                                 .foregroundColor(.white)
                         }
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(title.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "类型名称")
-                                .font(.headline)
-                            Text("将在时间线、地图大头针与地点详情中生效")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                        Spacer()
-                    }
-                    .padding(.vertical, 6)
-                }
+                        .padding(.top, 4)
 
-                Section("名称") {
-                    TextField("输入类型名称（如：健身房、老家、钓点）", text: $title)
-                    if case .create = target {
-                        Toggle("创建后同时置顶到主菜单", isOn: $pinToMainMenu)
-                    }
-                }
+                        TextField("输入类型名称（如：健身房、老家）", text: $title)
+                            .multilineTextAlignment(.center)
+                            .font(.title3.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                Section("颜色") {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 6), spacing: 12) {
-                        ForEach(PlaceCategoryColor.selectableCases) { item in
-                            let selected = item == color
-                            Button {
-                                Haptics.selection()
-                                color = item
-                            } label: {
-                                ZStack {
-                                    Circle()
-                                        .fill(item.color.gradient)
-                                        .frame(width: 34, height: 34)
-                                    if selected {
-                                        Circle()
-                                            .strokeBorder(Color.primary, lineWidth: 2.5)
-                                            .frame(width: 42, height: 42)
-                                        Image(systemName: "checkmark")
-                                            .font(.caption.weight(.bold))
-                                            .foregroundColor(.white)
-                                    }
-                                }
-                                .frame(height: 44)
-                            }
-                            .buttonStyle(.plain)
+                        if case .create = target {
+                            Divider()
+                            Toggle("创建后同时置顶到主菜单", isOn: $pinToMainMenu)
                         }
                     }
-                    .padding(.vertical, 4)
-                }
+                    .frame(maxWidth: .infinity)
+                    .padding(16)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                ForEach(PlaceCategoryPreferences.symbolPalette, id: \.group) { group in
-                    Section(group.group) {
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 6), spacing: 10) {
-                            ForEach(group.symbols, id: \.self) { sym in
-                                let selected = sym == symbol
+                    // 颜色选择
+                    groupedCardSection(title: "颜色") {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 6), spacing: 12) {
+                            ForEach(PlaceCategoryColor.selectableCases) { item in
+                                let selected = item == color
                                 Button {
                                     Haptics.selection()
-                                    symbol = sym
+                                    color = item
                                 } label: {
                                     ZStack {
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(selected ? color.color.opacity(0.18) : Color(.tertiarySystemFill))
-                                            .frame(height: 40)
-                                        Image(systemName: sym)
-                                            .font(.system(size: 17, weight: .semibold))
-                                            .foregroundColor(selected ? color.color : .primary)
+                                        Circle()
+                                            .fill(item.color.gradient)
+                                            .frame(width: 34, height: 34)
+                                        if selected {
+                                            Circle()
+                                                .strokeBorder(Color.primary, lineWidth: 2.5)
+                                                .frame(width: 42, height: 42)
+                                            Image(systemName: "checkmark")
+                                                .font(.caption.weight(.bold))
+                                                .foregroundColor(.white)
+                                        }
                                     }
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .strokeBorder(selected ? color.color : .clear, lineWidth: 1.5)
-                                    )
+                                    .frame(height: 44)
                                 }
                                 .buttonStyle(.plain)
                             }
                         }
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
                     }
-                }
 
-                if case .editBuiltIn(let rawID) = target, prefs.hasOverride(for: rawID) {
-                    Section {
-                        Button("恢复此类型的默认名称与图标", role: .destructive) {
+                    // 自动匹配关键词（可查看内置文本并自定义增删）
+                    groupedCardSection(
+                        title: "自动匹配关键词",
+                        footer: "当苹果地图未返回明确类型或仅返回「商店」时，商户名包含以上任意关键词会自动归入此类型。"
+                    ) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            TextField("用顿号、逗号或空格分隔（如：理发、美发、造型）", text: $keywordsText, axis: .vertical)
+                                .lineLimit(2...5)
+                                .font(.subheadline)
+                            if !builtInDefaultKeywords.isEmpty {
+                                let currentParsed = PlaceCategoryPreferences.parseKeywords(keywordsText)
+                                if currentParsed != builtInDefaultKeywords {
+                                    Divider()
+                                    Button("恢复内置关键词") {
+                                        Haptics.selection()
+                                        keywordsText = builtInDefaultKeywords.joined(separator: "、")
+                                    }
+                                    .font(.subheadline)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                    }
+
+                    // 每类默认展示两行（11 个图标 + 末尾「更多」）；使用 ScrollView + VStack 分组卡片彻底规避 iOS 16 Form UICollectionView 高度缓存裁切问题，同时保留顺滑展开/收起动画
+                    ForEach(PlaceCategoryPreferences.symbolPalette, id: \.group) { group in
+                        let isExpanded = expandedSymbolGroups.contains(group.group)
+                        let hasMore = group.symbols.count > 12
+                        let visibleSymbols = (hasMore && !isExpanded) ? Array(group.symbols.prefix(11)) : group.symbols
+                        let rows = symbolGridRows(for: visibleSymbols, hasMore: hasMore, isExpanded: isExpanded)
+
+                        groupedCardSection(title: group.group) {
+                            VStack(spacing: 10) {
+                                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                                    HStack(spacing: 8) {
+                                        ForEach(row) { cell in
+                                            switch cell {
+                                            case .symbol(let sym):
+                                                symbolTile(sym)
+                                            case .toggleMore(let expanded):
+                                                Button {
+                                                    Haptics.selection()
+                                                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                                                        if expanded {
+                                                            expandedSymbolGroups.remove(group.group)
+                                                        } else {
+                                                            expandedSymbolGroups.insert(group.group)
+                                                        }
+                                                    }
+                                                } label: {
+                                                    VStack(spacing: 1) {
+                                                        Image(systemName: expanded ? "chevron.up" : "ellipsis")
+                                                            .font(.system(size: 13, weight: .semibold))
+                                                        Text(expanded ? "收起" : "更多")
+                                                            .font(.system(size: 9.5, weight: .medium))
+                                                    }
+                                                    .foregroundColor(.secondary)
+                                                    .frame(maxWidth: .infinity)
+                                                    .frame(height: 40)
+                                                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                                }
+                                                .buttonStyle(.plain)
+                                            case .spacer:
+                                                Color.clear
+                                                    .frame(maxWidth: .infinity)
+                                                    .frame(height: 40)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                        }
+                    }
+
+                    if case .editBuiltIn(let rawID) = target, prefs.hasOverride(for: rawID) {
+                        Button("恢复此类型的默认样式与关键词", role: .destructive) {
                             prefs.clearOverride(for: rawID)
                             Haptics.success()
                             dismiss()
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 13)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                }
 
-                if case .editCustom(let custom) = target {
-                    Section {
+                    if case .editCustom(let custom) = target {
                         Button("删除此自定义类型", role: .destructive) {
                             onRequestDeleteCustom(custom)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 13)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 16)
             }
+            .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle(navTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1864,42 +2631,88 @@ private struct PlaceCategoryEditorSheet: View {
                     .disabled(!canSave)
                 }
             }
-            .onAppear {
-                guard !hasLoaded else { return }
-                hasLoaded = true
-                switch target {
-                case .create:
-                    title = ""
-                    symbol = "star.fill"
-                    color = .blue
-                    pinToMainMenu = true
-                case .editCustom(let c):
-                    title = c.title
-                    symbol = c.symbol
-                    color = c.colorOption
-                case .editBuiltIn(let id):
-                    let entry = prefs.entry(for: id)
-                    let def = PlaceCategoryPreferences.defaultStyle(for: id)
-                    let ov = prefs.overrides[id]
-                    title = entry.title
-                    symbol = entry.symbol
-                    color = ov?.colorOption ?? def.color
-                }
+        }
+    }
+
+    @ViewBuilder
+    private func groupedCardSection<Content: View>(title: String, footer: String? = nil, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title)
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .padding(.horizontal, 14)
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            if let footer {
+                Text(footer)
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 14)
             }
         }
     }
 
-    private func save() {
-        switch target {
-        case .create:
-            prefs.addCustomCategory(title: title, symbol: symbol, color: color, pinToMainMenu: pinToMainMenu)
-        case .editCustom(let c):
-            prefs.updateCustomCategory(id: c.id, title: title, symbol: symbol, color: color)
-        case .editBuiltIn(let id):
-            prefs.setOverride(for: id, title: title, symbol: symbol, color: color)
+    private func symbolTile(_ sym: String) -> some View {
+        let selected = sym == symbol
+        return Button {
+            Haptics.selection()
+            symbol = sym
+        } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(selected ? color.color.opacity(0.18) : Color(.tertiarySystemFill))
+                    .frame(height: 40)
+                Image(systemName: sym)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(selected ? color.color : .primary)
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(selected ? color.color : .clear, lineWidth: 1.5)
+            )
         }
+        .buttonStyle(.plain)
+    }
+
+    private func save() {
+        let parsedKeywords = PlaceCategoryPreferences.parseKeywords(keywordsText)
+        let currentTarget = target
+        let savedTitle = title
+        let savedSymbol = symbol
+        let savedColor = color
+        let savedPin = pinToMainMenu
         Haptics.success()
         dismiss()
+        // 先关闭弹窗，下一帧再提交偏好变更，避免 iOS 16 dismiss 动画与父级 Form 重绘竞争导致假死
+        DispatchQueue.main.async {
+            switch currentTarget {
+            case .create:
+                prefs.addCustomCategory(
+                    title: savedTitle,
+                    symbol: savedSymbol,
+                    color: savedColor,
+                    pinToMainMenu: savedPin,
+                    keywords: parsedKeywords
+                )
+            case .editCustom(let c):
+                prefs.updateCustomCategory(
+                    id: c.id,
+                    title: savedTitle,
+                    symbol: savedSymbol,
+                    color: savedColor,
+                    keywords: parsedKeywords
+                )
+            case .editBuiltIn(let id):
+                prefs.setOverride(
+                    for: id,
+                    title: savedTitle,
+                    symbol: savedSymbol,
+                    color: savedColor,
+                    keywords: parsedKeywords
+                )
+            }
+        }
     }
 }
 
@@ -1954,6 +2767,388 @@ private struct ReassignCategorySheet: View {
                     Button("取消") { dismiss() }
                 }
             }
+        }
+    }
+}
+
+// MARK: - 分模式自定义停留时长阈值配置页
+
+private struct VisitDwellThresholdView: View {
+    let currentPrecision: LocationEngine.Precision
+
+    @State private var stayOnlyMinutes: Int = VisitRule.minutes(forModeRaw: "stayOnly")
+    @State private var batteryMinutes: Int = VisitRule.minutes(forModeRaw: "battery")
+    @State private var balancedMinutes: Int = VisitRule.minutes(forModeRaw: "balanced")
+    @State private var preciseMinutes: Int = VisitRule.minutes(forModeRaw: "precise")
+    @State private var continuousMinutes: Int = VisitRule.minutes(forModeRaw: "continuous")
+    @State private var importedMinutes: Int = VisitRule.minutes(forModeRaw: "imported")
+
+    private func binding(for precision: LocationEngine.Precision) -> Binding<Int> {
+        switch precision {
+        case .stayOnly:
+            return Binding(
+                get: { stayOnlyMinutes },
+                set: { stayOnlyMinutes = $0; VisitRule.setMinutes($0, forModeRaw: "stayOnly"); Haptics.selection() }
+            )
+        case .battery:
+            return Binding(
+                get: { batteryMinutes },
+                set: { batteryMinutes = $0; VisitRule.setMinutes($0, forModeRaw: "battery"); Haptics.selection() }
+            )
+        case .balanced:
+            return Binding(
+                get: { balancedMinutes },
+                set: { balancedMinutes = $0; VisitRule.setMinutes($0, forModeRaw: "balanced"); Haptics.selection() }
+            )
+        case .precise:
+            return Binding(
+                get: { preciseMinutes },
+                set: { preciseMinutes = $0; VisitRule.setMinutes($0, forModeRaw: "precise"); Haptics.selection() }
+            )
+        case .continuous:
+            return Binding(
+                get: { continuousMinutes },
+                set: { continuousMinutes = $0; VisitRule.setMinutes($0, forModeRaw: "continuous"); Haptics.selection() }
+            )
+        }
+    }
+
+    private func modeTint(for precision: LocationEngine.Precision) -> Color {
+        switch precision {
+        case .stayOnly: return .indigo
+        case .battery: return .green
+        case .balanced: return .blue
+        case .precise: return .orange
+        case .continuous: return .purple
+        }
+    }
+
+    private func modeSymbol(for precision: LocationEngine.Precision) -> String {
+        switch precision {
+        case .stayOnly: return "mappin.and.ellipse"
+        case .battery: return "leaf.fill"
+        case .balanced: return "scope"
+        case .precise: return "figure.walk"
+        case .continuous: return "bolt.fill"
+        }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(LocationEngine.Precision.allCases) { mode in
+                    let defMins = VisitRule.defaultMinutes(for: mode.rawValue)
+                    Picker(selection: binding(for: mode)) {
+                        ForEach(VisitRule.choices, id: \.self) { mins in
+                            if mins == 0 {
+                                Text("自动（\(defMins) 分钟）").tag(mins)
+                            } else {
+                                Text("\(mins) 分钟").tag(mins)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            SettingsIconBadge(symbol: modeSymbol(for: mode), color: modeTint(for: mode))
+                            HStack(spacing: 6) {
+                                Text("\(mode.title)模式")
+                                if mode == currentPrecision {
+                                    Text("当前")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundColor(.accentColor)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                }
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text("实时记录模式")
+            } footer: {
+                Text("不同记录精度可分别设置停留多久才计为一次到访；若某个地点单独配置了「常用地点规则」中的最短停留时长，仍以该地点规则优先。")
+            }
+
+            Section {
+                Picker(selection: Binding(
+                    get: { importedMinutes },
+                    set: { importedMinutes = $0; VisitRule.setMinutes($0, forModeRaw: "imported"); Haptics.selection() }
+                )) {
+                    ForEach(VisitRule.choices, id: \.self) { mins in
+                        if mins == 0 {
+                            Text("自动（\(VisitRule.defaultMinutes(for: "imported")) 分钟）").tag(mins)
+                        } else {
+                            Text("\(mins) 分钟").tag(mins)
+                        }
+                    }
+                } label: {
+                    SettingsRowLabel(title: "导入轨迹（GPX / CSV）", symbol: "square.and.arrow.down", color: .teal)
+                }
+            } header: {
+                Text("导入轨迹")
+            } footer: {
+                Text("修改导入轨迹阈值后，可返回设置页点击「整理已有轨迹」按新阈值重算历史导入的停留点。")
+            }
+
+            Section {
+                Button("全部恢复默认", role: .destructive) {
+                    VisitRule.resetAllToAuto()
+                    stayOnlyMinutes = 0
+                    batteryMinutes = 0
+                    balancedMinutes = 0
+                    preciseMinutes = 0
+                    continuousMinutes = 0
+                    importedMinutes = 0
+                    Haptics.success()
+                }
+            }
+        }
+        .navigationTitle("多久算一次到访")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 高德 Web 服务精准商户识别配置页（自带个人免费 Key，纯 URLSession 零 SDK）
+
+private struct AmapPOISettingsView: View {
+    @EnvironmentObject private var store: DataStore
+    @EnvironmentObject private var tagger: PlaceTagger
+
+    @AppStorage(AmapPOIService.apiKeyDefaultsKey) private var apiKey: String = ""
+    @AppStorage(AmapPOIService.enabledDefaultsKey) private var isEnabled: Bool = true
+    @State private var isTesting = false
+    @State private var testResult: (ok: Bool, message: String)?
+
+    @State private var includePhotoStays = false
+    @State private var onlyMissingPlaceName = false
+    @State private var showBatchConfirm = false
+    @State private var batchResult: PlaceTagger.AmapBatchRefreshResult?
+
+    private var trimmedKey: String {
+        apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var amapReady: Bool {
+        isEnabled && !trimmedKey.isEmpty
+    }
+
+    private var candidateCount: Int {
+        tagger.amapRefreshCandidates(
+            includePhotoStays: includePhotoStays,
+            onlyMissingPlaceName: onlyMissingPlaceName
+        ).count
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: $isEnabled) {
+                    SettingsRowLabel(title: "启用高德精准商户识别", symbol: "building.2.fill", color: .blue)
+                }
+                .onChange(of: isEnabled) { _ in Haptics.selection() }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("高德 Web 服务 Key")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Button("粘贴") {
+                            if let str = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
+                                apiKey = str
+                                isEnabled = true
+                                testResult = nil
+                                Haptics.selection()
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.borderless)
+
+                        if !trimmedKey.isEmpty {
+                            Button("清空", role: .destructive) {
+                                apiKey = ""
+                                testResult = nil
+                                Haptics.light()
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.borderless)
+                        }
+                    }
+
+                    TextField("粘贴 32 位高德「Web服务」Key", text: $apiKey)
+                        .font(.system(.subheadline, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .onChange(of: apiKey) { newVal in
+                            let cleaned = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if cleaned != newVal {
+                                apiKey = cleaned
+                            }
+                            testResult = nil
+                        }
+                }
+                .padding(.vertical, 4)
+
+                Button {
+                    guard !isTesting else { return }
+                    Haptics.selection()
+                    isTesting = true
+                    testResult = nil
+                    let keyToTest = trimmedKey
+                    Task {
+                        let res = await AmapPOIService.testKey(keyToTest)
+                        await MainActor.run {
+                            isTesting = false
+                            testResult = res
+                            if res.ok { Haptics.success() } else { Haptics.warning() }
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Label(isTesting ? "正在测试连通性…" : "测试 Key 是否可用", systemImage: "checkmark.shield")
+                        Spacer()
+                        if isTesting {
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(trimmedKey.isEmpty || isTesting)
+
+                if let res = testResult {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: res.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundColor(res.ok ? .green : .orange)
+                            .padding(.top, 2)
+                        Text(res.message)
+                            .font(.caption)
+                            .foregroundColor(res.ok ? .primary : .orange)
+                    }
+                }
+            } header: {
+                Text("高德 Web 服务 API")
+            } footer: {
+                Text("Key 仅保存在你的设备本地，不经任何中转服务器。开启后，中国大陆的停留点会优先调用高德逆地理编码接口获取 120m 内的精准门店名与商户分类；若未填或请求失败，会自动回退使用苹果原生识别。")
+            }
+
+            Section {
+                Toggle(isOn: $includePhotoStays) {
+                    SettingsRowLabel(title: "包含相册导入的地点", symbol: "photo.on.rectangle", color: .orange)
+                }
+                .disabled(tagger.isAmapBatchRefreshing)
+                .onChange(of: includePhotoStays) { _ in Haptics.selection() }
+
+                Toggle(isOn: $onlyMissingPlaceName) {
+                    SettingsRowLabel(title: "仅重刷缺少商户名的地点", symbol: "text.magnifyingglass", color: .teal)
+                }
+                .disabled(tagger.isAmapBatchRefreshing)
+                .onChange(of: onlyMissingPlaceName) { _ in Haptics.selection() }
+
+                if tagger.isAmapBatchRefreshing {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let prog = tagger.amapBatchProgress, prog.total > 0 {
+                            ProgressView(value: Double(prog.done), total: Double(prog.total))
+                                .tint(.blue)
+                        } else {
+                            ProgressView()
+                        }
+                        Text(tagger.progressText ?? "正在使用高德批量重刷…")
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 4)
+
+                    Button(role: .destructive) {
+                        Haptics.warning()
+                        tagger.cancelAmapBatchRefresh()
+                    } label: {
+                        Label("停止重刷", systemImage: "stop.circle.fill")
+                    }
+                } else {
+                    Button {
+                        Haptics.selection()
+                        showBatchConfirm = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(symbol: "arrow.triangle.2.circlepath", color: amapReady && candidateCount > 0 ? .blue : .gray)
+                            Text("使用高德批量重刷（\(candidateCount) 条）")
+                                .foregroundColor(amapReady && candidateCount > 0 && !tagger.isTagging ? .accentColor : .secondary)
+                            Spacer()
+                            if tagger.isTagging {
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(!amapReady || candidateCount == 0 || tagger.isTagging)
+                }
+
+                if !tagger.isAmapBatchRefreshing, let res = batchResult {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Image(systemName: res.stoppedReason == nil ? "checkmark.circle.fill" : "info.circle.fill")
+                                .foregroundColor(res.stoppedReason == nil ? .green : .orange)
+                            Text(res.stoppedReason == nil ? "高德批量重刷完成" : "重刷已中止")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        Text("共处理 \(res.processed)/\(res.total) 条：更新 \(res.updated) 条，消耗高德请求 \(res.apiCalls) 次（同位置复用省 \(res.reusedFromCache) 次）\(res.skippedNoMatch > 0 ? "，无变化 \(res.skippedNoMatch) 条" : "")。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        if let reason = res.stoppedReason {
+                            Text(reason)
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            } header: {
+                Text("批量重刷历史国内地点")
+            } footer: {
+                Text("仅调用高德接口（不触发苹果 50 次/分限速），按时间从近到远刷新。已自动跳过手动改名、手动添加与海外/港澳台记录，个人与自定义地点类型也会保留；35 米内重复到访同一地点只消耗 1 次高德额度，随时可点击停止。")
+            }
+
+            Section("如何免费申请个人 Key（约 2 分钟）") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("1. 打开高德开放平台（lbs.amap.com），登录并完成「个人开发者认证」（免费享 15 万次/月逆地理编码额度）。")
+                    Text("2. 进入「控制台 → 应用管理 → 我的应用」，点击「创建新应用」。")
+                    Text("3. 点击「添加 Key」，服务平台务必选择「Web服务」（不要选 iOS 平台），保存后复制生成的 32 位 Key 粘贴到上方即可。")
+                    Text("4. 填好后，可直接使用上方「批量重刷历史国内地点」，或打开任意停留点详情点右上角「⋯ → 重新识别此地点（查商户）」。")
+                }
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .padding(.vertical, 4)
+            }
+        }
+        .navigationTitle("高德精准商户识别")
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(
+            "使用高德批量重刷 \(candidateCount) 条历史国内地点？",
+            isPresented: $showBatchConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("开始批量重刷") {
+                batchResult = nil
+                let includePhotos = includePhotoStays
+                let onlyMissing = onlyMissingPlaceName
+                Task {
+                    let res = await tagger.batchRefreshChinaStaysWithAmap(
+                        includePhotoStays: includePhotos,
+                        onlyMissingPlaceName: onlyMissing
+                    )
+                    await MainActor.run {
+                        batchResult = res
+                        if res.stoppedReason == nil {
+                            Haptics.success()
+                        } else {
+                            Haptics.warning()
+                        }
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将按时间从近到远调用高德接口刷新商户名与分类。你手动改过的名称与个人类型不会被覆盖；35 米内同位置自动复用以节省高德配额，重刷期间请保持 App 在前台。")
         }
     }
 }

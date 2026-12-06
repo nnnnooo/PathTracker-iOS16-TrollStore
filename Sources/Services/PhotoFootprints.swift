@@ -28,6 +28,60 @@ enum PhotoFootprints {
         var longitude: Double
     }
 
+    struct TransitWindow: Sendable {
+        var start: Date
+        var end: Date
+    }
+
+    struct TrackAnchor: Sendable {
+        var date: Date
+        var latitude: Double
+        var longitude: Double
+    }
+
+    static func buildTrackAnchors(from chunks: [TrackChunk], stays: [Stay]) -> [TrackAnchor] {
+        var anchors: [TrackAnchor] = []
+        for chunk in chunks where chunk.distance > 20 {
+            let pts = chunk.points
+            guard !pts.isEmpty else { continue }
+            var lastTime = Date.distantPast
+            for (idx, pt) in pts.enumerated() {
+                if idx == 0 || idx == pts.count - 1 || pt.timestamp.timeIntervalSince(lastTime) >= 60 {
+                    anchors.append(TrackAnchor(date: pt.timestamp, latitude: pt.latitude, longitude: pt.longitude))
+                    lastTime = pt.timestamp
+                }
+            }
+        }
+        for stay in stays where !stay.isFromPhotos {
+            anchors.append(TrackAnchor(date: stay.arrival, latitude: stay.latitude, longitude: stay.longitude))
+            if let dep = stay.departure {
+                anchors.append(TrackAnchor(date: dep, latitude: stay.latitude, longitude: stay.longitude))
+            }
+        }
+        return anchors.sorted { $0.date < $1.date }
+    }
+
+    /// 判断短时照片停留（<= 3 分钟）是否与前后 ±5 分钟内的真实轨迹点/定位停留相距超过 3 km（典型为保存的异地图片/视频携带原 EXIF 坐标）
+    static func isTeleportedShortVisit(start: Date, end: Date, coordinate: CLLocationCoordinate2D, anchors: [TrackAnchor]) -> Bool {
+        guard end.timeIntervalSince(start) <= 180, !anchors.isEmpty else { return false }
+        let from = start.addingTimeInterval(-300)
+        let to = end.addingTimeInterval(300)
+        var low = 0, high = anchors.count
+        while low < high {
+            let mid = (low + high) / 2
+            if anchors[mid].date < from { low = mid + 1 } else { high = mid }
+        }
+        let place = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        var i = low
+        while i < anchors.count, anchors[i].date <= to {
+            let anchor = anchors[i]
+            let dist = CLLocation(latitude: anchor.latitude, longitude: anchor.longitude).distance(from: place)
+            if dist > 3_000 { return true }
+            i += 1
+        }
+        return false
+    }
+
     struct Summary: Equatable, Sendable {
         var scanned = 0
         var withLocation = 0
@@ -50,7 +104,10 @@ enum PhotoFootprints {
             current = nil
         }
         for shot in shots.sorted(by: { $0.date < $1.date }) {
-            if let c = current, calendar.isDate(c.shots[0].date, inSameDayAs: shot.date),
+            if let c = current,
+               let lastShot = c.shots.last,
+               calendar.isDate(c.shots[0].date, inSameDayAs: shot.date),
+               shot.date.timeIntervalSince(lastShot.date) <= 2 * 3600,
                shot.location.distance(from: c.anchor) <= radius {
                 current?.shots.append(shot)
             } else {
@@ -72,6 +129,10 @@ enum PhotoFootprints {
         shots.reserveCapacity(assets.count)
         for index in 0..<assets.count {
             let asset = assets.object(at: index)
+            guard !asset.mediaSubtypes.contains(.photoScreenshot) else {
+                if index % 400 == 0 { progress(index, assets.count) }
+                continue
+            }
             if let location = asset.location, let date = asset.creationDate,
                CLLocationCoordinate2DIsValid(location.coordinate),
                location.coordinate.latitude != 0 || location.coordinate.longitude != 0 {
@@ -83,9 +144,10 @@ enum PhotoFootprints {
         return (shots, assets.count)
     }
 
-    static func newVisits(_ visits: [Visit], recorded: [Known], imported: [Known]) -> (new: [Visit], skipped: Int) {
+    static func newVisits(_ visits: [Visit], recorded: [Known], imported: [Known], transitWindows: [TransitWindow] = [], trackAnchors: [TrackAnchor] = []) -> (new: [Visit], skipped: Int) {
         let byArrival = recorded.sorted { $0.arrival < $1.arrival }
         let longest = byArrival.map { $0.departure.timeIntervalSince($0.arrival) }.max() ?? 0
+        let sortedTransit = transitWindows.sorted { $0.start < $1.start }
         var importedStarts: [Int: [Known]] = [:]
         for known in imported { importedStarts[Int(known.arrival.timeIntervalSince1970), default: []].append(known) }
         let calendar = Calendar.current
@@ -94,6 +156,20 @@ enum PhotoFootprints {
         var fresh: [Visit] = []
         var skipped = 0
         for visit in visits {
+            // 过滤行进途中随手拍（跨度 < 3 分钟且严格落在真实移动轨迹段中途，不误杀轨迹终点到达后拍的照片）
+            if visit.end.timeIntervalSince(visit.start) < 180, !sortedTransit.isEmpty {
+                let inTransit = sortedTransit.contains { w in
+                    w.end.timeIntervalSince(w.start) > 120
+                        && visit.start >= w.start.addingTimeInterval(30)
+                        && visit.end <= w.end.addingTimeInterval(-30)
+                }
+                if inTransit { skipped += 1; continue }
+            }
+            // 过滤瞬移型 1~3 分钟异地照片（例如保存的微信/社交图片带异地 EXIF 坐标，与前后 5 分钟实测轨迹相距 > 3km）
+            if isTeleportedShortVisit(start: visit.start, end: visit.end, coordinate: visit.coordinate, anchors: trackAnchors) {
+                skipped += 1
+                continue
+            }
             let place = CLLocation(latitude: visit.latitude, longitude: visit.longitude)
             let from = visit.start.addingTimeInterval(-1800 - longest)
             let to = visit.end.addingTimeInterval(1800)
@@ -104,10 +180,18 @@ enum PhotoFootprints {
             }
             var covered = false
             var i = low
+            let visitEnd = max(visit.end, visit.start.addingTimeInterval(60))
+            let visitDur = max(1, visitEnd.timeIntervalSince(visit.start))
             while i < byArrival.count, byArrival[i].arrival <= to {
                 let stay = byArrival[i]
-                if stay.departure >= visit.start.addingTimeInterval(-1800),
-                   CLLocation(latitude: stay.latitude, longitude: stay.longitude).distance(from: place) < 400 {
+                let dist = CLLocation(latitude: stay.latitude, longitude: stay.longitude).distance(from: place)
+                if stay.departure >= visit.start.addingTimeInterval(-1800), dist < 400 {
+                    covered = true
+                    break
+                }
+                // 若照片拍摄时间落在既有定位/轨迹停留的时间区间内（重叠 >= 50%），且在 2km 同景区/商圈范围内，不再重复拆出重叠的照片停留
+                let overlap = max(0, min(stay.departure, visitEnd).timeIntervalSince(max(stay.arrival, visit.start)))
+                if overlap / visitDur >= 0.5 && dist < 2_000 {
                     covered = true
                     break
                 }
@@ -142,11 +226,13 @@ enum PhotoFootprints {
         }
         let recorded = snapshot.filter { !$0.1 }.map(\.0)
         let imported = snapshot.filter(\.1).map(\.0) + DeletedPhotoVisits.all
+        let transitWindows = store.chunks.filter { $0.distance > 50 }.map { TransitWindow(start: $0.startDate, end: $0.endDate) }
+        let trackAnchors = buildTrackAnchors(from: store.chunks, stays: store.stays)
 
         let found = await Task.detached(priority: .userInitiated) {
             let library = shotsInLibrary(progress: progress)
             let grouped = visits(from: library.shots)
-            let result = newVisits(grouped, recorded: recorded, imported: imported)
+            let result = newVisits(grouped, recorded: recorded, imported: imported, transitWindows: transitWindows, trackAnchors: trackAnchors)
             return (library.scanned, library.shots.count, result.new, result.skipped)
         }.value
 
@@ -195,6 +281,8 @@ enum PhotoFootprints {
         }
         let recorded = snapshot.filter { !$0.1 }.map(\.0)
         let imported = snapshot.filter(\.1).map(\.0) + DeletedPhotoVisits.all
+        let transitWindows = store.chunks.filter { $0.distance > 50 }.map { TransitWindow(start: $0.startDate, end: $0.endDate) }
+        let trackAnchors = buildTrackAnchors(from: store.chunks, stays: store.stays)
 
         let freshVisits = await Task.detached(priority: .utility) { () -> [Visit] in
             let options = PHFetchOptions()
@@ -211,6 +299,7 @@ enum PhotoFootprints {
             shots.reserveCapacity(assets.count)
             for idx in 0..<assets.count {
                 let asset = assets.object(at: idx)
+                guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
                 if let location = asset.location, let date = asset.creationDate,
                    CLLocationCoordinate2DIsValid(location.coordinate),
                    location.coordinate.latitude != 0 || location.coordinate.longitude != 0 {
@@ -219,7 +308,7 @@ enum PhotoFootprints {
             }
             guard !shots.isEmpty else { return [] }
             let grouped = visits(from: shots)
-            return newVisits(grouped, recorded: recorded, imported: imported).new
+            return newVisits(grouped, recorded: recorded, imported: imported, transitWindows: transitWindows, trackAnchors: trackAnchors).new
         }.value
 
         UserDefaults.standard.set(now.timeIntervalSince1970, forKey: lastAutoImportKey)
@@ -238,42 +327,278 @@ enum PhotoFootprints {
         tagger.enqueue()
     }
 
-    /// Merges same-day photo stays ONLY when they are physically within 2 km of each other,
-    /// so distinct scenic spots in the same prefecture-level city (e.g. 上饶市区 vs 三清山) are preserved.
+    /// Merges same-day photo stays ONLY when they are strictly consecutive in the day's timeline
+    /// AND physically within 2 km of each other, so returning to the same city/service area later in the day
+    /// (after visiting another city in between) never merges across the intervening stay.
     @MainActor
     static func consolidate(in store: DataStore) async -> Int {
+        _ = await repairOverlappingPhotoStays(in: store)
+        let dedupRemoved = deduplicateOverlappingStays(in: store)
         let calendar = Calendar.current
-        let editable = store.stays.filter {
-            $0.isFromPhotos && $0.tagState == .tagged && $0.customName == nil && ($0.note ?? "").isEmpty && $0.city != nil
-        }
-        let byDayCity = Dictionary(grouping: editable) {
-            "\(calendar.startOfDay(for: $0.arrival).timeIntervalSince1970)|\($0.countryCode ?? "")|\($0.city ?? "")"
-        }
+        let byDayAll = Dictionary(grouping: store.stays) { calendar.startOfDay(for: $0.arrival) }
+
         var updated: [Stay] = []
         var removedIDs = Set<UUID>()
-        for members in byDayCity.values where members.count > 1 {
-            let sorted = members.sorted { $0.arrival < $1.arrival }
-            var clusters: [[Stay]] = []
-            for stay in sorted {
-                if let idx = clusters.firstIndex(where: { cluster in
-                    cluster.first.map { $0.location.distance(from: stay.location) <= 2_000 } ?? false
-                }) {
-                    clusters[idx].append(stay)
-                } else {
-                    clusters.append([stay])
+
+        for dayStays in byDayAll.values where dayStays.count > 1 {
+            let sorted = dayStays.sorted { $0.arrival < $1.arrival }
+            var i = 0
+            while i < sorted.count {
+                let first = sorted[i]
+                let firstEditable = first.isFromPhotos && first.tagState == .tagged
+                    && first.customName == nil && (first.note ?? "").isEmpty && first.city != nil
+                guard firstEditable else {
+                    i += 1
+                    continue
                 }
-            }
-            for cluster in clusters where cluster.count > 1 {
-                var keep = cluster[0]
-                keep.departure = cluster.compactMap(\.departure).max() ?? keep.departure
-                keep.sampleCount = cluster.reduce(0) { $0 + max($1.sampleCount, 1) }
-                updated.append(keep)
-                for extra in cluster.dropFirst() { removedIDs.insert(extra.id) }
+                var group = [first]
+                var j = i + 1
+                while j < sorted.count {
+                    let next = sorted[j]
+                    let nextEditable = next.isFromPhotos && next.tagState == .tagged
+                        && next.customName == nil && (next.note ?? "").isEmpty
+                        && next.countryCode == first.countryCode && next.city == first.city
+                    // 仅合并时间线上紧邻且距离 <= 2 km 的同城照片停留，绝不跨越中间其他停留
+                    if nextEditable && first.location.distance(from: next.location) <= 2_000 {
+                        group.append(next)
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+                if group.count > 1 {
+                    var keep = group[0]
+                    keep.departure = group.compactMap(\.departure).max() ?? keep.departure
+                    keep.sampleCount = group.reduce(0) { $0 + max($1.sampleCount, 1) }
+                    updated.append(keep)
+                    for extra in group.dropFirst() { removedIDs.insert(extra.id) }
+                }
+                i = j
             }
         }
         if !updated.isEmpty { store.updateStaysBatch(updated) }
         if !removedIDs.isEmpty { store.deleteStays(ids: removedIDs) }
-        return removedIDs.count
+        return dedupRemoved + removedIDs.count
+    }
+
+    /// 清理两类冗余照片停留（严格保留带用户自定义名称或备注的停留）：
+    /// 1) 时间重叠或被其他更长停留包含的同区域照片停留（如 16:01–16:02 重叠在 16:01–17:53 内、18:18–19:02 与 18:16–18:54 重叠）；
+    /// 2) 落在真实移动轨迹段内的 1~2 分钟沿途随手拍短停留（沿途照片由移动段直接展示）。
+    @MainActor
+    @discardableResult
+    static func deduplicateOverlappingStays(in store: DataStore) -> Int {
+        let calendar = Calendar.current
+        let byDay = Dictionary(grouping: store.stays) { calendar.startOfDay(for: $0.arrival) }
+        let transitChunks = store.chunks.filter { $0.distance > 50 }
+        let trackAnchors = buildTrackAnchors(from: store.chunks, stays: store.stays)
+
+        var toDelete = Set<UUID>()
+
+        for dayStays in byDay.values {
+            let sorted = dayStays.sorted { lhs, rhs in
+                let lDur = (lhs.departure ?? lhs.arrival).timeIntervalSince(lhs.arrival)
+                let rDur = (rhs.departure ?? rhs.arrival).timeIntervalSince(rhs.arrival)
+                // 非照片停留优先保留；同来源时更长的优先保留
+                if lhs.isFromPhotos != rhs.isFromPhotos { return !lhs.isFromPhotos }
+                return lDur > rDur
+            }
+
+            var kept: [Stay] = []
+            for stay in sorted {
+                let hasNoNote = (stay.note ?? "").isEmpty
+                guard stay.isFromPhotos && hasNoNote else {
+                    kept.append(stay)
+                    continue
+                }
+                let stayEnd = max(stay.departure ?? stay.arrival, stay.arrival.addingTimeInterval(60))
+                let stayDur = max(1, stayEnd.timeIntervalSince(stay.arrival))
+
+                // 规则 A：与已保留停留重叠
+                // - 对非照片实测停留：即使照片停留带 PlaceRule 自动填充的 customName（如“晶茂云锦公寓”），只要同地点（<=500m）重叠 >=20% 或 >=10 分钟，或同区域（<=2km）重叠 >=50%，直接清理重复照片停留
+                // - 对同来源照片停留：仅清理无 customName 的未编辑停留
+                let overlapped = kept.contains { other in
+                    if other.isFromPhotos && stay.customName != nil { return false }
+                    let otherEnd = max(other.departure ?? other.arrival, other.arrival.addingTimeInterval(60))
+                    let overlap = max(0, min(otherEnd, stayEnd).timeIntervalSince(max(other.arrival, stay.arrival)))
+                    guard overlap > 0 || (stay.arrival >= other.arrival.addingTimeInterval(-60) && stayEnd <= otherEnd.addingTimeInterval(60)) else { return false }
+                    let dist = stay.location.distance(from: other.location)
+                    if !other.isFromPhotos && dist <= 500 && (overlap / stayDur >= 0.2 || overlap >= 600) {
+                        return true
+                    }
+                    let contained = stay.arrival >= other.arrival.addingTimeInterval(-60)
+                        && stayEnd <= otherEnd.addingTimeInterval(60)
+                    guard contained || (overlap / stayDur >= 0.5) else { return false }
+                    if dist <= 2_000 { return true }
+                    if stayDur <= 300, let c1 = stay.city, let c2 = other.city, !c1.isEmpty, c1 == c2 {
+                        return true
+                    }
+                    return false
+                }
+                if overlapped {
+                    toDelete.insert(stay.id)
+                    continue
+                }
+
+                // 规则 B：<= 2 分钟的沿途随手拍且完全落在真实移动轨迹段内
+                if stayDur <= 120 && !transitChunks.isEmpty {
+                    let inTransit = transitChunks.contains { chunk in
+                        stay.arrival >= chunk.startDate.addingTimeInterval(-60)
+                            && stayEnd <= chunk.endDate.addingTimeInterval(60)
+                    }
+                    if inTransit {
+                        toDelete.insert(stay.id)
+                        continue
+                    }
+                }
+
+                // 规则 C：<= 3 分钟的瞬移异地照片停留（与 ±5 分钟内的实测轨迹点/定位停留相距 > 3km）
+                if stayDur <= 180 && isTeleportedShortVisit(start: stay.arrival, end: stayEnd, coordinate: stay.coordinate, anchors: trackAnchors) {
+                    toDelete.insert(stay.id)
+                    continue
+                }
+
+                kept.append(stay)
+            }
+        }
+
+        if !toDelete.isEmpty {
+            store.deleteStays(ids: toDelete)
+        }
+        return toDelete.count
+    }
+
+    /// 自动修复历史遗留的“跨城包裹型”错误合并照片停留（例如去程与返程两次经过绍兴中间夹着杭州，
+    /// 却被旧版 consolidate 误合并为跨越杭州的 6 小时单条绍兴停留）。
+    @MainActor
+    @discardableResult
+    static func repairOverlappingPhotoStays(in store: DataStore) async -> Int {
+        let calendar = Calendar.current
+        let byDay = Dictionary(grouping: store.stays) { calendar.startOfDay(for: $0.arrival) }
+
+        var toDelete = Set<UUID>()
+        var toInsert: [Stay] = []
+
+        for dayStays in byDay.values where dayStays.count >= 2 {
+            for stay in dayStays {
+                guard stay.isFromPhotos,
+                      (stay.note ?? "").isEmpty,
+                      let stayDep = stay.departure,
+                      stayDep.timeIntervalSince(stay.arrival) >= 180 else { continue }
+
+                // 查找完全夹在当前照片停留起止时间内部的其它停留
+                let intervening = dayStays.filter { other in
+                    guard other.id != stay.id else { return false }
+                    let otherEnd = other.departure ?? other.arrival
+                    return other.arrival > stay.arrival.addingTimeInterval(60)
+                        && otherEnd < stayDep.addingTimeInterval(-60)
+                }.sorted { $0.arrival < $1.arrival }
+
+                guard !intervening.isEmpty else { continue }
+
+                // 用中间停留把时间轴切成若干互不重叠的时段，再按实际带定位的照片时间戳重建每段停留
+                let windows: [(start: Date, end: Date)] = {
+                    var res: [(Date, Date)] = []
+                    var cursor = stay.arrival
+                    for mid in intervening {
+                        let midEnd = max(mid.departure ?? mid.arrival, mid.arrival)
+                        if mid.arrival > cursor {
+                            res.append((cursor, mid.arrival))
+                        }
+                        if midEnd > cursor {
+                            cursor = midEnd
+                        }
+                    }
+                    if stayDep > cursor {
+                        res.append((cursor, stayDep))
+                    }
+                    return res
+                }()
+                guard windows.count >= 2 else { continue }
+
+                let auth = authorization
+                var matchingShots: [Shot] = []
+                if auth == .authorized || auth == .limited {
+                    let sStart = stay.arrival.addingTimeInterval(-60)
+                    let sEnd = stayDep.addingTimeInterval(60)
+                    let center = stay.location
+                    matchingShots = await Task.detached(priority: .utility) { () -> [Shot] in
+                        let opts = PHFetchOptions()
+                        opts.predicate = NSPredicate(
+                            format: "(mediaType == %d OR mediaType == %d) AND creationDate >= %@ AND creationDate <= %@",
+                            PHAssetMediaType.image.rawValue,
+                            PHAssetMediaType.video.rawValue,
+                            sStart as NSDate,
+                            sEnd as NSDate
+                        )
+                        opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+                        let assets = PHAsset.fetchAssets(with: opts)
+                        var shots: [Shot] = []
+                        for idx in 0..<assets.count {
+                            let asset = assets.object(at: idx)
+                            if let loc = asset.location, let date = asset.creationDate,
+                               CLLocationCoordinate2DIsValid(loc.coordinate),
+                               (loc.coordinate.latitude != 0 || loc.coordinate.longitude != 0),
+                               loc.distance(from: center) <= 2_500 {
+                                shots.append(Shot(date: date, latitude: loc.coordinate.latitude, longitude: loc.coordinate.longitude))
+                            }
+                        }
+                        return shots
+                    }.value
+                }
+
+                func makePiece(arrival: Date, departure: Date, lat: Double, lon: Double, count: Int) -> Stay {
+                    var copy = Stay(
+                        arrival: arrival,
+                        departure: max(departure, arrival.addingTimeInterval(60)),
+                        coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon),
+                        sampleCount: max(1, count),
+                        sourceRaw: source
+                    )
+                    copy.placeName = stay.placeName
+                    copy.customName = stay.customName
+                    copy.categoryRaw = stay.categoryRaw
+                    copy.street = stay.street
+                    copy.city = stay.city
+                    copy.district = stay.district
+                    copy.region = stay.region
+                    copy.country = stay.country
+                    copy.countryCode = stay.countryCode
+                    copy.isLandmark = stay.isLandmark
+                    copy.tagState = stay.tagState
+                    copy.timeZoneID = stay.timeZoneID
+                    return copy
+                }
+
+                var pieces: [Stay] = []
+                for w in windows {
+                    let wShots = matchingShots.filter {
+                        $0.date >= w.start.addingTimeInterval(-60) && $0.date <= w.end.addingTimeInterval(60)
+                    }
+                    if let firstShot = wShots.first, let lastShot = wShots.last {
+                        let lat = wShots.map(\.latitude).reduce(0, +) / Double(wShots.count)
+                        let lon = wShots.map(\.longitude).reduce(0, +) / Double(wShots.count)
+                        pieces.append(makePiece(arrival: firstShot.date, departure: lastShot.date, lat: lat, lon: lon, count: wShots.count))
+                    }
+                }
+
+                if pieces.count < 2 {
+                    // 相册无权限或原图已被删除时，按首尾时间点拆成两段独立 1 分钟停留，避免继续错误包裹中间城市
+                    pieces = [
+                        makePiece(arrival: stay.arrival, departure: stay.arrival.addingTimeInterval(60), lat: stay.latitude, lon: stay.longitude, count: 1),
+                        makePiece(arrival: stayDep, departure: stayDep.addingTimeInterval(60), lat: stay.latitude, lon: stay.longitude, count: 1)
+                    ]
+                }
+
+                toDelete.insert(stay.id)
+                toInsert.append(contentsOf: pieces)
+            }
+        }
+
+        if !toDelete.isEmpty {
+            store.deleteStays(ids: toDelete)
+            store.insertStaysBatch(toInsert)
+        }
+        return toDelete.count
     }
 }
 

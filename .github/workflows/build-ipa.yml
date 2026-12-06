@@ -35,12 +35,14 @@ jobs:
       - name: Build Release IPA (漫迹16)
         if: github.event_name == 'push' || inputs.build_target == 'release' || inputs.build_target == 'both'
         run: |
+          OUTPUT_DIR="$PWD" \
           IPA_NAME="Waytrace-iOS16-v${{ steps.meta.outputs.version }}.ipa" \
           bash build_local_ipa.sh
 
       - name: Build Test IPA (漫迹16测试)
         if: github.event_name == 'push' || inputs.build_target == 'test' || inputs.build_target == 'both'
         run: |
+          OUTPUT_DIR="$PWD" \
           BUNDLE_ID="com.waytrace.ios16.test" \
           APP_NAME="漫迹16测试" \
           IPA_NAME="Waytrace-iOS16-Test-v${{ steps.meta.outputs.version }}.ipa" \

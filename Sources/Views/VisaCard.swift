@@ -257,6 +257,136 @@ private struct ExpiredStamp: View {
     }
 }
 
+/// Static off-screen texture cache for VisaCard decorative layers.
+/// Eliminates per-frame SwiftUI Canvas re-tessellation (9,600+ sin() calls / 1,400 ellipses per card)
+/// that caused +150 MB memory spikes and 33 FPS drops during matchedGeometryEffect & scrolling.
+private enum VisaTextureCache {
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 32
+        return c
+    }()
+
+    static func guilloche(spacing: CGFloat, slope: CGFloat) -> UIImage {
+        let key = "g_\(Int(spacing * 10))_\(Int(slope * 100))" as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        let size = CGSize(width: 360, height: 240)
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 2.0
+        fmt.opaque = false
+        let img = UIGraphicsImageRenderer(size: size, format: fmt).image { ctx in
+            let cg = ctx.cgContext
+            cg.setStrokeColor(UIColor.black.cgColor)
+            cg.setLineWidth(0.55)
+            let step: CGFloat = max(3.5, spacing)
+            let amp: CGFloat = 2.6
+            var row: CGFloat = -size.height * 0.45
+            let maxRow: CGFloat = size.height * 1.2
+            while row <= maxRow {
+                cg.beginPath()
+                var x: CGFloat = 0
+                while x <= size.width {
+                    let y = row + x * slope + amp * CGFloat(sin(Double(x) / 13.0 + Double(row) / 19.0))
+                    if x == 0 { cg.move(to: CGPoint(x: x, y: y)) } else { cg.addLine(to: CGPoint(x: x, y: y)) }
+                    x += 6
+                }
+                cg.strokePath()
+                row += step
+            }
+        }.withRenderingMode(.alwaysTemplate)
+        cache.setObject(img, forKey: key)
+        return img
+    }
+
+    static func passportGrain() -> UIImage {
+        let key = "passport_grain" as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        let size = CGSize(width: 360, height: 240)
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 2.0
+        fmt.opaque = false
+        let img = UIGraphicsImageRenderer(size: size, format: fmt).image { ctx in
+            let cg = ctx.cgContext
+            var random = SeededRandom(3)
+            let light = UIColor.white.withAlphaComponent(0.07).cgColor
+            let dark = UIColor.black.withAlphaComponent(0.18).cgColor
+            for _ in 0..<1000 {
+                let px = random.unit() * size.width
+                let py = random.unit() * size.height
+                cg.setFillColor(random.unit() > 0.5 ? light : dark)
+                cg.fillEllipse(in: CGRect(x: px, y: py, width: 1.1, height: 1.1))
+            }
+        }
+        cache.setObject(img, forKey: key)
+        return img
+    }
+
+    static func starRing() -> UIImage {
+        let key = "star_ring" as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        let size = CGSize(width: 120, height: 120)
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 2.0
+        fmt.opaque = false
+        let img = UIGraphicsImageRenderer(size: size, format: fmt).image { ctx in
+            let cg = ctx.cgContext
+            let cx = size.width * 0.5
+            let cy = size.height * 0.5
+            let radius = min(size.width, size.height) * 0.40
+            let outerR: CGFloat = 6.8
+            let innerR: CGFloat = 2.8
+            cg.setFillColor(UIColor(red: 0.86, green: 0.66, blue: 0.12, alpha: 0.38).cgColor)
+            for i in 0..<12 {
+                let angle = Double(i) / 12.0 * 2.0 * .pi - .pi / 2.0
+                let px = cx + CGFloat(cos(angle)) * radius
+                let py = cy + CGFloat(sin(angle)) * radius
+                cg.beginPath()
+                for k in 0..<10 {
+                    let r = (k % 2 == 0) ? outerR : innerR
+                    let a = Double(k) / 10.0 * 2.0 * .pi - .pi / 2.0
+                    let q = CGPoint(x: px + r * CGFloat(cos(a)), y: py + r * CGFloat(sin(a)))
+                    if k == 0 { cg.move(to: q) } else { cg.addLine(to: q) }
+                }
+                cg.closePath()
+                cg.fillPath()
+            }
+        }
+        cache.setObject(img, forKey: key)
+        return img
+    }
+
+    static func blossoms() -> UIImage {
+        let key = "japan_blossoms" as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        let size = CGSize(width: 360, height: 240)
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 2.0
+        fmt.opaque = false
+        let img = UIGraphicsImageRenderer(size: size, format: fmt).image { ctx in
+            let cg = ctx.cgContext
+            var random = SeededRandom(11)
+            cg.setFillColor(UIColor(red: 0.95, green: 0.55, blue: 0.68, alpha: 0.15).cgColor)
+            for _ in 0..<11 {
+                let cx = size.width * CGFloat(0.45 + random.unit() * 0.6)
+                let cy = size.height * CGFloat(random.unit())
+                let radius = CGFloat(7.0 + random.unit() * 10.0)
+                let rotation = random.unit() * .pi
+                let petalRect = CGRect(x: -radius * 0.32, y: -radius, width: radius * 0.64, height: radius)
+                for i in 0..<5 {
+                    let angle = CGFloat(rotation + Double(i) / 5.0 * 2.0 * .pi)
+                    cg.saveGState()
+                    cg.translateBy(x: cx, y: cy)
+                    cg.rotate(by: angle)
+                    cg.fillEllipse(in: petalRect)
+                    cg.restoreGState()
+                }
+            }
+        }
+        cache.setObject(img, forKey: key)
+        return img
+    }
+}
+
 private struct Guilloche: View {
     let ink: Color
     let u: CGFloat
@@ -264,33 +394,11 @@ private struct Guilloche: View {
     var slope: CGFloat = 0.12
 
     var body: some View {
-        Canvas { context, size in
-            drawLines(in: context, size: size)
-        }
-    }
-
-    private func drawLines(in context: GraphicsContext, size: CGSize) {
-        let step: CGFloat = max(1.0, spacing * u)
-        let amp: CGFloat = 2.6 * u
-        let denomX: Double = Double(max(1.0, 13.0 * u))
-        let denomY: Double = Double(max(1.0, 19.0 * u))
-        var row: CGFloat = -size.height * 0.5
-        let maxRow: CGFloat = size.height * 1.2
-        while row <= maxRow {
-            var path = Path()
-            var x: CGFloat = 0
-            while x <= size.width {
-                let wave = CGFloat(sin(Double(x) / denomX + Double(row) / denomY))
-                let y: CGFloat = row + x * slope + amp * wave
-                if x == 0 {
-                    path.move(to: CGPoint(x: x, y: y))
-                } else {
-                    path.addLine(to: CGPoint(x: x, y: y))
-                }
-                x += 3
-            }
-            context.stroke(path, with: .color(ink), lineWidth: 0.45)
-            row += step
+        if u >= 0.35 {
+            Image(uiImage: VisaTextureCache.guilloche(spacing: spacing, slope: slope))
+                .resizable()
+                .foregroundColor(ink)
+                .allowsHitTesting(false)
         }
     }
 }
@@ -532,34 +640,11 @@ private struct StarRing: View {
     let u: CGFloat
 
     var body: some View {
-        Canvas { context, size in
-            drawStars(in: context, size: size)
-        }
-    }
-
-    private func drawStars(in context: GraphicsContext, size: CGSize) {
-        let cx: CGFloat = size.width * 0.5
-        let cy: CGFloat = size.height * 0.5
-        let radius: CGFloat = min(size.width, size.height) * 0.40
-        let outerR: CGFloat = 5.5 * u
-        let innerR: CGFloat = 2.3 * u
-        let gold = Color(red: 0.86, green: 0.66, blue: 0.12).opacity(0.38)
-
-        for i in 0..<12 {
-            let angle: Double = Double(i) / 12.0 * 2.0 * .pi - .pi / 2.0
-            let px: CGFloat = cx + CGFloat(cos(angle)) * radius
-            let py: CGFloat = cy + CGFloat(sin(angle)) * radius
-            var star = Path()
-            for k in 0..<10 {
-                let r: CGFloat = (k % 2 == 0) ? outerR : innerR
-                let a: Double = Double(k) / 10.0 * 2.0 * .pi - .pi / 2.0
-                let qx: CGFloat = px + r * CGFloat(cos(a))
-                let qy: CGFloat = py + r * CGFloat(sin(a))
-                let q = CGPoint(x: qx, y: qy)
-                if k == 0 { star.move(to: q) } else { star.addLine(to: q) }
-            }
-            star.closeSubpath()
-            context.fill(star, with: .color(gold))
+        if u >= 0.35 {
+            Image(uiImage: VisaTextureCache.starRing())
+                .resizable()
+                .scaledToFit()
+                .allowsHitTesting(false)
         }
     }
 }
@@ -625,26 +710,10 @@ private struct Blossoms: View {
     let u: CGFloat
 
     var body: some View {
-        Canvas { context, size in
-            drawBlossoms(in: context, size: size)
-        }
-    }
-
-    private func drawBlossoms(in context: GraphicsContext, size: CGSize) {
-        var random = SeededRandom(11)
-        let pink = Color(red: 0.95, green: 0.55, blue: 0.68).opacity(0.15)
-        for _ in 0..<11 {
-            let cx: CGFloat = size.width * CGFloat(0.45 + random.unit() * 0.6)
-            let cy: CGFloat = size.height * CGFloat(random.unit())
-            let radius: CGFloat = CGFloat(7.0 + random.unit() * 10.0) * u
-            let rotation: Double = random.unit() * .pi
-            let petalRect = CGRect(x: -radius * 0.32, y: -radius, width: radius * 0.64, height: radius)
-            for i in 0..<5 {
-                let angle: CGFloat = CGFloat(rotation + Double(i) / 5.0 * 2.0 * .pi)
-                let transform = CGAffineTransform(rotationAngle: angle).concatenating(CGAffineTransform(translationX: cx, y: cy))
-                let petal = Path(ellipseIn: petalRect).applying(transform)
-                context.fill(petal, with: .color(pink))
-            }
+        if u >= 0.35 {
+            Image(uiImage: VisaTextureCache.blossoms())
+                .resizable()
+                .allowsHitTesting(false)
         }
     }
 }
@@ -754,16 +823,10 @@ private struct PassportFace: View {
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
-            Canvas { context, size in
-                var random = SeededRandom(3)
-                let count = min(1400, Int(size.width * size.height / 40))
-                for _ in 0..<count {
-                    let p = CGPoint(x: random.unit() * size.width, y: random.unit() * size.height)
-                    context.fill(
-                        Path(ellipseIn: CGRect(x: p.x, y: p.y, width: 1.1, height: 1.1)),
-                        with: .color(random.unit() > 0.5 ? .white.opacity(0.07) : .black.opacity(0.18))
-                    )
-                }
+            if u >= 0.35 {
+                Image(uiImage: VisaTextureCache.passportGrain())
+                    .resizable()
+                    .allowsHitTesting(false)
             }
             Image(systemName: theme.emblem)
                 .resizable()

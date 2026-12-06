@@ -819,6 +819,7 @@ struct StampArcText: View {
 // MARK: - Ink Wear & Blind Emboss
 
 private struct InkWornModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
     let seed: UInt64
     let inked: Bool
     let wear: Double
@@ -858,6 +859,13 @@ private struct InkWornModifier: ViewModifier {
                 }
                 .opacity(density)
                 .drawingGroup()
+        } else if colorScheme == .dark {
+            ZStack {
+                Color.white.opacity(0.10).mask(content).offset(x: -0.6, y: -0.6)
+                Color.black.opacity(0.45).mask(content).offset(x: 0.8, y: 0.8)
+                Color(red: 0.34, green: 0.32, blue: 0.29).mask(content)
+            }
+            .drawingGroup()
         } else {
             ZStack {
                 Color.white.opacity(0.85).mask(content).offset(x: -0.8, y: -0.8)
@@ -879,36 +887,82 @@ extension View {
 
 struct StampPaperView: View {
     enum Style { case passport, seals, book }
+    @Environment(\.colorScheme) private var colorScheme
     var style: Style = .passport
-    var paper: Color = Self.defaultPaper
-    var ink: Color = Self.defaultLine
+    var paper: Color? = nil
+    var ink: Color? = nil
     var pattern: StampPaperPattern = .waves
+    var forceLight: Bool = false
 
     static let defaultPaper = Color(red: 0.965, green: 0.945, blue: 0.895)
+    static let darkPaper = Color(red: 0.135, green: 0.132, blue: 0.125)
     static let defaultLine = Color(red: 0.86, green: 0.82, blue: 0.72)
+    static let darkLine = Color(red: 0.34, green: 0.31, blue: 0.27)
 
-    init(style: Style = .passport) {
+    static let adaptivePaper = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.135, green: 0.132, blue: 0.125, alpha: 1)
+            : UIColor(red: 0.965, green: 0.945, blue: 0.895, alpha: 1)
+    })
+
+    static let adaptiveLine = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.34, green: 0.31, blue: 0.27, alpha: 1)
+            : UIColor(red: 0.86, green: 0.82, blue: 0.72, alpha: 1)
+    })
+
+    static let adaptiveInk = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.91, green: 0.88, blue: 0.83, alpha: 1)
+            : UIColor(red: 0.25, green: 0.22, blue: 0.20, alpha: 1)
+    })
+
+    static let adaptiveSecondaryInk = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.67, green: 0.64, blue: 0.59, alpha: 1)
+            : UIColor(red: 0.45, green: 0.42, blue: 0.38, alpha: 1)
+    })
+
+    init(style: Style = .passport, forceLight: Bool = false) {
         self.style = style
+        self.forceLight = forceLight
     }
 
-    init(theme: PassportTheme) {
+    init(theme: PassportTheme, forceLight: Bool = false) {
         self.style = .passport
         self.paper = theme.paperColor
         self.ink = theme.guilloche
         self.pattern = theme.pattern
+        self.forceLight = forceLight
+    }
+
+    private var resolvedPaper: Color {
+        if !forceLight && colorScheme == .dark {
+            return Self.darkPaper
+        }
+        return paper ?? Self.defaultPaper
+    }
+
+    private var resolvedInk: Color {
+        if !forceLight && colorScheme == .dark {
+            return Self.darkLine
+        }
+        return ink ?? Self.defaultLine
     }
 
     var body: some View {
+        let bg = resolvedPaper
+        let lineColor = resolvedInk
         Canvas { context, size in
-            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(paper))
+            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(bg))
             switch style {
             case .passport:
-                Self.draw(pattern, in: &context, size: size, ink: ink)
+                Self.draw(pattern, in: &context, size: size, ink: lineColor)
             case .seals:
                 for x in stride(from: size.width / 6, to: size.width, by: size.width / 6) {
                     context.stroke(
                         Path { $0.move(to: CGPoint(x: x, y: 0)); $0.addLine(to: CGPoint(x: x, y: size.height)) },
-                        with: .color(StampInk.cinnabar.color.opacity(0.08)),
+                        with: .color(StampInk.cinnabar.color.opacity(colorScheme == .dark && !forceLight ? 0.14 : 0.08)),
                         lineWidth: 0.6
                     )
                 }
@@ -922,7 +976,7 @@ struct StampPaperView: View {
                         dots.addEllipse(in: CGRect(x: x, y: y, width: 1.4, height: 1.4))
                     }
                 }
-                context.fill(dots, with: .color(ink.opacity(0.6)))
+                context.fill(dots, with: .color(lineColor.opacity(0.6)))
             }
         }
     }
@@ -975,11 +1029,15 @@ struct StampPaperView: View {
 // MARK: - Compass Rose (for Four Corners)
 
 struct CompassRoseView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
+        let isDark = colorScheme == .dark
+        let ink = isDark ? Color(red: 0.78, green: 0.74, blue: 0.68) : Color(red: 0.32, green: 0.29, blue: 0.26)
+        let paperBg = isDark ? StampPaperView.darkPaper : StampPaperView.defaultPaper
         Canvas { context, size in
             let c = CGPoint(x: size.width / 2, y: size.height / 2)
             let r = min(size.width, size.height) / 2
-            let ink = Color(red: 0.32, green: 0.29, blue: 0.26)
             for (radius, width) in [(r - 1, 0.9), (r - 6, 0.5), (r * 0.36, 0.6)] {
                 context.stroke(
                     Path(ellipseIn: CGRect(x: c.x - radius, y: c.y - radius, width: radius * 2, height: radius * 2)),
@@ -1002,7 +1060,7 @@ struct CompassRoseView: View {
                 var dark = Path(); dark.addLines([c, tip, right]); dark.closeSubpath()
                 var light = Path(); light.addLines([c, tip, left]); light.closeSubpath()
                 context.fill(dark, with: .color(ink.opacity(0.85)))
-                context.fill(light, with: .color(StampPaperView.defaultPaper))
+                context.fill(light, with: .color(paperBg))
                 context.stroke(light, with: .color(ink.opacity(0.85)), lineWidth: 0.6)
             }
             for i in 0..<4 { point(angle: CGFloat(i) * .pi / 2 + .pi / 4, length: r * 0.5, width: r * 0.09) }

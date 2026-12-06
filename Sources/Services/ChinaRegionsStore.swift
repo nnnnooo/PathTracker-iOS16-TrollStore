@@ -62,11 +62,11 @@ struct ChinaGeoFeature: Identifiable, Sendable {
     let level: ChinaRegionLevel
     let parentAdcode: Int?
     let center: CLLocationCoordinate2D?
-    /// Polygon exterior rings in GCJ-02 (directly aligned with Apple Maps in China).
-    let rings: [[CLLocationCoordinate2D]]
-    /// High-precision MKMapPoints for zoomed-in rendering (no jagged triangles).
+    /// High-precision MKMapPoints for zoomed-in rendering (LOD 2).
     let mapRings: [[MKMapPoint]]
-    /// Coarse MKMapPoints for zoomed-out nationwide 60fps rendering.
+    /// Medium-precision MKMapPoints for regional/provincial zoom (LOD 1).
+    let mediumMapRings: [[MKMapPoint]]
+    /// Coarse MKMapPoints for zoomed-out nationwide 60/120fps rendering (LOD 0).
     let coarseMapRings: [[MKMapPoint]]
     let mapRect: MKMapRect
     let minLat: Double
@@ -87,17 +87,20 @@ struct ChinaGeoFeature: Identifiable, Sendable {
                 && point.longitude >= minLon && point.longitude <= maxLon else {
             return false
         }
-        return rings.contains { ChinaGeoLoader.pointInRing(point, ring: $0) }
+        let mp = MKMapPoint(point)
+        return mapRings.contains { ChinaGeoLoader.pointInMapRing(mp, ring: $0) }
     }
 }
 
-// MARK: - Fast GeoJSON Loader with Douglas-Peucker Simplification & Cache
+// MARK: - Fast 3-Tier LOD GeoJSON Loader with Multi-Core Parse & Binary Disk Cache
 
 enum ChinaGeoLoader {
     private static let lock = NSLock()
     private static var provinceCache: [ChinaGeoFeature]?
     private static var cityCache: [ChinaGeoFeature]?
     private static var districtCache: [ChinaGeoFeature]?
+
+    private static let binaryMagic: UInt32 = 0x57544732 // "WTG2" (3-tier LOD)
 
     private static let municipalityAdcodes: Set<Int> = [110000, 120000, 310000, 500000]
     private static let allProvinceAdcodes: [Int] = [
@@ -136,8 +139,21 @@ enum ChinaGeoLoader {
         }
         lock.unlock()
 
-        // 轻度抽稀（约 150m 精度）：放大肉眼无损且顶点数减少 8-10 倍，杜绝发热卡顿
-        let features = parseGeoJSON(named: "100000_full", level: .province, detailTolerance: 0.0018, coarseTolerance: 0.018)
+        if let disk = loadBinaryCache(level: .province) {
+            lock.lock()
+            provinceCache = disk
+            lock.unlock()
+            return disk
+        }
+
+        let features = parseGeoJSON(
+            named: "100000_full",
+            level: .province,
+            detailTolerance: 0.0010,
+            mediumTolerance: 0.0055,
+            coarseTolerance: 0.022
+        )
+        saveBinaryCache(features, level: .province)
         lock.lock()
         provinceCache = features
         lock.unlock()
@@ -152,8 +168,21 @@ enum ChinaGeoLoader {
         }
         lock.unlock()
 
+        if let disk = loadBinaryCache(level: .city) {
+            lock.lock()
+            cityCache = disk
+            lock.unlock()
+            return disk
+        }
+
         // 1. Parse prefecture-level cities and exclude sub-districts of the 4 direct-controlled municipalities
-        let rawCities = parseGeoJSON(named: "100000_full_city", level: .city, detailTolerance: 0.0012, coarseTolerance: 0.012)
+        let rawCities = parseGeoJSON(
+            named: "100000_full_city",
+            level: .city,
+            detailTolerance: 0.0007,
+            mediumTolerance: 0.0038,
+            coarseTolerance: 0.014
+        )
         var filtered = rawCities.filter { feat in
             let provincePrefix = (feat.adcode / 10000) * 10000
             if municipalityAdcodes.contains(provincePrefix) || municipalityAdcodes.contains(feat.adcode) {
@@ -166,10 +195,16 @@ enum ChinaGeoLoader {
         }
 
         // 2. Append the 4 whole municipalities (北京市/天津市/上海市/重庆市) from province GeoJSON as single city-level areas
-        let wholeMunicipalities = parseGeoJSON(named: "100000_full", level: .city, detailTolerance: 0.0012, coarseTolerance: 0.012)
-            .filter { municipalityAdcodes.contains($0.adcode) }
+        let wholeMunicipalities = parseGeoJSON(
+            named: "100000_full",
+            level: .city,
+            detailTolerance: 0.0007,
+            mediumTolerance: 0.0038,
+            coarseTolerance: 0.014
+        ).filter { municipalityAdcodes.contains($0.adcode) }
         filtered.append(contentsOf: wholeMunicipalities)
 
+        saveBinaryCache(filtered, level: .city)
         lock.lock()
         cityCache = filtered
         lock.unlock()
@@ -184,18 +219,240 @@ enum ChinaGeoLoader {
         }
         lock.unlock()
 
+        if let disk = loadBinaryCache(level: .district) {
+            lock.lock()
+            districtCache = disk
+            lock.unlock()
+            return disk
+        }
+
+        // 首次构建区县 3 档 LOD：多核并行解析 31 个省级 GeoJSON，解析完自动落盘二进制缓存，后续 15ms 级秒开
+        let count = allProvinceAdcodes.count
+        var buckets = [[ChinaGeoFeature]](repeating: [], count: count)
+        let bucketsLock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: count) { idx in
+            let code = allProvinceAdcodes[idx]
+            let fileName = municipalityAdcodes.contains(code) ? "\(code)_full" : "\(code)_full_district"
+            let parsed = parseGeoJSON(
+                named: fileName,
+                level: .district,
+                detailTolerance: 0.0004,
+                mediumTolerance: 0.0022,
+                coarseTolerance: 0.0085
+            )
+            bucketsLock.lock()
+            buckets[idx] = parsed
+            bucketsLock.unlock()
+        }
+
         var all: [ChinaGeoFeature] = []
         all.reserveCapacity(2900)
-        for code in allProvinceAdcodes {
-            let fileName = municipalityAdcodes.contains(code) ? "\(code)_full" : "\(code)_full_district"
-            let parsed = parseGeoJSON(named: fileName, level: .district, detailTolerance: 0.0008, coarseTolerance: 0.007)
-            all.append(contentsOf: parsed)
+        for chunk in buckets {
+            all.append(contentsOf: chunk)
         }
+
+        saveBinaryCache(all, level: .district)
         lock.lock()
         districtCache = all
         lock.unlock()
         return all
     }
+
+    // MARK: - Binary Disk Cache (Instant Reload)
+
+    private static func binaryCacheURL(for level: ChinaRegionLevel) -> URL? {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = caches.appendingPathComponent("Waytrace16GeoLOD_v2", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("\(level.rawValue).bin")
+    }
+
+    private static func saveBinaryCache(_ features: [ChinaGeoFeature], level: ChinaRegionLevel) {
+        guard !features.isEmpty, let url = binaryCacheURL(for: level) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            var data = Data()
+            data.reserveCapacity(features.count * 512)
+            appendUInt32(&data, binaryMagic)
+            appendUInt32(&data, UInt32(features.count))
+
+            for f in features {
+                appendInt32(&data, Int32(f.adcode))
+                appendInt32(&data, Int32(f.parentAdcode ?? -1))
+                let nameBytes = Data(f.name.utf8)
+                appendUInt16(&data, UInt16(min(nameBytes.count, Int(UInt16.max))))
+                data.append(nameBytes.prefix(Int(UInt16.max)))
+
+                appendDouble(&data, f.center?.latitude ?? (f.minLat + f.maxLat) * 0.5)
+                appendDouble(&data, f.center?.longitude ?? (f.minLon + f.maxLon) * 0.5)
+                appendDouble(&data, f.minLat)
+                appendDouble(&data, f.maxLat)
+                appendDouble(&data, f.minLon)
+                appendDouble(&data, f.maxLon)
+                appendDouble(&data, f.mapRect.origin.x)
+                appendDouble(&data, f.mapRect.origin.y)
+                appendDouble(&data, f.mapRect.size.width)
+                appendDouble(&data, f.mapRect.size.height)
+
+                appendRings(&data, f.mapRings)
+                appendRings(&data, f.mediumMapRings)
+                appendRings(&data, f.coarseMapRings)
+            }
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    private static func loadBinaryCache(level: ChinaRegionLevel) -> [ChinaGeoFeature]? {
+        guard let url = binaryCacheURL(for: level),
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              data.count >= 8 else {
+            return nil
+        }
+
+        return data.withUnsafeBytes { raw -> [ChinaGeoFeature]? in
+            var offset = 0
+            let total = raw.count
+
+            func readUInt32() -> UInt32? {
+                guard offset + 4 <= total else { return nil }
+                var v: UInt32 = 0
+                withUnsafeMutableBytes(of: &v) { dst in
+                    dst.copyBytes(from: UnsafeRawBufferPointer(rebasing: raw[offset..<(offset + 4)]))
+                }
+                offset += 4
+                return UInt32(littleEndian: v)
+            }
+            func readInt32() -> Int32? {
+                guard let u = readUInt32() else { return nil }
+                return Int32(bitPattern: u)
+            }
+            func readUInt16() -> UInt16? {
+                guard offset + 2 <= total else { return nil }
+                var v: UInt16 = 0
+                withUnsafeMutableBytes(of: &v) { dst in
+                    dst.copyBytes(from: UnsafeRawBufferPointer(rebasing: raw[offset..<(offset + 2)]))
+                }
+                offset += 2
+                return UInt16(littleEndian: v)
+            }
+            func readDouble() -> Double? {
+                guard offset + 8 <= total else { return nil }
+                var bits: UInt64 = 0
+                withUnsafeMutableBytes(of: &bits) { dst in
+                    dst.copyBytes(from: UnsafeRawBufferPointer(rebasing: raw[offset..<(offset + 8)]))
+                }
+                offset += 8
+                return Double(bitPattern: UInt64(littleEndian: bits))
+            }
+            func readRings() -> [[MKMapPoint]]? {
+                guard let ringCount = readUInt16() else { return nil }
+                var rings: [[MKMapPoint]] = []
+                rings.reserveCapacity(Int(ringCount))
+                for _ in 0..<ringCount {
+                    guard let ptCount = readUInt32() else { return nil }
+                    let byteLen = Int(ptCount) * 16
+                    guard offset + byteLen <= total else { return nil }
+                    var pts: [MKMapPoint] = []
+                    pts.reserveCapacity(Int(ptCount))
+                    for _ in 0..<ptCount {
+                        guard let x = readDouble(), let y = readDouble() else { return nil }
+                        pts.append(MKMapPoint(x: x, y: y))
+                    }
+                    rings.append(pts)
+                }
+                return rings
+            }
+
+            guard readUInt32() == binaryMagic,
+                  let count = readUInt32(),
+                  count > 0 && count < 10_000 else {
+                return nil
+            }
+
+            var features: [ChinaGeoFeature] = []
+            features.reserveCapacity(Int(count))
+
+            for _ in 0..<count {
+                guard let adcode = readInt32(),
+                      let parentRaw = readInt32(),
+                      let nameLen = readUInt16(),
+                      offset + Int(nameLen) <= total else {
+                    return nil
+                }
+                let nameData = Data(raw[offset..<(offset + Int(nameLen))])
+                offset += Int(nameLen)
+                guard let name = String(data: nameData, encoding: .utf8),
+                      let cLat = readDouble(),
+                      let cLon = readDouble(),
+                      let minLat = readDouble(),
+                      let maxLat = readDouble(),
+                      let minLon = readDouble(),
+                      let maxLon = readDouble(),
+                      let rx = readDouble(),
+                      let ry = readDouble(),
+                      let rw = readDouble(),
+                      let rh = readDouble(),
+                      let detailRings = readRings(),
+                      let mediumRings = readRings(),
+                      let coarseRings = readRings() else {
+                    return nil
+                }
+
+                features.append(ChinaGeoFeature(
+                    id: "\(level.rawValue).\(adcode).\(name)",
+                    adcode: Int(adcode),
+                    name: name,
+                    level: level,
+                    parentAdcode: parentRaw >= 0 ? Int(parentRaw) : nil,
+                    center: CLLocationCoordinate2D(latitude: cLat, longitude: cLon),
+                    mapRings: detailRings,
+                    mediumMapRings: mediumRings,
+                    coarseMapRings: coarseRings,
+                    mapRect: MKMapRect(x: rx, y: ry, width: rw, height: rh),
+                    minLat: minLat,
+                    maxLat: maxLat,
+                    minLon: minLon,
+                    maxLon: maxLon
+                ))
+            }
+            return features
+        }
+    }
+
+    private static func appendUInt16(_ data: inout Data, _ v: UInt16) {
+        var le = v.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendUInt32(_ data: inout Data, _ v: UInt32) {
+        var le = v.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendInt32(_ data: inout Data, _ v: Int32) {
+        appendUInt32(&data, UInt32(bitPattern: v))
+    }
+
+    private static func appendDouble(_ data: inout Data, _ v: Double) {
+        var le = v.bitPattern.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendRings(_ data: inout Data, _ rings: [[MKMapPoint]]) {
+        let count = min(rings.count, Int(UInt16.max))
+        appendUInt16(&data, UInt16(count))
+        for i in 0..<count {
+            let ring = rings[i]
+            appendUInt32(&data, UInt32(ring.count))
+            for pt in ring {
+                appendDouble(&data, pt.x)
+                appendDouble(&data, pt.y)
+            }
+        }
+    }
+
+    // MARK: - GeoJSON Parsing
 
     private static func fileURL(named name: String) -> URL? {
         if let url = Bundle.main.url(forResource: name, withExtension: "json", subdirectory: "ChinaGeoJSON") {
@@ -204,7 +461,13 @@ enum ChinaGeoLoader {
         return Bundle.main.url(forResource: name, withExtension: "json")
     }
 
-    private static func parseGeoJSON(named name: String, level: ChinaRegionLevel, detailTolerance: Double, coarseTolerance: Double) -> [ChinaGeoFeature] {
+    private static func parseGeoJSON(
+        named name: String,
+        level: ChinaRegionLevel,
+        detailTolerance: Double,
+        mediumTolerance: Double,
+        coarseTolerance: Double
+    ) -> [ChinaGeoFeature] {
         guard let url = fileURL(named: name),
               let data = try? Data(contentsOf: url),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -243,14 +506,23 @@ enum ChinaGeoLoader {
             }
 
             var rings: [[CLLocationCoordinate2D]] = []
+            var mediumRings: [[CLLocationCoordinate2D]] = []
             var coarseRings: [[CLLocationCoordinate2D]] = []
+
+            func appendLODRings(from detail: [CLLocationCoordinate2D]) {
+                rings.append(detail)
+                let med = simplifyCoords(detail, tolerance: mediumTolerance)
+                let medFinal = med.count >= 3 ? med : detail
+                mediumRings.append(medFinal)
+                let coarse = simplifyCoords(medFinal, tolerance: coarseTolerance)
+                coarseRings.append(coarse.count >= 3 ? coarse : medFinal)
+            }
+
             if geomType == "Polygon", let coords = geom["coordinates"] as? [[[Double]]] {
                 if let exterior = coords.first {
                     let detail = simplifyRing(exterior, tolerance: detailTolerance)
                     if detail.count >= 3 {
-                        rings.append(detail)
-                        let coarse = simplifyCoords(detail, tolerance: coarseTolerance)
-                        coarseRings.append(coarse.count >= 3 ? coarse : detail)
+                        appendLODRings(from: detail)
                     }
                 }
             } else if geomType == "MultiPolygon", let polys = geom["coordinates"] as? [[[[Double]]]] {
@@ -267,9 +539,7 @@ enum ChinaGeoLoader {
                 let minKeepSpan = level == .province ? 0.05 : (level == .city ? 0.02 : 0.008)
                 for (detail, span) in candidateRings {
                     if span >= minKeepSpan || span == maxSpan {
-                        rings.append(detail)
-                        let coarse = simplifyCoords(detail, tolerance: coarseTolerance)
-                        coarseRings.append(coarse.count >= 3 ? coarse : detail)
+                        appendLODRings(from: detail)
                     }
                 }
             }
@@ -301,6 +571,7 @@ enum ChinaGeoLoader {
                 }
                 mapRings.append(pts)
             }
+            let mediumMapRings: [[MKMapPoint]] = mediumRings.map { $0.map { MKMapPoint($0) } }
             let coarseMapRings: [[MKMapPoint]] = coarseRings.map { $0.map { MKMapPoint($0) } }
             let rect = MKMapRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
 
@@ -311,8 +582,8 @@ enum ChinaGeoLoader {
                 level: level,
                 parentAdcode: parentAdcode,
                 center: centerCoord ?? CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2),
-                rings: rings,
                 mapRings: mapRings,
+                mediumMapRings: mediumMapRings,
                 coarseMapRings: coarseMapRings,
                 mapRect: rect,
                 minLat: minLat,
@@ -427,13 +698,13 @@ enum ChinaGeoLoader {
         return ex * ex + ey * ey
     }
 
-    static func pointInRing(_ point: CLLocationCoordinate2D, ring: [CLLocationCoordinate2D]) -> Bool {
+    static func pointInMapRing(_ point: MKMapPoint, ring: [MKMapPoint]) -> Bool {
         var inside = false
         var j = ring.count - 1
         for i in ring.indices {
             let a = ring[i], b = ring[j]
-            if (a.latitude > point.latitude) != (b.latitude > point.latitude),
-               point.longitude < (b.longitude - a.longitude) * (point.latitude - a.latitude) / (b.latitude - a.latitude) + a.longitude {
+            if (a.y > point.y) != (b.y > point.y),
+               point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x {
                 inside.toggle()
             }
             j = i
@@ -843,9 +1114,24 @@ final class ChinaRegionsStore: ObservableObject {
         persistLocal()
     }
 
+    /// 彻底清空全部省市县点亮记录并写入空文件（避免重启后从预置 seed 重新加载）
+    func clearAll() {
+        visitedDistricts.removeAll()
+        visitedCities.removeAll()
+        visitedProvinces.removeAll()
+        visitedMunicipalities.removeAll()
+        manuallyRemoved.removeAll()
+        hasUnsyncedChanges = false
+        syncMessage = nil
+        syncError = nil
+        persistLocal()
+    }
+
     // MARK: - GitHub Bidirectional Sync (1:1 Compatible with MyTravelsChina editor.js)
 
     func pullFromGitHub() async {
+        // [第四轮修复] 增加防重入锁与 18 秒超时控制，防止用户快速连点触发并发请求及弱网下加载态长时间假死
+        guard !isSyncing else { return }
         let token = ghToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let repo = ghRepo.trimmingCharacters(in: .whitespacesAndNewlines)
         let branch = ghBranch.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "main"
@@ -866,6 +1152,7 @@ final class ChinaRegionsStore: ObservableObject {
 
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
+        req.timeoutInterval = 18
         req.setValue("token \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/vnd.github.v3+json", forHTTPHeaderField: "Accept")
         req.cachePolicy = .reloadIgnoringLocalCacheData
@@ -909,6 +1196,8 @@ final class ChinaRegionsStore: ObservableObject {
     }
 
     func pushToGitHub() async {
+        // [第四轮修复] 增加防重入锁与 18 秒超时控制，避免快速连点并发 PUT 引发 GitHub HTTP 409 SHA 冲突
+        guard !isSyncing else { return }
         let token = ghToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let repo = ghRepo.trimmingCharacters(in: .whitespacesAndNewlines)
         let branch = ghBranch.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "main"
@@ -931,6 +1220,7 @@ final class ChinaRegionsStore: ObservableObject {
         if let getURL = URL(string: "https://api.github.com/repos/\(repo)/contents/visited_areas.json?ref=\(branch)") {
             var getReq = URLRequest(url: getURL)
             getReq.httpMethod = "GET"
+            getReq.timeoutInterval = 18
             getReq.setValue("token \(token)", forHTTPHeaderField: "Authorization")
             getReq.setValue("application/vnd.github.v3+json", forHTTPHeaderField: "Accept")
             getReq.cachePolicy = .reloadIgnoringLocalCacheData
@@ -958,6 +1248,7 @@ final class ChinaRegionsStore: ObservableObject {
 
         var req = URLRequest(url: putURL)
         req.httpMethod = "PUT"
+        req.timeoutInterval = 18
         req.setValue("token \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/vnd.github.v3+json", forHTTPHeaderField: "Accept")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")

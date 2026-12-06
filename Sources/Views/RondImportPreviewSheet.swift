@@ -1,0 +1,253 @@
+import SwiftUI
+
+/// Rond 导入确认页：展示双层查重结果，并允许逐一核对或手动修改 Rond 类型到漫迹16 类型的映射。
+struct RondImportPreviewSheet: View {
+    let preview: RondImporter.Preview
+    let onConfirm: ([String: RondImporter.CategoryTarget]) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var prefs = PlaceCategoryPreferences.shared
+    @State private var mappings: [String: RondImporter.CategoryTarget]
+
+    init(
+        preview: RondImporter.Preview,
+        onConfirm: @escaping ([String: RondImporter.CategoryTarget]) -> Void
+    ) {
+        self.preview = preview
+        self.onConfirm = onConfirm
+        var initial: [String: RondImporter.CategoryTarget] = [:]
+        for item in preview.categorySummaries {
+            initial[item.rondName] = item.defaultTarget
+        }
+        _mappings = State(initialValue: initial)
+    }
+
+    private var autoCreateCount: Int {
+        preview.categorySummaries.filter { item in
+            if case .createCustom = (mappings[item.rondName] ?? item.defaultTarget) {
+                return true
+            }
+            return false
+        }.count
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                summarySection
+
+                if !preview.hasAnythingToImport {
+                    Section {
+                        HStack(spacing: 12) {
+                            Image(systemName: "checkmark.seal.fill")
+                                .font(.title2)
+                                .foregroundColor(.green)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("历史数据均已导入")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("本次解析的 \(preview.totalParsedStays) 条记录全部已存在于本地数据库中，无需重复导入。")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                } else if !preview.categorySummaries.isEmpty {
+                    categoryMappingSection
+                }
+            }
+            .navigationTitle("确认导入 Rond 数据")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("确认导入") {
+                        Haptics.medium()
+                        onConfirm(mappings)
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(!preview.hasAnythingToImport)
+                }
+            }
+        }
+    }
+
+    private var summarySection: some View {
+        Section {
+            LabeledContent("来源文件") {
+                Text(preview.fileName)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundColor(.secondary)
+            }
+            LabeledContent("预计新增到访") {
+                Text("\(preview.newStays.count) 条")
+                    .fontWeight(.semibold)
+                    .monospacedDigit()
+                    .foregroundColor(preview.newStays.isEmpty ? .secondary : .accentColor)
+            }
+            if preview.newTrips.count > 0 {
+                LabeledContent("预计新增旅程") {
+                    Text("\(preview.newTrips.count) 段")
+                        .fontWeight(.semibold)
+                        .monospacedDigit()
+                        .foregroundColor(.indigo)
+                }
+            }
+            LabeledContent("自动跳过重复") {
+                Text("\(preview.totalSkipped) 条")
+                    .monospacedDigit()
+                    .foregroundColor(preview.totalSkipped > 0 ? .orange : .secondary)
+            }
+            if preview.totalSkipped > 0 {
+                Text("查重明细：同主键已导入 \(preview.skippedByUUID) 条 · 时空重叠相似 \(preview.skippedByOverlap) 条")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        } header: {
+            Text("预检结果（双层查重）")
+        } footer: {
+            Text("已自动按「固定主键 UUID + 时间空间重叠」双层比对本地历史记录；中国大陆坐标也会在入库前自动反算纠偏，后续每隔一段时间再导入新备份也不会产生重复。")
+        }
+    }
+
+    private var categoryMappingSection: some View {
+        Section {
+            ForEach(preview.categorySummaries) { item in
+                let current = mappings[item.rondName] ?? item.defaultTarget
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.rondName)
+                            .font(.body.weight(.medium))
+                            .foregroundColor(.primary)
+                        Text("\(item.count) 条记录")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Menu {
+                        Button {
+                            Haptics.selection()
+                            mappings[item.rondName] = .createCustom(name: item.rondName)
+                        } label: {
+                            Label("自动新建「\(item.rondName)」", systemImage: "plus.circle")
+                        }
+
+                        Button {
+                            Haptics.selection()
+                            mappings[item.rondName] = RondImporter.CategoryTarget.none
+                        } label: {
+                            Label("不设类型（无类型）", systemImage: "nosign")
+                        }
+
+                        if !prefs.customEntries.isEmpty {
+                            Section("我的自定义类型") {
+                                ForEach(prefs.customEntries) { entry in
+                                    Button {
+                                        Haptics.selection()
+                                        mappings[item.rondName] = .existing(rawValue: entry.id, isLandmark: false)
+                                    } label: {
+                                        Label(entry.title, systemImage: entry.symbol)
+                                    }
+                                }
+                            }
+                        }
+
+                        Section("个人与常用") {
+                            ForEach(prefs.orderedKindEntries) { entry in
+                                Button {
+                                    Haptics.selection()
+                                    mappings[item.rondName] = .existing(rawValue: entry.id, isLandmark: entry.id == "sight")
+                                } label: {
+                                    Label(entry.title, systemImage: entry.symbol)
+                                }
+                            }
+                        }
+
+                        Section("更多类型") {
+                            ForEach(PlaceCategoryGroup.allCases) { group in
+                                Menu(group.title) {
+                                    ForEach(prefs.orderedEntries(in: group)) { entry in
+                                        Button {
+                                            Haptics.selection()
+                                            mappings[item.rondName] = .existing(
+                                                rawValue: entry.id,
+                                                isLandmark: entry.id == "MKPOICategoryLandmark"
+                                            )
+                                        } label: {
+                                            Label(entry.title, systemImage: entry.symbol)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        targetBadge(for: current)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        } header: {
+            Text("地点类型映射（共 \(preview.categorySummaries.count) 类\(autoCreateCount > 0 ? " · 将新建 \(autoCreateCount) 类" : "")）")
+        } footer: {
+            Text("已自动匹配漫迹16 现有类型；未匹配到的 Rond 类型默认勾选「自动新建」，点击右侧标签可随时改为任意内置/自定义类型或设为无类型。")
+        }
+    }
+
+    @ViewBuilder
+    private func targetBadge(for target: RondImporter.CategoryTarget) -> some View {
+        switch target {
+        case .existing(let rawValue, let isLandmark):
+            let title = isLandmark ? PlaceCategory.displayTitle(forRawValue: "sight") : PlaceCategory.displayTitle(forRawValue: rawValue)
+            let symbol = isLandmark ? "star.fill" : PlaceCategory.displaySymbol(forRawValue: rawValue)
+            let tint = isLandmark ? PlaceCategory.displayTint(forRawValue: "sight") : PlaceCategory.displayTint(forRawValue: rawValue)
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.caption.weight(.semibold))
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+                    .opacity(0.65)
+            }
+            .foregroundColor(tint)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(tint.opacity(0.14), in: Capsule())
+
+        case .createCustom(let name):
+            HStack(spacing: 5) {
+                Image(systemName: "sparkles")
+                    .font(.caption.weight(.semibold))
+                Text("新建「\(name)」")
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+                    .opacity(0.65)
+            }
+            .foregroundColor(.orange)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.orange.opacity(0.14), in: Capsule())
+
+        case .none:
+            HStack(spacing: 5) {
+                Text("无类型")
+                    .font(.subheadline)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+                    .opacity(0.65)
+            }
+            .foregroundColor(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color(.tertiarySystemFill), in: Capsule())
+        }
+    }
+}

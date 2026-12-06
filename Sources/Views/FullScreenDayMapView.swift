@@ -43,15 +43,20 @@ struct FullScreenDayMapView: View {
     let stays: [Stay]
     let pendingPoints: [TrackPoint]
     let currentLocation: CLLocation?
+    var showDebugSimulator: Bool = false
+    var isDebugSimulating: Bool = false
+    var startsReplay: Bool = false
     var onClose: () -> Void
 
     @EnvironmentObject private var store: DataStore
+    @EnvironmentObject private var engine: LocationEngine
 
     /// 展平后的点位（构造时算一次，避免 body 里反复解码压缩包）
     private let items: [EditablePointItem]
     private let maxSpeedKmh: Double
 
     @StateObject private var bridge = DayMapBridge()
+    @StateObject private var replay = RouteReplay()
 
     @State private var isEditing = false
     @State private var showBrowseDots = false
@@ -87,6 +92,9 @@ struct FullScreenDayMapView: View {
         stays: [Stay],
         pendingPoints: [TrackPoint],
         currentLocation: CLLocation?,
+        showDebugSimulator: Bool = false,
+        isDebugSimulating: Bool = false,
+        startsReplay: Bool = false,
         onClose: @escaping () -> Void
     ) {
         self.date = date
@@ -94,6 +102,9 @@ struct FullScreenDayMapView: View {
         self.stays = stays
         self.pendingPoints = pendingPoints
         self.currentLocation = currentLocation
+        self.showDebugSimulator = showDebugSimulator
+        self.isDebugSimulating = isDebugSimulating
+        self.startsReplay = startsReplay
         self.onClose = onClose
 
         var flat: [EditablePointItem] = []
@@ -169,6 +180,46 @@ struct FullScreenDayMapView: View {
     /// 浏览态默认只看轨迹线；进入编辑自动显示原始落点
     private var showsDots: Bool { isEditing || showBrowseDots }
 
+    private var isDebugWalkerActive: Bool {
+        #if DEBUG
+        return isToday && engine.debugJoystickActive
+        #else
+        return false
+        #endif
+    }
+
+    private var debugWalkerIsMoving: Bool {
+        #if DEBUG
+        return engine.debugJoystickMoving
+        #else
+        return false
+        #endif
+    }
+
+    private var debugWalkerSpeed: Double {
+        #if DEBUG
+        return engine.debugJoystickSpeedKmh
+        #else
+        return 0
+        #endif
+    }
+
+    private var isDebugTapToMoveActive: Bool {
+        #if DEBUG
+        return isToday && engine.debugJoystickActive && engine.debugJoystickTapToMoveEnabled
+        #else
+        return false
+        #endif
+    }
+
+    private var debugJoystickTargetCoord: CLLocationCoordinate2D? {
+        #if DEBUG
+        return isToday && engine.debugJoystickActive ? engine.debugJoystickTarget : nil
+        #else
+        return nil
+        #endif
+    }
+
     // MARK: Body
 
     var body: some View {
@@ -181,9 +232,27 @@ struct FullScreenDayMapView: View {
             }
             .overlay(alignment: .bottomLeading) {
                 if !isEditing {
-                    hud
-                        .padding(.leading, 14)
-                        .padding(.bottom, 16)
+                    VStack(alignment: .leading, spacing: 8) {
+                        if replay.isActive {
+                            replaySliderBar
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                        hud
+                        #if DEBUG
+                        if isToday && showDebugSimulator {
+                            if engine.debugJoystickActive {
+                                DebugJoystickOverlay(isFollowingUser: $isFollowingUser) {
+                                    locateUserToken += 1
+                                }
+                            } else {
+                                DebugLocationSimulatorBar(isFloating: true)
+                            }
+                        }
+                        #endif
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 14)
+                    .animation(.easeInOut(duration: 0.25), value: replay.isActive)
                 }
             }
             .overlay(alignment: .bottom) {
@@ -192,14 +261,110 @@ struct FullScreenDayMapView: View {
                 }
             }
         }
+        .task(id: chunks.count) {
+            replay.load(chunks)
+            if startsReplay, replay.hasRoute, !replay.isActive {
+                try? await Task.sleep(nanoseconds: 650_000_000)
+                if !Task.isCancelled { replay.toggle() }
+            }
+        }
+        .onChange(of: reachedStayCount) { count in
+            if replay.isActive && count > 0 { Haptics.light() }
+        }
+        .onDisappear { replay.stop() }
+        .allowLandscapeOrientation()
+    }
+
+    private var reachedStayCount: Int {
+        guard let clock = replay.clock else { return 0 }
+        return stays.filter { $0.arrival <= clock }.count
+    }
+
+    private var displayedChunks: [TrackChunk] {
+        guard let clock = replay.clock else { return chunks }
+        return chunks.compactMap { chunk -> TrackChunk? in
+            if chunk.endDate <= clock { return chunk }
+            guard chunk.startDate <= clock else { return nil }
+            let pts = chunk.points
+            var kept = pts.filter { $0.timestamp <= clock }
+            if let next = pts.first(where: { $0.timestamp > clock }), let prev = kept.last {
+                let span = max(next.timestamp.timeIntervalSince(prev.timestamp), 0.001)
+                let t = max(0, min(1, clock.timeIntervalSince(prev.timestamp) / span))
+                let tip = TrackPoint(
+                    latitude: prev.latitude + (next.latitude - prev.latitude) * t,
+                    longitude: prev.longitude + (next.longitude - prev.longitude) * t,
+                    altitude: prev.altitude + (next.altitude - prev.altitude) * t,
+                    speed: prev.speed,
+                    accuracy: prev.accuracy,
+                    timestamp: clock
+                )
+                kept.append(tip)
+            }
+            guard kept.count >= 2 else { return nil }
+            return TrackChunk(id: chunk.id, points: kept, mode: chunk.mode, tripID: chunk.tripID)
+        }
+    }
+
+    private var displayedStays: [Stay] {
+        guard let clock = replay.clock else { return stays }
+        return stays.filter { $0.arrival <= clock }
+    }
+
+    private var replaySliderBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                Haptics.selection()
+                replay.toggle()
+            } label: {
+                Image(systemName: replay.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundColor(.accentColor)
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+
+            Slider(value: Binding(get: { replay.progress }, set: { replay.seek(to: $0) }))
+
+            Text(Formatters.timeHM(replay.date(at: replay.progress)))
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .frame(minWidth: 44, alignment: .trailing)
+
+            Button {
+                Haptics.selection()
+                replay.cycleSpeed()
+            } label: {
+                Text(replay.speedLabel)
+                    .font(.caption.weight(.bold).monospacedDigit())
+                    .foregroundColor(.primary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color(.tertiarySystemFill), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("切换回放倍速")
+
+            Button {
+                Haptics.selection()
+                replay.stop()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: Capsule())
+        .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 3)
     }
 
     private var mapLayer: some View {
         EditableDayTrackMapView(
             items: items,
-            chunks: chunks,
-            stays: stays,
-            pendingPoints: pendingPoints,
+            chunks: displayedChunks,
+            stays: displayedStays,
+            pendingPoints: replay.isActive ? [] : pendingPoints,
             selectedIndex: isEditing ? selectedIndex : nil,
             focusToken: focusToken,
             resetToken: resetToken,
@@ -210,7 +375,19 @@ struct FullScreenDayMapView: View {
             showsDots: showsDots,
             dragModeEnabled: isEditing && dragMode,
             bridge: bridge,
-            showsUserLocation: currentLocation != nil,
+            showsUserLocation: currentLocation != nil && !isDebugSimulating,
+            isDebugSimulating: isDebugSimulating,
+            isDebugWalker: isDebugWalkerActive,
+            debugWalkerMoving: debugWalkerIsMoving,
+            debugWalkerSpeedKmh: debugWalkerSpeed,
+            isDebugTapToMove: isDebugTapToMoveActive,
+            debugTargetCoordinate: debugJoystickTargetCoord,
+            onDebugTapCoordinate: { gpsCoord in
+                #if DEBUG
+                Haptics.medium()
+                engine.debugTeleportJoystick(to: gpsCoord)
+                #endif
+            },
             onSelect: { index in
                 // 浏览模式严格只读
                 guard isEditing else { return }
@@ -258,8 +435,20 @@ struct FullScreenDayMapView: View {
                 // 撤销始终占位，栈空时置灰，避免按钮消失后误触「完成」
                 circleButton("arrow.uturn.backward", label: "撤销", enabled: !undoStack.isEmpty) { undo() }
             } else {
+                if replay.hasRoute {
+                    circleButton(
+                        replay.isPlaying ? "pause.fill" : "play.fill",
+                        label: replay.isPlaying ? "暂停回放" : "回放今日路线",
+                        tint: replay.isActive ? Color.accentColor : Color.primary
+                    ) {
+                        replay.toggle()
+                    }
+                }
                 if !items.isEmpty {
-                    circleButton("pencil", label: "编辑轨迹点") { startEditing() }
+                    circleButton("pencil", label: "编辑轨迹点") {
+                        replay.stop()
+                        startEditing()
+                    }
                 }
                 circleButton(
                     showBrowseDots ? "circle.hexagongrid.fill" : "circle.hexagongrid",
@@ -290,6 +479,9 @@ struct FullScreenDayMapView: View {
                 circleButton("viewfinder", label: "复位全景") {
                     isFollowingUser = false
                     resetToken += 1
+                }
+                circleButton("rotate.right", label: "切换横竖屏") {
+                    AppOrientationLock.toggleOrientation()
                 }
                 circleButton("xmark", label: "关闭") { onClose() }
             }
@@ -486,6 +678,13 @@ struct FullScreenDayMapView: View {
         .animation(.easeOut(duration: 0.16), value: joystickHeld)
         .gesture(joystickGesture)
         .simultaneousGesture(TapGesture().onEnded { handleShortTap() })
+        .onDisappear {
+            joystickHeld = false
+            joystickActive = false
+            joystickMoved = false
+            suppressJoystickTap = false
+            bridge.coordinator?.mapView?.isScrollEnabled = true
+        }
         .allowsHitTesting(selectedIndex != nil)
         .opacity(selectedIndex == nil ? 0.45 : 1)
         .accessibilityAddTraits(.isButton)
@@ -884,16 +1083,21 @@ final class DayTrackOverlay: NSObject, MKOverlay {
         let width: CGFloat
     }
 
+    struct DotRun {
+        let range: Range<Int>
+        let color: UIColor
+    }
+
     let lines: [Line]
     let dots: [CLLocationCoordinate2D]
-    /// 每段轨迹点在 `dots` 里的下标范围，用于「首尾点必画」与逐段抽稀
-    let dotRuns: [Range<Int>]
+    /// 每段轨迹点在 `dots` 里的下标范围与对应线段颜色，用于「首尾点必画」与逐段抽稀
+    let dotRuns: [DotRun]
     /// 当前选中的点：无论多密都必须画出来
     var emphasizedCoordinate: CLLocationCoordinate2D?
     let coordinate: CLLocationCoordinate2D
     let boundingMapRect: MKMapRect
 
-    init(lines: [Line], dots: [CLLocationCoordinate2D], dotRuns: [Range<Int>]) {
+    init(lines: [Line], dots: [CLLocationCoordinate2D], dotRuns: [DotRun]) {
         self.lines = lines
         self.dots = dots
         self.dotRuns = dotRuns
@@ -953,34 +1157,36 @@ final class DayTrackOverlayRenderer: MKOverlayRenderer {
             context.strokePath()
         }
 
-        // 原始落点：屏幕视觉半径固定 3.8pt，主题蓝实心 + 细白描边；
+        // 原始落点：屏幕视觉半径固定 3.8pt，颜色与所属线段出行方式匹配 + 细白描边；
         // 按「屏幕像素间距」自适应抽稀，避免几千个点糊成一条白线，放大后逐颗显现。
         guard !track.dots.isEmpty else { return }
         let radius = 3.8 / zoomScale
         let cullRect = mapRect.insetBy(dx: -radius * 3, dy: -radius * 3)
         let borderWidth = max(0.6, 1.0 / zoomScale)
-        let fillColor = UIColor.systemBlue.cgColor
         let strokeColor = UIColor.white.cgColor
         /// 相邻两颗落点在屏幕上的最小间距（pt），留出清晰空隙
         let minScreenGap: CGFloat = 10.0
 
-        let runs = track.dotRuns.isEmpty ? [0..<track.dots.count] : track.dotRuns
+        let runs = track.dotRuns.isEmpty
+            ? [DayTrackOverlay.DotRun(range: 0..<track.dots.count, color: .systemBlue)]
+            : track.dotRuns
         let emphasized = track.emphasizedCoordinate
 
         context.setLineWidth(borderWidth)
         context.setStrokeColor(strokeColor)
 
-        for run in runs where !run.isEmpty {
-            let lastIndex = run.upperBound - 1
+        for run in runs where !run.range.isEmpty {
+            let lastIndex = run.range.upperBound - 1
+            let fillColor = run.color.cgColor
             var lastDrawnPoint: CGPoint?
-            for index in run {
+            for index in run.range {
                 let coord = track.dots[index]
                 let mapPoint = MKMapPoint(coord)
                 guard cullRect.contains(mapPoint) else { continue }
                 let point = self.point(for: mapPoint)
 
                 // 首尾点与当前选中点必画，其余按 10pt 屏幕间距抽稀
-                let isEdge = (index == run.lowerBound || index == lastIndex)
+                let isEdge = (index == run.range.lowerBound || index == lastIndex)
                 let isEmphasized: Bool = {
                     guard let emphasized else { return false }
                     return abs(emphasized.latitude - coord.latitude) < 1e-9
@@ -1084,6 +1290,13 @@ struct EditableDayTrackMapView: UIViewRepresentable {
     let dragModeEnabled: Bool
     let bridge: DayMapBridge
     let showsUserLocation: Bool
+    let isDebugSimulating: Bool
+    let isDebugWalker: Bool
+    let debugWalkerMoving: Bool
+    let debugWalkerSpeedKmh: Double
+    let isDebugTapToMove: Bool
+    let debugTargetCoordinate: CLLocationCoordinate2D?
+    let onDebugTapCoordinate: (CLLocationCoordinate2D) -> Void
     let onSelect: (Int) -> Void
     let onDragBegan: (Int) -> Void
     let onDragMoved: (CLLocationCoordinate2D, Bool) -> Void
@@ -1105,6 +1318,7 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         map.isPitchEnabled = false
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tap.cancelsTouchesInView = false
         tap.delegate = context.coordinator
         map.addGestureRecognizer(tap)
 
@@ -1135,6 +1349,18 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         if map.showsUserLocation != showsUserLocation {
             map.showsUserLocation = showsUserLocation
         }
+        #if DEBUG
+        coordinator.syncDebugCursor(
+            map: map,
+            active: isDebugSimulating,
+            coordinate: currentLocation?.coordinate.onMap,
+            isWalker: isDebugWalker,
+            speedKmh: debugWalkerSpeedKmh,
+            isMoving: debugWalkerMoving,
+            accuracyMeters: isDebugWalker ? (currentLocation?.horizontalAccuracy ?? 0) : 0,
+            targetCoordinate: debugTargetCoordinate?.onMap
+        )
+        #endif
 
         if coordinator.draggingIndex == nil {
             let shouldScroll = !(isEditable && dragModeEnabled)
@@ -1167,6 +1393,30 @@ struct EditableDayTrackMapView: UIViewRepresentable {
             }
             coordinator.fitAll(map: map, items: items, stays: stays, pendingPoints: pendingPoints, currentLocation: currentLocation, animated: true)
         } else if isFollowingUser {
+            #if DEBUG
+            if isDebugSimulating {
+                if let loc = currentLocation, CLLocationCoordinate2DIsValid(loc.coordinate.onMap) {
+                    if locateUserToken != coordinator.lastLocateUserToken {
+                        coordinator.lastLocateUserToken = locateUserToken
+                        let region = MKCoordinateRegion(center: loc.coordinate.onMap, latitudinalMeters: 900, longitudinalMeters: 900)
+                        map.setRegion(region, animated: true)
+                    } else {
+                        map.setCenter(loc.coordinate.onMap, animated: true)
+                    }
+                }
+            } else if map.showsUserLocation {
+                if map.userTrackingMode != .follow {
+                    map.setUserTrackingMode(.follow, animated: true)
+                }
+            } else if locateUserToken != coordinator.lastLocateUserToken {
+                coordinator.lastLocateUserToken = locateUserToken
+                if let loc = currentLocation, CLLocationCoordinate2DIsValid(loc.coordinate.onMap) {
+                    let region = MKCoordinateRegion(center: loc.coordinate.onMap, latitudinalMeters: 1000, longitudinalMeters: 1000)
+                    map.setRegion(region, animated: true)
+                }
+                DispatchQueue.main.async { isFollowingUser = false }
+            }
+            #else
             if map.showsUserLocation {
                 if map.userTrackingMode != .follow {
                     map.setUserTrackingMode(.follow, animated: true)
@@ -1179,6 +1429,7 @@ struct EditableDayTrackMapView: UIViewRepresentable {
                 }
                 DispatchQueue.main.async { isFollowingUser = false }
             }
+            #endif
         } else if map.userTrackingMode != .none {
             map.setUserTrackingMode(.none, animated: false)
         }
@@ -1204,6 +1455,8 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         for chunk in chunks {
             hasher.combine(chunk.id)
             hasher.combine(chunk.modeRaw)
+            hasher.combine(chunk.pointCount)
+            hasher.combine(Int(chunk.distance.rounded()))
         }
         for item in items {
             hasher.combine(item.point.latitude)
@@ -1228,6 +1481,96 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         private var lastCancelState = false
         private var selectionAnnotation: SelectedPointAnnotation?
         private var tempOverlays: [MKPolyline] = []
+        private var trackOverlay: DayTrackOverlay?
+        private var stayAnnotations: [UUID: StayAnnotation] = [:]
+        #if DEBUG
+        private var debugCursorAnnotation: DebugCursorAnnotation?
+        private var debugAccuracyCircle: DebugAccuracyCircle?
+        private var debugTargetAnnotation: MKPointAnnotation?
+        private var debugTargetLine: StyledPolyline?
+
+        func syncDebugCursor(
+            map: MKMapView,
+            active: Bool,
+            coordinate: CLLocationCoordinate2D?,
+            isWalker: Bool = false,
+            speedKmh: Double = 0,
+            isMoving: Bool = false,
+            accuracyMeters: Double = 0,
+            targetCoordinate: CLLocationCoordinate2D? = nil
+        ) {
+            guard active, let coord = coordinate, CLLocationCoordinate2DIsValid(coord) else {
+                if let existing = debugCursorAnnotation {
+                    map.removeAnnotation(existing)
+                    debugCursorAnnotation = nil
+                }
+                if let circle = debugAccuracyCircle {
+                    map.removeOverlay(circle)
+                    debugAccuracyCircle = nil
+                }
+                if let targetAnn = debugTargetAnnotation {
+                    map.removeAnnotation(targetAnn)
+                    debugTargetAnnotation = nil
+                }
+                if let line = debugTargetLine {
+                    map.removeOverlay(line)
+                    debugTargetLine = nil
+                }
+                return
+            }
+            if let existing = debugCursorAnnotation {
+                existing.isWalker = isWalker
+                existing.speedKmh = speedKmh
+                existing.isMoving = isMoving
+                UIView.animate(withDuration: 0.35) {
+                    existing.coordinate = coord
+                }
+                if let view = map.view(for: existing) as? DebugCursorAnnotationView {
+                    view.applyStyle(from: existing)
+                }
+            } else {
+                let ann = DebugCursorAnnotation(coordinate: coord, isWalker: isWalker, speedKmh: speedKmh, isMoving: isMoving)
+                debugCursorAnnotation = ann
+                map.addAnnotation(ann)
+            }
+            if let oldCircle = debugAccuracyCircle {
+                map.removeOverlay(oldCircle)
+                debugAccuracyCircle = nil
+            }
+            if isWalker, accuracyMeters > 0 {
+                let circle = DebugAccuracyCircle(center: coord, radius: accuracyMeters)
+                circle.strokeUIColor = accuracyMeters <= 15 ? .systemGreen : (accuracyMeters <= 45 ? .systemYellow : (accuracyMeters <= 150 ? .systemOrange : .systemRed))
+                debugAccuracyCircle = circle
+                map.addOverlay(circle)
+            }
+
+            if let oldLine = debugTargetLine {
+                map.removeOverlay(oldLine)
+                debugTargetLine = nil
+            }
+            if isWalker, let target = targetCoordinate, CLLocationCoordinate2DIsValid(target) {
+                if let existingTarget = debugTargetAnnotation {
+                    existingTarget.coordinate = target
+                } else {
+                    let ann = MKPointAnnotation()
+                    ann.coordinate = target
+                    ann.title = "目标位置"
+                    debugTargetAnnotation = ann
+                    map.addAnnotation(ann)
+                }
+                var pts = [coord, target]
+                let line = StyledPolyline(coordinates: &pts, count: 2)
+                line.color = .systemOrange
+                line.isDashed = true
+                line.lineWidth = 2.5
+                debugTargetLine = line
+                map.addOverlay(line, level: .aboveLabels)
+            } else if let targetAnn = debugTargetAnnotation {
+                map.removeAnnotation(targetAnn)
+                debugTargetAnnotation = nil
+            }
+        }
+        #endif
 
         // 摇杆拖动基准
         private var joystickBaseWindowPoint: CGPoint?
@@ -1243,9 +1586,17 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         // MARK: 手势
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
-            // 浏览模式严格只读，不响应选中
-            guard parent.isEditable, let map = mapView, draggingIndex == nil else { return }
+            guard let map = mapView, draggingIndex == nil else { return }
             let point = gesture.location(in: map)
+            #if DEBUG
+            if !parent.isEditable && parent.isDebugTapToMove {
+                let mapCoord = map.convert(point, toCoordinateFrom: map)
+                parent.onDebugTapCoordinate(mapCoord.asGPS)
+                return
+            }
+            #endif
+            // 浏览模式严格只读，不响应选中
+            guard parent.isEditable else { return }
             guard let index = nearestIndex(to: point, map: map, maxDistance: 36) else { return }
             parent.onSelect(index)
         }
@@ -1299,6 +1650,15 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer is UITapGestureRecognizer {
+                #if DEBUG
+                if !parent.isEditable && parent.isDebugTapToMove { return true }
+                #endif
+                return parent.isEditable
+            }
+            if gestureRecognizer is UILongPressGestureRecognizer {
+                return parent.isEditable
+            }
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let map = mapView else {
                 return true
             }
@@ -1449,13 +1809,11 @@ struct EditableDayTrackMapView: UIViewRepresentable {
             pendingPoints: [TrackPoint],
             showsDots: Bool
         ) {
-            map.removeOverlays(map.overlays)
-            tempOverlays.removeAll()
-            map.removeAnnotations(map.annotations.filter { !($0 is MKUserLocation) && !($0 is SelectedPointAnnotation) })
+            clearTempOverlays(map: map)
 
             var lines: [DayTrackOverlay.Line] = []
             var dots: [CLLocationCoordinate2D] = []
-            var dotRuns: [Range<Int>] = []
+            var dotRuns: [DayTrackOverlay.DotRun] = []
 
             for chunk in chunks {
                 let points = chunk.points
@@ -1471,7 +1829,7 @@ struct EditableDayTrackMapView: UIViewRepresentable {
                 if showsDots {
                     let start = dots.count
                     dots.append(contentsOf: coords)
-                    dotRuns.append(start..<dots.count)
+                    dotRuns.append(DayTrackOverlay.DotRun(range: start..<dots.count, color: color))
                 }
             }
 
@@ -1481,10 +1839,11 @@ struct EditableDayTrackMapView: UIViewRepresentable {
                 if showsDots {
                     let start = dots.count
                     dots.append(contentsOf: coords)
-                    dotRuns.append(start..<dots.count)
+                    dotRuns.append(DayTrackOverlay.DotRun(range: start..<dots.count, color: .systemBlue))
                 }
             }
 
+            let oldTrack = trackOverlay
             if !lines.isEmpty || !dots.isEmpty {
                 let overlay = DayTrackOverlay(lines: lines, dots: dots, dotRuns: dotRuns)
                 if let selected = parent.selectedIndex,
@@ -1492,10 +1851,29 @@ struct EditableDayTrackMapView: UIViewRepresentable {
                     overlay.emphasizedCoordinate = item.coordinateOnMap
                 }
                 map.addOverlay(overlay, level: .aboveRoads)
+                trackOverlay = overlay
+            } else {
+                trackOverlay = nil
+            }
+            if let oldTrack {
+                map.removeOverlay(oldTrack)
             }
 
-            for stay in stays {
-                map.addAnnotation(StayAnnotation(stay: stay))
+            // 增量更新停留标注，回放期间不重复移除/添加未变化的停留点，避免气泡指针闪烁
+            let newIDs = Set(stays.map(\.id))
+            let staleIDs = stayAnnotations.keys.filter { !newIDs.contains($0) }
+            if !staleIDs.isEmpty {
+                let toRemove = staleIDs.compactMap { stayAnnotations.removeValue(forKey: $0) }
+                map.removeAnnotations(toRemove)
+            }
+            var toAdd: [StayAnnotation] = []
+            for stay in stays where stayAnnotations[stay.id] == nil {
+                let ann = StayAnnotation(stay: stay)
+                stayAnnotations[stay.id] = ann
+                toAdd.append(ann)
+            }
+            if !toAdd.isEmpty {
+                map.addAnnotations(toAdd)
             }
         }
 
@@ -1507,6 +1885,29 @@ struct EditableDayTrackMapView: UIViewRepresentable {
                 coords.append(loc.coordinate.onMap)
             }
             guard let region = MKCoordinateRegion.safeFitting(coords, paddingFactor: 1.5, minDelta: 0.006) else { return }
+            // 中国区苹果地图使用高德 2D 平面墨卡托底图，竖屏最大缩放跨度约 80°~90° 经度；
+            // 若当天含跨太平洋/跨洲航线（经度跨度 > 80°），强行居中会卡在空海洋中，
+            // 优先聚焦到最新停留点附近的地面实测轨迹簇，让用户第一眼看到清晰路线。
+            if region.span.longitudeDelta > 80.0 {
+                let anchor = currentLocation?.coordinate.onMap
+                    ?? pendingPoints.last?.coordinate.onMap
+                    ?? stays.last?.coordinate.onMap
+                    ?? items.last?.coordinateOnMap
+                if let anchor {
+                    let groundCoords = items
+                        .filter { $0.mode != .flying }
+                        .map { $0.coordinateOnMap }
+                        + pendingPoints.map { $0.coordinate.onMap }
+                        + stays.map { $0.coordinate.onMap }
+                    let localCluster = groundCoords.filter {
+                        abs($0.latitude - anchor.latitude) < 15.0 && abs($0.longitude - anchor.longitude) < 20.0
+                    }
+                    if let localRegion = MKCoordinateRegion.safeFitting(localCluster.isEmpty ? [anchor] : localCluster, paddingFactor: 1.5, minDelta: 0.008) {
+                        map.setRegion(localRegion, animated: animated)
+                        return
+                    }
+                }
+            }
             map.setRegion(region, animated: animated)
         }
 
@@ -1627,6 +2028,15 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            #if DEBUG
+            if let circle = overlay as? DebugAccuracyCircle {
+                let r = MKCircleRenderer(circle: circle)
+                r.fillColor = circle.strokeUIColor.withAlphaComponent(0.12)
+                r.strokeColor = circle.strokeUIColor.withAlphaComponent(0.65)
+                r.lineWidth = 1.5
+                return r
+            }
+            #endif
             if let track = overlay as? DayTrackOverlay {
                 return DayTrackOverlayRenderer(overlay: track)
             }
@@ -1643,6 +2053,16 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            #if DEBUG
+            if let debugAnn = annotation as? DebugCursorAnnotation {
+                let id = "debugCursor"
+                let view = (mapView.dequeueReusableAnnotationView(withIdentifier: id) as? DebugCursorAnnotationView)
+                    ?? DebugCursorAnnotationView(annotation: debugAnn, reuseIdentifier: id)
+                view.annotation = debugAnn
+                view.applyStyle(from: debugAnn)
+                return view
+            }
+            #endif
             if let selected = annotation as? SelectedPointAnnotation {
                 let identifier = "selectedPoint"
                 let view = (mapView.dequeueReusableAnnotationView(withIdentifier: identifier) as? SelectedPointAnnotationView)
@@ -1666,3 +2086,4 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         }
     }
 }
+

@@ -75,12 +75,21 @@ struct CustomPlaceCategory: Identifiable, Codable, Hashable, Sendable {
     var title: String
     var symbol: String
     var colorRaw: String
+    /// 自动匹配关键词（商户名命中任意关键词时自动归类为此类型）
+    var customKeywords: [String]? = nil
 
-    init(id: String = "custom.\(UUID().uuidString)", title: String, symbol: String, color: PlaceCategoryColor) {
+    init(
+        id: String = "custom.\(UUID().uuidString)",
+        title: String,
+        symbol: String,
+        color: PlaceCategoryColor,
+        customKeywords: [String]? = nil
+    ) {
         self.id = id
         self.title = title
         self.symbol = symbol
         self.colorRaw = color.rawValue
+        self.customKeywords = customKeywords
     }
 
     var colorOption: PlaceCategoryColor {
@@ -90,18 +99,19 @@ struct CustomPlaceCategory: Identifiable, Codable, Hashable, Sendable {
     var tint: Color { colorOption.color }
 }
 
-/// 对任意内置类型的自定义覆盖（修改名称 / 图标 / 颜色，保留原 rawValue 不影响自动识别）
+/// 对任意内置类型的自定义覆盖（修改名称 / 图标 / 颜色 / 自动匹配关键词，保留原 rawValue 不影响自动识别）
 struct PlaceCategoryStyleOverride: Codable, Equatable, Hashable, Sendable {
     var title: String?
     var symbol: String?
     var colorRaw: String?
+    var customKeywords: [String]? = nil
 
     var colorOption: PlaceCategoryColor? {
         colorRaw.flatMap(PlaceCategoryColor.init(rawValue:))
     }
 
     var isEmpty: Bool {
-        title == nil && symbol == nil && colorRaw == nil
+        title == nil && symbol == nil && colorRaw == nil && customKeywords == nil
     }
 }
 
@@ -157,11 +167,13 @@ enum PlaceTypeSelection: Equatable {
 private final class CategoryStyleCache: @unchecked Sendable {
     static let shared = CategoryStyleCache()
     private let lock = NSLock()
+    private var customList: [CustomPlaceCategory] = []
     private var customByID: [String: CustomPlaceCategory] = [:]
     private var overridesByID: [String: PlaceCategoryStyleOverride] = [:]
 
     func update(custom: [CustomPlaceCategory], overrides: [String: PlaceCategoryStyleOverride]) {
         lock.lock()
+        customList = custom
         customByID = Dictionary(uniqueKeysWithValues: custom.map { ($0.id, $0) })
         overridesByID = overrides
         lock.unlock()
@@ -177,6 +189,12 @@ private final class CategoryStyleCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return overridesByID[id]
+    }
+
+    func snapshot() -> (custom: [CustomPlaceCategory], overrides: [String: PlaceCategoryStyleOverride]) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (customList, overridesByID)
     }
 }
 
@@ -215,39 +233,100 @@ final class PlaceCategoryPreferences: ObservableObject {
         shared.orderedKindEntries
     }
 
-    /// 精选 iOS 16 原生 SF Symbols 图标库（确保全部在 iOS 16.0+ 正常渲染）
-    static let symbolPalette: [(group: String, symbols: [String])] = [
-        ("生活与居住", [
-            "house.fill", "building.2.fill", "bed.double.fill", "sofa.fill",
-            "pawprint.fill", "heart.fill", "person.2.fill", "figure.2.and.child.holdinghands",
-            "scissors", "shippingbox.fill", "tshirt.fill", "wrench.and.screwdriver.fill"
-        ]),
-        ("餐饮与消费", [
-            "fork.knife", "cup.and.saucer.fill", "takeoutbag.and.cup.and.straw.fill", "birthday.cake.fill",
-            "wineglass.fill", "mug.fill", "cart.fill", "bag.fill",
-            "basket.fill", "gift.fill", "creditcard.fill", "storefront.fill"
-        ]),
-        ("工作与学习", [
-            "briefcase.fill", "laptopcomputer", "building.columns.fill", "graduationcap.fill",
-            "book.fill", "books.vertical.fill", "pencil.and.ruler.fill", "doc.text.fill",
-            "banknote.fill", "envelope.fill", "phone.fill", "calendar"
-        ]),
-        ("运动与娱乐", [
-            "dumbbell.fill", "figure.run", "figure.walk", "bicycle",
-            "sportscourt.fill", "gamecontroller.fill", "film.fill", "music.note",
-            "theatermasks.fill", "mic.fill", "camera.fill", "paintbrush.fill"
-        ]),
-        ("出行与自然", [
-            "car.fill", "bus.fill", "tram.fill", "airplane",
-            "ferry.fill", "fuelpump.fill", "bolt.car.fill", "parkingsign.circle.fill",
-            "tree.fill", "mountain.2.fill", "leaf.fill", "fish.fill",
-            "tent.fill", "binoculars.fill", "beach.umbrella.fill", "sun.max.fill"
-        ]),
-        ("健康与标记", [
-            "cross.case.fill", "pills.fill", "stethoscope", "star.fill",
-            "flag.fill", "mappin.circle.fill", "sparkles", "tag.fill"
-        ])
+    /// 内置商户名自动匹配关键词表（编辑页直接展示且支持用户增删修改）
+    static let defaultMatchKeywords: [String: [String]] = [
+        "MKPOICategoryHospital": ["医院", "中医院", "急救中心", "诊所", "卫生院", "卫生服务中心", "门诊", "保健院", "口腔", "牙科", "医馆"],
+        "MKPOICategoryPharmacy": ["药店", "大药房", "药房"],
+        "hair_salon": ["理发", "美发", "剪发", "造型", "barber", "hair", "salon"],
+        "car_service": ["洗车", "汽修", "修车", "保养", "轮胎", "4s", "汽车服务", "汽车美容"],
+        "express": ["菜鸟", "驿站", "快递", "丰巢", "速递", "邮局代收"],
+        "wellness": ["足浴", "足疗", "按摩", "推拿", "spa", "美容", "美甲", "养生", "采耳"],
+        "supermarket": ["超市", "便利店", "便利", "罗森", "全家", "7-11", "711", "盒马", "山姆", "永辉", "华润", "物美", "十足"],
+        "entertainment": ["ktv", "棋牌", "麻将", "茶楼", "桌游", "电玩", "网吧", "台球"],
+        "MKPOICategoryCafe": ["咖啡", "星巴克", "瑞幸", "库迪", "奶茶", "茶饮", "霸王茶姬", "喜茶", "奈雪", "古茗", "茶百道"],
+        "MKPOICategoryRestaurant": ["餐厅", "饭店", "酒楼", "火锅", "烧烤", "面馆", "小吃", "粥", "鱼头", "菜馆", "快餐", "私房菜", "食堂", "大排档", "拉面", "料理"],
+        "MKPOICategoryHotel": ["酒店", "宾馆", "民宿", "客栈", "招待所", "度假村", "旅馆"],
+        "MKPOICategoryBank": ["银行", "农商行", "信用社"],
+        "MKPOICategorySchool": ["学校", "小学", "中学", "高中", "幼儿园", "大学", "学院"]
     ]
+
+    /// 内置关键词匹配优先级顺序（更具体的医疗/生活服务优先于泛餐厅/商店）
+    private static let defaultMatchOrder: [String] = [
+        "MKPOICategoryHospital", "MKPOICategoryPharmacy",
+        "hair_salon", "car_service", "express", "wellness", "supermarket", "entertainment",
+        "MKPOICategoryCafe", "MKPOICategoryRestaurant", "MKPOICategoryHotel",
+        "MKPOICategoryBank", "MKPOICategorySchool"
+    ]
+
+    /// 按分类组织的系统 SF Symbols 图标库（运行时自动按当前 iOS 版本过滤，确保不出现空白格；每类默认显示两行 + 末尾「更多」原位展开）
+    static let symbolPalette: [(group: String, symbols: [String])] = {
+        let raw: [(String, [String])] = [
+            ("生活与居住", [
+                "house.fill", "building.2.fill", "bed.double.fill", "sofa.fill",
+                "pawprint.fill", "heart.fill", "person.2.fill", "figure.2.and.child.holdinghands",
+                "scissors", "shippingbox.fill", "tshirt.fill", "wrench.and.screwdriver.fill",
+                "house.lodge.fill", "building.fill", "key.fill", "door.left.hand.open",
+                "chair.lounge.fill", "lamp.desk.fill", "bathtub.fill", "shower.fill",
+                "washer.fill", "refrigerator.fill", "stove.fill", "tv.fill",
+                "wifi", "lock.fill", "lightbulb.fill", "stroller.fill",
+                "teddybear.fill", "person.fill", "person.3.fill", "hammer.fill"
+            ]),
+            ("餐饮与消费", [
+                "fork.knife", "cup.and.saucer.fill", "takeoutbag.and.cup.and.straw.fill", "birthday.cake.fill",
+                "wineglass.fill", "mug.fill", "cart.fill", "bag.fill",
+                "basket.fill", "gift.fill", "creditcard.fill", "banknote.fill",
+                "storefront.fill", "fork.knife.circle.fill", "carrot.fill", "frying.pan.fill",
+                "popcorn.fill", "waterbottle.fill", "flame.fill", "snowflake",
+                "yensign.circle.fill", "dollarsign.circle.fill", "giftcard.fill", "eyeglasses",
+                "comb.fill", "ticket.fill", "qrcode", "barcode.viewfinder",
+                "tag.circle.fill", "bag.circle.fill", "cart.circle.fill", "handbag.fill"
+            ]),
+            ("工作与学习", [
+                "briefcase.fill", "laptopcomputer", "building.columns.fill", "graduationcap.fill",
+                "book.fill", "books.vertical.fill", "pencil.and.ruler.fill", "doc.text.fill",
+                "envelope.fill", "phone.fill", "calendar", "clock.fill",
+                "desktopcomputer", "ipad", "iphone", "keyboard.fill",
+                "printer.fill", "server.rack", "book.closed.fill", "newspaper.fill",
+                "folder.fill", "paperclip", "ruler.fill", "backpack.fill",
+                "studentdesk", "chart.bar.fill", "chart.pie.fill", "network"
+            ]),
+            ("运动与娱乐", [
+                "dumbbell.fill", "figure.run", "figure.walk", "bicycle",
+                "sportscourt.fill", "gamecontroller.fill", "film.fill", "music.note",
+                "theatermasks.fill", "mic.fill", "camera.fill", "paintbrush.fill",
+                "figure.hiking", "figure.pool.swim", "figure.yoga", "figure.basketball",
+                "figure.badminton", "figure.tennis", "figure.table.tennis", "figure.skiing.downhill",
+                "figure.golf", "figure.bowling", "figure.fishing", "figure.climbing",
+                "soccerball", "basketball.fill", "tennisball.fill", "trophy.fill",
+                "medal.fill", "headphones", "guitars.fill", "party.popper.fill",
+                "balloon.fill", "photo.fill", "paintpalette.fill", "dice.fill"
+            ]),
+            ("出行与自然", [
+                "car.fill", "bus.fill", "tram.fill", "airplane",
+                "ferry.fill", "fuelpump.fill", "bolt.car.fill", "parkingsign.circle.fill",
+                "tree.fill", "mountain.2.fill", "leaf.fill", "fish.fill",
+                "tent.fill", "binoculars.fill", "beach.umbrella.fill", "sun.max.fill",
+                "car.2.fill", "cablecar.fill", "sailboat.fill", "scooter",
+                "ev.charger.fill", "map.fill", "signpost.right.fill", "suitcase.rolling.fill",
+                "moon.stars.fill", "cloud.sun.fill", "water.waves", "bird.fill",
+                "hare.fill", "tortoise.fill", "ladybug.fill", "globe.asia.australia.fill"
+            ]),
+            ("健康与标记", [
+                "cross.case.fill", "pills.fill", "stethoscope", "star.fill",
+                "flag.fill", "mappin.circle.fill", "sparkles", "tag.fill",
+                "cross.fill", "pill.fill", "syringe.fill", "bandage.fill",
+                "heart.text.square.fill", "waveform.path.ecg", "lungs.fill", "eye.fill",
+                "facemask.fill", "medical.thermometer.fill", "bookmark.fill", "crown.fill",
+                "bell.fill", "pin.fill", "rosette", "seal.fill",
+                "shield.fill", "bolt.fill", "gearshape.fill", "wand.and.stars",
+                "circle.fill", "square.fill", "triangle.fill", "diamond.fill"
+            ])
+        ]
+        return raw.compactMap { group, symbols in
+            let valid = symbols.filter { UIImage(systemName: $0) != nil }
+            return valid.isEmpty ? nil : (group, valid)
+        }
+    }()
 
     @Published private(set) var pinned: [String]
     @Published private(set) var customCategories: [CustomPlaceCategory]
@@ -301,6 +380,68 @@ final class PlaceCategoryPreferences: ObservableObject {
 
     nonisolated static func resolvedOverride(for rawValue: String) -> PlaceCategoryStyleOverride? {
         CategoryStyleCache.shared.override(for: rawValue)
+    }
+
+    /// 解析文本输入为去重后的关键词数组（支持中英文逗号、顿号、空格、换行分隔）
+    static func parseKeywords(_ rawText: String) -> [String] {
+        let separators = CharacterSet(charactersIn: ",，、;；\n\t ")
+        var seen = Set<String>()
+        var result: [String] = []
+        for token in rawText.components(separatedBy: separators) {
+            let cleaned = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            let key = cleaned.lowercased()
+            if seen.insert(key).inserted {
+                result.append(cleaned)
+            }
+        }
+        return result
+    }
+
+    /// 读取某类型的当前生效关键词（用户已自定义则优先，否则返回内置默认关键词）
+    func keywords(for id: String) -> [String] {
+        if let custom = customCategories.first(where: { $0.id == id }) {
+            return custom.customKeywords ?? []
+        }
+        if let ovKeywords = overrides[id]?.customKeywords {
+            return ovKeywords
+        }
+        return Self.defaultMatchKeywords[id] ?? []
+    }
+
+    /// 按商户名关键词自动匹配地点类型：优先匹配用户自定义类型与自定义覆盖关键词，其次内置默认关键词
+    nonisolated static func matchCategoryRawValue(forMerchantName name: String?) -> String? {
+        guard let name, !name.isEmpty else { return nil }
+        let text = name.lowercased()
+        let snap = CategoryStyleCache.shared.snapshot()
+
+        func hit(_ words: [String]) -> Bool {
+            words.contains { !$0.isEmpty && text.contains($0.lowercased()) }
+        }
+
+        // 1. 优先匹配用户自建类型配置的关键词
+        for custom in snap.custom {
+            if let words = custom.customKeywords, !words.isEmpty, hit(words) {
+                return custom.id
+            }
+        }
+
+        // 2. 匹配所有用户覆盖了关键词的非默认内置类型
+        let defaultKeys = defaultMatchOrder
+        for (rawID, ov) in snap.overrides where !defaultKeys.contains(rawID) {
+            if let words = ov.customKeywords, !words.isEmpty, hit(words) {
+                return rawID
+            }
+        }
+
+        // 3. 按优先级匹配内置类型（若用户编辑过则以用户关键词为准，支持清空关闭）
+        for rawID in defaultKeys {
+            let words = snap.overrides[rawID]?.customKeywords ?? defaultMatchKeywords[rawID] ?? []
+            if !words.isEmpty, hit(words) {
+                return rawID
+            }
+        }
+        return nil
     }
 
     /// 获取内置类型的原始默认样式（未叠加用户覆盖）
@@ -522,13 +663,15 @@ final class PlaceCategoryPreferences: ObservableObject {
         title: String,
         symbol: String,
         color: PlaceCategoryColor,
-        pinToMainMenu: Bool = true
+        pinToMainMenu: Bool = true,
+        keywords: [String] = []
     ) -> CustomPlaceCategory {
         let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cat = CustomPlaceCategory(
             title: cleanedTitle.isEmpty ? "自定义类型" : cleanedTitle,
             symbol: symbol.nilIfEmpty ?? "tag.fill",
-            color: color
+            color: color,
+            customKeywords: keywords.isEmpty ? nil : keywords
         )
         customCategories.append(cat)
         persistCustomCategories()
@@ -540,13 +683,16 @@ final class PlaceCategoryPreferences: ObservableObject {
         return cat
     }
 
-    func updateCustomCategory(id: String, title: String, symbol: String, color: PlaceCategoryColor) {
+    func updateCustomCategory(id: String, title: String, symbol: String, color: PlaceCategoryColor, keywords: [String]? = nil) {
         guard let idx = customCategories.firstIndex(where: { $0.id == id }) else { return }
         let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanedTitle.isEmpty else { return }
         customCategories[idx].title = cleanedTitle
         customCategories[idx].symbol = symbol.nilIfEmpty ?? customCategories[idx].symbol
         customCategories[idx].colorRaw = color.rawValue
+        if let keywords {
+            customCategories[idx].customKeywords = keywords.isEmpty ? nil : keywords
+        }
         persistCustomCategories()
     }
 
@@ -588,13 +734,21 @@ final class PlaceCategoryPreferences: ObservableObject {
 
     // MARK: - 写入：内置类型自定义名称 / 图标 / 颜色
 
-    func setOverride(for id: String, title: String, symbol: String, color: PlaceCategoryColor) {
+    func setOverride(for id: String, title: String, symbol: String, color: PlaceCategoryColor, keywords: [String]? = nil) {
         let def = Self.defaultStyle(for: id)
         let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultKW = Self.defaultMatchKeywords[id] ?? []
+        let resolvedKW: [String]?
+        if let keywords {
+            resolvedKW = (keywords == defaultKW) ? nil : keywords
+        } else {
+            resolvedKW = overrides[id]?.customKeywords
+        }
         let ov = PlaceCategoryStyleOverride(
             title: (!cleanedTitle.isEmpty && cleanedTitle != def.title) ? cleanedTitle : nil,
             symbol: (symbol != def.symbol) ? symbol : nil,
-            colorRaw: (color != def.color) ? color.rawValue : nil
+            colorRaw: (color != def.color) ? color.rawValue : nil,
+            customKeywords: resolvedKW
         )
         if ov.isEmpty {
             overrides.removeValue(forKey: id)
@@ -620,7 +774,6 @@ final class PlaceCategoryPreferences: ObservableObject {
         if let data = try? JSONEncoder().encode(customCategories) {
             UserDefaults.standard.set(data, forKey: Self.customStorageKey)
         }
-        objectWillChange.send()
     }
 
     private func persistOverrides() {
@@ -628,14 +781,12 @@ final class PlaceCategoryPreferences: ObservableObject {
         if let data = try? JSONEncoder().encode(overrides) {
             UserDefaults.standard.set(data, forKey: Self.overridesStorageKey)
         }
-        objectWillChange.send()
     }
 
     private func persistSectionOrders() {
         if let data = try? JSONEncoder().encode(sectionOrders) {
             UserDefaults.standard.set(data, forKey: Self.sectionOrderStorageKey)
         }
-        objectWillChange.send()
     }
 
     // MARK: - 本地 SQLite 备份与恢复
@@ -681,5 +832,19 @@ final class PlaceCategoryPreferences: ObservableObject {
             persistSectionOrders()
             setPinned(payload.pinned)
         }
+    }
+
+    /// 彻底重置所有自定义地点类型、样式覆盖、排序与主菜单置顶
+    func resetAll() {
+        customCategories.removeAll()
+        overrides.removeAll()
+        sectionOrders.removeAll()
+        pinned = Self.defaultPinned
+        let ud = UserDefaults.standard
+        ud.removeObject(forKey: Self.customStorageKey)
+        ud.removeObject(forKey: Self.overridesStorageKey)
+        ud.removeObject(forKey: Self.sectionOrderStorageKey)
+        ud.removeObject(forKey: Self.storageKey)
+        syncCache()
     }
 }

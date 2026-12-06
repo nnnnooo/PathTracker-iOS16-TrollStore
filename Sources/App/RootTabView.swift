@@ -9,94 +9,161 @@ enum RootTab: Int, Hashable {
     case stats = 4
 }
 
+@MainActor
+final class RootModalRouter: ObservableObject {
+    static let shared = RootModalRouter()
+
+    enum ModalKind {
+        case settings
+        case stay(Stay, showsDayLink: Bool)
+    }
+
+    struct PresentedModal: Identifiable {
+        let id = UUID()
+        let kind: ModalKind
+    }
+
+    @Published var presented: PresentedModal?
+    var pendingModalAfterDismiss: ModalKind?
+
+    func presentSettings() {
+        if case .settings = presented?.kind { return }
+        if presented != nil {
+            pendingModalAfterDismiss = .settings
+            presented = nil
+        } else {
+            presented = PresentedModal(kind: .settings)
+        }
+    }
+
+    func dismissSettings() {
+        if case .settings = presented?.kind {
+            presented = nil
+        }
+    }
+
+    func presentStay(_ stay: Stay, showsDayLink: Bool = false) {
+        if presented != nil {
+            pendingModalAfterDismiss = .stay(stay, showsDayLink: showsDayLink)
+            presented = nil
+        } else {
+            presented = PresentedModal(kind: .stay(stay, showsDayLink: showsDayLink))
+        }
+    }
+}
+
 struct RootTabView: View {
     @EnvironmentObject private var store: DataStore
+    @ObservedObject private var modalRouter = RootModalRouter.shared
     @State private var selectedTab: RootTab = .today
     @State private var tripsReplayToken = 0
-    @State private var showingSettings = false
-    @State private var activeSheet: ActiveSheet?
 
-    private enum ActiveSheet: Identifiable {
-        case settings
-        case stay(Stay)
-
-        var id: String {
-            switch self {
-            case .settings: return "settings"
-            case .stay(let stay): return "stay-\(stay.id.uuidString)"
+    private var settingsBinding: Binding<Bool> {
+        Binding(
+            get: {
+                if case .settings = modalRouter.presented?.kind { return true }
+                return false
+            },
+            set: { show in
+                if show {
+                    modalRouter.presentSettings()
+                } else {
+                    modalRouter.dismissSettings()
+                }
             }
+        )
+    }
+
+    private func tabDisplayName(_ tab: RootTab) -> String {
+        switch tab {
+        case .today: return "今天"
+        case .world: return "足迹"
+        case .chinaMap: return "省市县"
+        case .trips: return "旅程"
+        case .stats: return "统计"
         }
     }
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            TodayView(showingSettings: $showingSettings)
+            TodayView(showingSettings: settingsBinding, isTabActive: selectedTab == .today)
                 .tabItem {
                     Label("今天", systemImage: "point.topleft.down.curvedto.point.filled.bottomright.up")
                 }
                 .tag(RootTab.today)
 
-            WorldView(showingSettings: $showingSettings, selectedTab: $selectedTab)
+            WorldView(showingSettings: settingsBinding, selectedTab: $selectedTab)
                 .tabItem {
                     Label("足迹", systemImage: "globe.asia.australia.fill")
                 }
                 .tag(RootTab.world)
 
-            ChinaLightUpTabView(showingSettings: $showingSettings)
+            ChinaLightUpTabView(showingSettings: settingsBinding)
                 .tabItem {
                     Label("省市县", systemImage: "map.fill")
                 }
                 .tag(RootTab.chinaMap)
 
-            TripsView(showingSettings: $showingSettings, replayToken: tripsReplayToken)
+            TripsView(showingSettings: settingsBinding, replayToken: tripsReplayToken)
                 .tabItem {
                     Label("旅程", systemImage: "suitcase.fill")
                 }
                 .tag(RootTab.trips)
 
-            StatsView(showingSettings: $showingSettings)
+            StatsView(showingSettings: settingsBinding)
                 .tabItem {
                     Label("统计", systemImage: "chart.bar.xaxis")
                 }
                 .tag(RootTab.stats)
         }
+        .onAppear {
+            #if DEBUG
+            DebugPerfMonitor.shared.setTab(tabDisplayName(selectedTab))
+            #endif
+        }
         .onChange(of: selectedTab) { newTab in
             Haptics.selection()
+            #if DEBUG
+            DebugPerfMonitor.shared.setTab(tabDisplayName(newTab))
+            #endif
             if newTab == .trips {
                 tripsReplayToken &+= 1
-            }
-        }
-        .onChange(of: showingSettings) { show in
-            if show {
-                activeSheet = .settings
-            } else if case .settings = activeSheet {
-                activeSheet = nil
             }
         }
         .onOpenURL { url in
             handleDeepLink(url)
         }
-        .sheet(item: $activeSheet, onDismiss: {
-            showingSettings = false
-        }) { sheet in
-            switch sheet {
+        .sheet(item: $modalRouter.presented, onDismiss: {
+            modalRouter.presented = nil
+            if let pending = modalRouter.pendingModalAfterDismiss {
+                modalRouter.pendingModalAfterDismiss = nil
+                // 延迟到下个 RunLoop 后再弹出，避免 iOS 16 在 UIPresentationController 销毁过渡期内同帧重弹被吞掉或锁死
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+                    if modalRouter.presented == nil {
+                        modalRouter.presented = RootModalRouter.PresentedModal(kind: pending)
+                    }
+                }
+            }
+        }) { item in
+            switch item.kind {
             case .settings:
                 SettingsView()
-            case .stay(let stay):
-                StayDetailSheet(stay: stay)
+            case .stay(let stay, let showsDayLink):
+                StayDetailSheet(stay: stay, showsDayLink: showsDayLink)
             }
         }
     }
 
     private func handleDeepLink(_ url: URL) {
-        guard url.scheme?.lowercased() == "waytrace16",
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard (scheme == "waytrace16" || scheme == "waytrace16test"),
               url.host?.lowercased() == "stay",
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let idString = components.queryItems?.first(where: { $0.name == "id" })?.value,
               let stayID = UUID(uuidString: idString),
               let stay = store.stays.first(where: { $0.id == stayID }) else { return }
         selectedTab = .today
-        showingSettings = false
-        activeSheet = .stay(stay)
+        modalRouter.presentStay(stay)
     }
 }

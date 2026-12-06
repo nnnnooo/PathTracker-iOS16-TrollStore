@@ -264,7 +264,7 @@ private enum BlindBoxPlanner {
 
     static func here(stays: [Stay], now fix: CLLocation?, at date: Date = Date()) -> CLLocation? {
         let recent = date.addingTimeInterval(-3 * 86_400)
-        let latest = stays.first { !$0.isFromPhotos }
+        let latest = stays.first { !$0.isRecalled }
         if let latest, (latest.departure ?? date) > recent { return latest.location }
         if let fix, fix.timestamp > recent { return fix }
         if let photographed = stays.first, (photographed.departure ?? photographed.arrival) > recent { return photographed.location }
@@ -974,7 +974,7 @@ struct BlindBoxView: View {
     private var mood: BlindBox.Mood { BlindBox.Mood(rawValue: moodRaw) ?? .any }
 
     private var startCity: String? {
-        dataStore.stays.first(where: { !$0.isFromPhotos && ($0.city?.isEmpty == false) })?.city
+        dataStore.stays.first(where: { !$0.isRecalled && ($0.city?.isEmpty == false) })?.city
             ?? dataStore.stays.first(where: { $0.city?.isEmpty == false })?.city
     }
 
@@ -1003,6 +1003,7 @@ struct BlindBoxView: View {
         .navigationTitle("旅行盲盒")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarColorScheme(.dark, for: .navigationBar)
+        .toolbar(.visible, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         .environment(\.colorScheme, .dark)
         .onAppear(perform: setUp)
@@ -1425,7 +1426,7 @@ struct BlindBoxView: View {
     private func crossesBorder(_ draw: BlindBox.Draw) -> Bool {
         let there = BlindBox.countries(of: draw.place)
         guard !there.isEmpty else { return false }
-        guard let home = dataStore.stays.first(where: { !$0.isFromPhotos && $0.countryCode != nil })?.countryCode else { return true }
+        guard let home = dataStore.stays.first(where: { !$0.isRecalled && $0.countryCode != nil })?.countryCode else { return true }
         return !there.contains(home)
     }
 

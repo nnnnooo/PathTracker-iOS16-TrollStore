@@ -10,8 +10,20 @@ struct VisaWalletView: View {
     @EnvironmentObject private var store: DataStore
     @ObservedObject private var visaStore = VisaStore.shared
 
-    @State private var editorRequest: VisaEditorRequest?
-    @State private var showScanner = false
+    private enum ActiveSheet: Identifiable {
+        case editor(VisaEditorRequest)
+        case scanner
+
+        var id: String {
+            switch self {
+            case .editor(let req): return "editor-\(req.id.uuidString)"
+            case .scanner: return "scanner"
+            }
+        }
+    }
+
+    @State private var activeSheet: ActiveSheet?
+    @State private var pendingEditorAfterDismiss: VisaEditorRequest?
     @State private var pickingPhoto: PhotosPickerItem?
     @State private var showPhotoPicker = false
     @State private var isReadingPhoto = false
@@ -39,9 +51,9 @@ struct VisaWalletView: View {
 
                     if visaStore.visas.isEmpty {
                         WalletEmptyState(
-                            scan: { showScanner = true },
+                            scan: { activeSheet = .scanner },
                             choosePhoto: { showPhotoPicker = true },
-                            addByHand: { editorRequest = VisaEditorRequest(document: Self.blank(.visa)) }
+                            addByHand: { activeSheet = .editor(VisaEditorRequest(document: Self.blank(.visa))) }
                         )
                     } else if let chosen {
                         cardView(chosen, scrollProxy: scrollProxy)
@@ -50,7 +62,7 @@ struct VisaWalletView: View {
                         VisaDetailCardSection(
                             document: chosen,
                             stays: store.stays,
-                            onEdit: { editorRequest = VisaEditorRequest(document: chosen) },
+                            onEdit: { activeSheet = .editor(VisaEditorRequest(document: chosen)) },
                             onDelete: {
                                 withAnimation(Self.spring) { selectedID = nil }
                                 visaStore.delete(id: chosen.id)
@@ -88,31 +100,35 @@ struct VisaWalletView: View {
             }
         }
         .navigationTitle(chosen.map { $0.kind == .passport ? "护照" : $0.countryName } ?? "签证夹")
+        #if DEBUG
+        .debugPerfTrackPage("签证夹")
+        #endif
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
                 if let chosen {
                     Button("编辑") {
-                        editorRequest = VisaEditorRequest(document: chosen)
+                        activeSheet = .editor(VisaEditorRequest(document: chosen))
                     }
                 } else {
                     Menu {
-                        Button { showScanner = true } label: {
+                        Button { activeSheet = .scanner } label: {
                             Label("扫描签证", systemImage: "viewfinder")
                         }
                         Button { showPhotoPicker = true } label: {
                             Label("从照片中识别", systemImage: "photo.on.rectangle")
                         }
                         Divider()
-                        Button { editorRequest = VisaEditorRequest(document: Self.blank(.visa)) } label: {
+                        Button { activeSheet = .editor(VisaEditorRequest(document: Self.blank(.visa))) } label: {
                             Label("手动添加签证", systemImage: "square.and.pencil")
                         }
-                        Button { editorRequest = VisaEditorRequest(document: Self.blank(.eVisa)) } label: {
+                        Button { activeSheet = .editor(VisaEditorRequest(document: Self.blank(.eVisa))) } label: {
                             Label("手动添加电子签", systemImage: "qrcode")
                         }
                         Button {
-                            editorRequest = VisaEditorRequest(document: visaStore.passport ?? Self.blank(.passport))
+                            activeSheet = .editor(VisaEditorRequest(document: visaStore.passport ?? Self.blank(.passport)))
                         } label: {
                             Label(visaStore.passport == nil ? "添加护照" : "更新护照", systemImage: "person.text.rectangle")
                         }
@@ -123,12 +139,25 @@ struct VisaWalletView: View {
                 }
             }
         }
-        .sheet(item: $editorRequest) { req in
-            VisaEditorSheet(document: req.document, parsedNote: req.parsedNote)
-        }
-        .sheet(isPresented: $showScanner) {
-            VisaScannerSheet { parsed in
-                openEditor(from: parsed)
+        .sheet(item: $activeSheet, onDismiss: {
+            activeSheet = nil
+            if let pending = pendingEditorAfterDismiss {
+                pendingEditorAfterDismiss = nil
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+                    if activeSheet == nil {
+                        activeSheet = .editor(pending)
+                    }
+                }
+            }
+        }) { sheet in
+            switch sheet {
+            case .editor(let req):
+                VisaEditorSheet(document: req.document, parsedNote: req.parsedNote)
+            case .scanner:
+                VisaScannerSheet { parsed in
+                    openEditor(from: parsed, deferAfterDismiss: true)
+                }
             }
         }
         .photosPicker(isPresented: $showPhotoPicker, selection: $pickingPhoto, matching: .images)
@@ -148,10 +177,10 @@ struct VisaWalletView: View {
                 } else {
                     await MainActor.run {
                         let blank = Self.blank(.visa)
-                        editorRequest = VisaEditorRequest(
+                        activeSheet = .editor(VisaEditorRequest(
                             document: blank,
                             parsedNote: VisaParsedNote(verified: false, hasExpiry: false)
-                        )
+                        ))
                     }
                 }
             }
@@ -172,8 +201,7 @@ struct VisaWalletView: View {
         let isSelected = selectedID == document.id
         return VisaCard(document: document, showSheen: isSelected)
             .matchedGeometryEffect(id: document.id, in: cardNamespace)
-            .shadow(color: .black.opacity(0.08), radius: 1.5, y: -1)
-            .shadow(color: .black.opacity(0.14), radius: 14, y: isSelected ? 10 : -2)
+            .shadow(color: .black.opacity(isSelected ? 0.14 : 0.10), radius: isSelected ? 10 : 6, y: isSelected ? 6 : -1)
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .onTapGesture {
                 Haptics.light()
@@ -229,7 +257,7 @@ struct VisaWalletView: View {
         }
     }
 
-    private func openEditor(from parsed: MRZParser.Parsed) {
+    private func openEditor(from parsed: MRZParser.Parsed, deferAfterDismiss: Bool = false) {
         var doc = Self.blank(parsed.isPassport ? .passport : .visa)
         doc.countryCode = parsed.countryCode
         doc.countryName = parsed.countryName
@@ -238,10 +266,16 @@ struct VisaWalletView: View {
         if let exp = parsed.expiryDate { doc.expiryDate = exp }
         if doc.countryCode == "AU" || doc.countryCode == "NZ" { doc.kind = .eVisa }
         if parsed.isPassport, let existing = visaStore.passport { doc.id = existing.id }
-        editorRequest = VisaEditorRequest(
+        let req = VisaEditorRequest(
             document: doc,
             parsedNote: VisaParsedNote(verified: parsed.verified, hasExpiry: parsed.expiryDate != nil)
         )
+        if deferAfterDismiss && activeSheet != nil {
+            pendingEditorAfterDismiss = req
+            activeSheet = nil
+        } else {
+            activeSheet = .editor(req)
+        }
     }
 
     static func blank(_ kind: VisaDocumentKind) -> VisaRecord {
@@ -391,9 +425,9 @@ private struct SchengenQuotaCard: View {
     let visa: VisaRecord
     let stays: [Stay]
     var plain: Bool = false
+    @State private var used: Int = 0
 
     var body: some View {
-        let used = VisaCatalog.schengenUsedDays(stays: stays)
         let limit = min(visa.stayDays ?? 90, 90)
         let remaining = max(0, limit - used)
 
@@ -426,6 +460,13 @@ private struct SchengenQuotaCard: View {
             plain ? Color.clear : Color(.secondarySystemGroupedBackground),
             in: RoundedRectangle(cornerRadius: 24, style: .continuous)
         )
+        .task(id: "\(visa.id.uuidString)|\(stays.count)") {
+            let snap = stays
+            let computed = await Task.detached(priority: .userInitiated) {
+                VisaCatalog.schengenUsedDays(stays: snap)
+            }.value
+            used = computed
+        }
     }
 }
 
@@ -440,6 +481,7 @@ private struct VisaDetailCardSection: View {
     @ObservedObject private var borderOverrides = BorderStampOverrideStore.shared
     @State private var confirmingDelete = false
     @State private var appeared = false
+    @State private var usageStats: (entries: Int, days: Int) = (0, 0)
 
     private var tint: Color {
         document.isExpired ? .red : (document.isExpiringSoon ? .orange : .green)
@@ -496,6 +538,15 @@ private struct VisaDetailCardSection: View {
             withAnimation(.spring(response: 1.0, dampingFraction: 0.85).delay(0.18)) {
                 appeared = true
             }
+        }
+        .task(id: "\(document.id.uuidString)|\(stays.count)|\(borderOverrides.revision)") {
+            guard document.kind != .passport else { return }
+            let doc = document
+            let snap = stays
+            let computed = await Task.detached(priority: .userInitiated) {
+                VisaCatalog.usageStats(for: doc, stays: snap)
+            }.value
+            usageStats = computed
         }
         .confirmationDialog(
             "删除这张\(document.kind == .passport ? "护照" : "签证")？",
@@ -572,7 +623,7 @@ private struct VisaDetailCardSection: View {
     }
 
     private var usageRow: some View {
-        let stats = VisaCatalog.usageStats(for: document, stays: stays)
+        let stats = usageStats
         return HStack(spacing: 14) {
             Image(systemName: "airplane.arrival")
                 .font(.body.weight(.semibold))
@@ -642,10 +693,7 @@ private struct VisaDetailCardSection: View {
     }
 
     private static func zhLongDate(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "yyyy年M月d日"
-        return f.string(from: date)
+        Formatters.string(date, format: "yyyy年M月d日")
     }
 }
 

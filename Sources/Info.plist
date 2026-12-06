@@ -31,6 +31,8 @@
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>UIBackgroundModes</key>
 	<array>
@@ -47,9 +49,11 @@
 	<key>NSCameraUsageDescription</key>
 	<string>用于在本地实时扫描签证页机读码以自动填写签证信息，画面与照片不会保存或上传。</string>
 	<key>NSHealthShareUsageDescription</key>
-	<string>用于读取每日步数，并在时间线与统计中展示你的步行记录，数据仅保存在本机。</string>
+	<string>用于读取每日步数和体能训练路线，在时间线与统计中展示你的步行记录和历史运动轨迹，数据仅保存在本机。</string>
 	<key>NSCalendarsUsageDescription</key>
 	<string>用于将你的地点到访记录导出并同步到系统日历中。</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

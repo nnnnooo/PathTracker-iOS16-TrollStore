@@ -203,29 +203,72 @@ final class MustSeeUserStore: ObservableObject {
         )
     }
 
-    func restoreFromBackup(_ snapshot: BackupSnapshot) {
-        wishIDs = Set(snapshot.wishIDs)
-        manualVisits = snapshot.manualVisits.mapValues { Date(timeIntervalSince1970: $0) }
-        excludedAutoIDs = Set(snapshot.excludedAutoIDs)
-
-        UserDefaults.standard.set(Array(wishIDs), forKey: Keys.wish)
-        UserDefaults.standard.set(snapshot.manualVisits, forKey: Keys.manual)
-        UserDefaults.standard.set(Array(excludedAutoIDs), forKey: Keys.excluded)
-
-        if let covers = snapshot.customCovers {
-            let fm = FileManager.default
-            for oldID in customCoverIDs where covers[oldID] == nil {
-                try? fm.removeItem(at: coverURL(for: oldID))
+    func restoreFromBackup(_ snapshot: BackupSnapshot, merge: Bool = false) {
+        if merge {
+            wishIDs.formUnion(snapshot.wishIDs)
+            for (placeID, ts) in snapshot.manualVisits where manualVisits[placeID] == nil {
+                manualVisits[placeID] = Date(timeIntervalSince1970: ts)
             }
-            coverCache.removeAll()
-            var restoredIDs = Set<String>()
-            for (placeID, data) in covers {
-                try? data.write(to: coverURL(for: placeID), options: .atomic)
-                restoredIDs.insert(placeID)
+            excludedAutoIDs.formUnion(snapshot.excludedAutoIDs)
+
+            UserDefaults.standard.set(Array(wishIDs), forKey: Keys.wish)
+            UserDefaults.standard.set(manualVisits.mapValues(\.timeIntervalSince1970), forKey: Keys.manual)
+            UserDefaults.standard.set(Array(excludedAutoIDs), forKey: Keys.excluded)
+
+            if let covers = snapshot.customCovers {
+                var addedCover = false
+                for (placeID, data) in covers where !customCoverIDs.contains(placeID) {
+                    try? data.write(to: coverURL(for: placeID), options: .atomic)
+                    customCoverIDs.insert(placeID)
+                    addedCover = true
+                }
+                if addedCover {
+                    coverCache.removeAll()
+                    coverRevision &+= 1
+                }
             }
-            customCoverIDs = restoredIDs
-            coverRevision &+= 1
+        } else {
+            wishIDs = Set(snapshot.wishIDs)
+            manualVisits = snapshot.manualVisits.mapValues { Date(timeIntervalSince1970: $0) }
+            excludedAutoIDs = Set(snapshot.excludedAutoIDs)
+
+            UserDefaults.standard.set(Array(wishIDs), forKey: Keys.wish)
+            UserDefaults.standard.set(snapshot.manualVisits, forKey: Keys.manual)
+            UserDefaults.standard.set(Array(excludedAutoIDs), forKey: Keys.excluded)
+
+            if let covers = snapshot.customCovers {
+                let fm = FileManager.default
+                for oldID in customCoverIDs where covers[oldID] == nil {
+                    try? fm.removeItem(at: coverURL(for: oldID))
+                }
+                coverCache.removeAll()
+                var restoredIDs = Set<String>()
+                for (placeID, data) in covers {
+                    try? data.write(to: coverURL(for: placeID), options: .atomic)
+                    restoredIDs.insert(placeID)
+                }
+                customCoverIDs = restoredIDs
+                coverRevision &+= 1
+            }
         }
+        revision &+= 1
+    }
+
+    /// 彻底清空此生必去的心愿、手动打卡、排除记录与自定义封面
+    func clearAll() {
+        wishIDs.removeAll()
+        manualVisits.removeAll()
+        excludedAutoIDs.removeAll()
+        UserDefaults.standard.removeObject(forKey: Keys.wish)
+        UserDefaults.standard.removeObject(forKey: Keys.manual)
+        UserDefaults.standard.removeObject(forKey: Keys.excluded)
+        let fm = FileManager.default
+        for id in customCoverIDs {
+            try? fm.removeItem(at: coverURL(for: id))
+        }
+        coverCache.removeAll()
+        customCoverIDs.removeAll()
+        coverRevision &+= 1
         revision &+= 1
     }
 }

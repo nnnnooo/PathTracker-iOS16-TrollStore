@@ -266,7 +266,7 @@ struct CountryDetailView: View {
                                                 DayDetailPage(date: stay.arrival)
                                             } label: {
                                                 VStack(alignment: .leading, spacing: 6) {
-                                                    PlaceIcon(category: stay.category, isLandmark: true, size: 30)
+                                                    PlaceIcon(category: stay.category, categoryRaw: stay.categoryRaw, isLandmark: true, size: 30)
                                                     Text(stay.displayName)
                                                         .font(.subheadline.weight(.semibold))
                                                         .foregroundColor(.primary)
@@ -307,6 +307,10 @@ struct CountryDetailView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle("\(CountryText.flag(for: countryCode)) \(countryName)")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        #if DEBUG
+        .debugPerfTrackPage("国家:\(countryName)")
+        #endif
         .task(id: "\(countryCode)-\(store.stays.count)") {
             let staysSnap = store.stays
             let code = countryCode
@@ -377,11 +381,11 @@ struct CountryDetailView: View {
                                         .rotationEffect(.degrees(stamp.tilt * 0.5))
                                     Text(CityStampStyle.displayName(stamp))
                                         .font(.footnote.weight(.semibold))
-                                        .foregroundColor(Color(red: 0.25, green: 0.22, blue: 0.2))
+                                        .foregroundColor(StampPaperView.adaptiveInk)
                                         .lineLimit(1)
                                     Text("\(d) 天")
                                         .font(.caption2.monospacedDigit())
-                                        .foregroundColor(Color(red: 0.45, green: 0.42, blue: 0.38))
+                                        .foregroundColor(StampPaperView.adaptiveSecondaryInk)
                                         .lineLimit(1)
                                 }
                                 .frame(maxWidth: .infinity)
@@ -411,10 +415,10 @@ struct CountryDetailView: View {
                                     Image(systemName: "chevron.down")
                                         .font(.caption2.weight(.bold))
                                 }
-                                .foregroundColor(Color(red: 0.35, green: 0.30, blue: 0.24))
+                                .foregroundColor(StampPaperView.adaptiveInk)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 8)
-                                .background(Color.black.opacity(0.06), in: Capsule())
+                                .background(Color.primary.opacity(0.08), in: Capsule())
                             }
                             .buttonStyle(.plain)
                         }
@@ -427,10 +431,10 @@ struct CountryDetailView: View {
                             } label: {
                                 Text("收起")
                                     .font(.footnote.weight(.semibold))
-                                    .foregroundColor(Color(red: 0.35, green: 0.30, blue: 0.24))
+                                    .foregroundColor(StampPaperView.adaptiveInk)
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 8)
-                                    .background(Color.black.opacity(0.06), in: Capsule())
+                                    .background(Color.primary.opacity(0.08), in: Capsule())
                             }
                             .buttonStyle(.plain)
                         }
@@ -445,10 +449,7 @@ struct CountryDetailView: View {
     }
 
     private static func zhDate(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "yyyy年M月d日"
-        return f.string(from: date)
+        Formatters.string(date, format: "yyyy年M月d日")
     }
 }
 
@@ -514,6 +515,10 @@ struct ProvinceDetailView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle(province.name)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        #if DEBUG
+        .debugPerfTrackPage("省份:\(province.name)")
+        #endif
         .task(id: "\(province.id)-\(store.stays.count)") {
             let staysSnap = store.stays
             let targetID = province.id
@@ -550,10 +555,7 @@ struct ProvinceDetailView: View {
     }
 
     private static func zhDate(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "yyyy年M月d日"
-        return f.string(from: date)
+        Formatters.string(date, format: "yyyy年M月d日")
     }
 }
 
@@ -616,6 +618,10 @@ struct CityAllVisitsView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle(city)
         .navigationBarTitleDisplayMode(.large)
+        .toolbar(.visible, for: .navigationBar)
+        #if DEBUG
+        .debugPerfTrackPage("城市:\(city)")
+        #endif
         .task(id: "\(city)-\(store.stays.count)") {
             let passed = initialStays
             let allStays = store.stays
@@ -638,10 +644,7 @@ struct CityAllVisitsView: View {
     }
 
     private static func zhDate(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "yyyy年M月d日"
-        return f.string(from: date)
+        Formatters.string(date, format: "yyyy年M月d日")
     }
 }
 
@@ -937,6 +940,10 @@ struct CityStintView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle(stint.city)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        #if DEBUG
+        .debugPerfTrackPage("到访:\(stint.city)")
+        #endif
         .task(id: stint.id) {
             let all = store.stays
             let s = stint
@@ -1045,6 +1052,7 @@ struct DayDetailPage: View {
     @EnvironmentObject private var store: DataStore
     @AppStorage("wt16.timeline.newestFirst") private var newestFirst = true
     @State private var showFullMap = false
+    @State private var startsFullScreenReplay = false
     @State private var selectedStay: Stay?
     @State private var gpxShareItem: GPXShareItem?
     @State private var showNoTrackAlert = false
@@ -1105,7 +1113,8 @@ struct DayDetailPage: View {
     }
 
     private var entries: [Entry] {
-        let sorted = (dayStays.map(Entry.stay) + dayChunks.map { Entry.move([$0]) }).sorted(by: Self.isEarlier)
+        let visibleChunks = dayChunks.filter { $0.mode == .flying || $0.distance >= 15 }
+        let sorted = (dayStays.map(Entry.stay) + visibleChunks.map { Entry.move([$0]) }).sorted(by: Self.isEarlier)
         var merged: [Entry] = []
         for entry in sorted {
             if case .move(let chunks) = entry,
@@ -1125,22 +1134,43 @@ struct DayDetailPage: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Button { showFullMap = true } label: {
-                    ZStack(alignment: .bottomLeading) {
-                        DayRouteMapView(chunks: dayChunks, pendingPoints: [], stays: dayStays, currentLocation: nil)
-                            .allowsHitTesting(false)
-                        Label("查看地图", systemImage: "arrow.up.left.and.arrow.down.right")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundColor(.primary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .padding(12)
+                ZStack(alignment: .bottomLeading) {
+                    DayRouteMapView(chunks: dayChunks, pendingPoints: [], stays: dayStays, currentLocation: nil)
+                        .allowsHitTesting(false)
+                    HStack(spacing: 8) {
+                        Button {
+                            startsFullScreenReplay = false
+                            showFullMap = true
+                        } label: {
+                            Label("查看地图", systemImage: "arrow.up.left.and.arrow.down.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundColor(.primary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        if !dayChunks.isEmpty {
+                            Button {
+                                Haptics.selection()
+                                startsFullScreenReplay = true
+                                showFullMap = true
+                            } label: {
+                                Label("回放", systemImage: "play.fill")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .frame(height: 250)
-                    .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                    .padding(12)
                 }
-                .buttonStyle(PressableStyle())
+                .frame(height: 250)
+                .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
 
                 HStack(spacing: 0) {
                     dayMetric(value: Formatters.distance(dayDistance), label: "移动", symbol: "point.topleft.down.curvedto.point.bottomright.up", tint: .blue)
@@ -1170,9 +1200,10 @@ struct DayDetailPage: View {
                     ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
                         switch entry {
                         case .stay(let stay):
-                            DayDetailStayRow(stay: stay, day: date, dayStays: dayStays, isFirst: idx == 0, isLast: idx == entries.count - 1)
+                            let nextIsMove = idx + 1 < entries.count && entries[idx + 1].isMove
+                            DayDetailStayRow(stay: stay, day: date, dayStays: dayStays, isFirst: idx == 0, isLast: idx == entries.count - 1, nextIsMove: nextIsMove)
                                 .contentShape(Rectangle())
-                                .onTapGesture { selectedStay = stay }
+                                .onTapGesture { RootModalRouter.shared.presentStay(stay) }
                         case .move(let chunks):
                             let prevIsMove = idx > 0 && entries[idx - 1].isMove
                             let nextIsMove = idx + 1 < entries.count && entries[idx + 1].isMove
@@ -1201,6 +1232,7 @@ struct DayDetailPage: View {
         }
         .background(Color(.systemGroupedBackground))
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 0) {
@@ -1209,9 +1241,7 @@ struct DayDetailPage: View {
                 }
             }
         }
-        .sheet(item: $selectedStay) { stay in
-            StayDetailSheet(stay: stay)
-        }
+
         .fullScreenCover(isPresented: $showFullMap) {
             FullScreenDayMapView(
                 date: date,
@@ -1219,7 +1249,11 @@ struct DayDetailPage: View {
                 stays: dayStays,
                 pendingPoints: [],
                 currentLocation: nil,
-                onClose: { showFullMap = false }
+                startsReplay: startsFullScreenReplay,
+                onClose: {
+                    startsFullScreenReplay = false
+                    showFullMap = false
+                }
             )
             .environmentObject(store)
         }
@@ -1266,6 +1300,7 @@ private struct DayDetailStayRow: View {
     let dayStays: [Stay]
     let isFirst: Bool
     let isLast: Bool
+    var nextIsMove: Bool = false
 
     @State private var photos: [PhotoPreviewItem] = []
 
@@ -1319,7 +1354,7 @@ private struct DayDetailStayRow: View {
                     .padding(.top, isFirst ? 22 : 0)
                     .padding(.bottom, isLast ? 22 : 0)
 
-                PlaceIcon(category: stay.category, isLandmark: stay.isLandmark, size: 26)
+                PlaceIcon(category: stay.category, categoryRaw: stay.categoryRaw, isLandmark: stay.isLandmark, size: 26)
                     .padding(3)
                     .background(Circle().fill(Color(.systemGroupedBackground)))
                     .overlay(alignment: .bottomTrailing) {
@@ -1342,7 +1377,7 @@ private struct DayDetailStayRow: View {
                     Text(stay.displayName)
                         .font(.headline)
                         .lineLimit(2)
-                    Text([stay.city, Formatters.duration(stay.duration)].compactMap { $0 }.joined(separator: " · "))
+                    Text([stay.cityDistrictText ?? stay.city, Formatters.duration(stay.duration)].compactMap { $0 }.joined(separator: " · "))
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                 }
@@ -1367,7 +1402,7 @@ private struct DayDetailStayRow: View {
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .padding(.bottom, 10)
+            .padding(.bottom, nextIsMove ? 0 : 10)
         }
         .task(id: stay.id) {
             photos = await StintPhotoFetcher.shared.stayPhotoItems(for: stay, among: dayStays)
@@ -1590,6 +1625,14 @@ private struct CityGlowMKMapView: UIViewRepresentable {
         return map
     }
 
+    static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
+        map.removeOverlays(map.overlays)
+        map.removeAnnotations(map.annotations)
+        map.delegate = nil
+        coordinator.allAnnotations = []
+        coordinator.clearCache()
+    }
+
     func updateUIView(_ map: MKMapView, context: Context) {
         let isDark = (colorScheme == .dark)
         if context.coordinator.isDark != isDark {
@@ -1679,6 +1722,10 @@ private struct CityGlowMKMapView: UIViewRepresentable {
         var isDark = false
         var allAnnotations: [CityGlowAnnotation] = []
         private var dotCache: [Int: UIImage] = [:]
+
+        func clearCache() {
+            dotCache.removeAll()
+        }
 
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
             refreshDynamicLabels(in: mapView, animated: true)
@@ -1836,16 +1883,23 @@ actor StintPhotoFetcher {
     static let locatedOnlyKey = "wt16.photos.locatedOnly"
     static var locatedOnly: Bool { UserDefaults.standard.bool(forKey: locatedOnlyKey) }
 
-    /// A photo with GPS belongs to a stay only when within 2 km of the stay.
-    static let placeRadius: CLLocationDistance = 2_000
+    /// A photo with GPS belongs to a stay only when within 500 m of the stay (prevents 1+ km photos from bleeding in).
+    static let placeRadius: CLLocationDistance = 500
+
+    static func hasValidLocation(_ location: CLLocation?) -> Bool {
+        guard let location else { return false }
+        let c = location.coordinate
+        return CLLocationCoordinate2DIsValid(c) && (c.latitude != 0 || c.longitude != 0)
+    }
 
     static func belongs(photoAt location: CLLocation?, to place: CLLocation, locatedOnly: Bool) -> Bool {
-        guard let location else { return !locatedOnly }
+        guard hasValidLocation(location), let location else { return !locatedOnly }
         return location.distance(from: place) <= placeRadius
     }
 
     private var stintCache: [String: (item: PhotoPreviewItem?, count: Int)] = [:]
-    private var stayCache: [UUID: [PhotoPreviewItem]] = [:]
+    private var stayCache: [String: [PhotoPreviewItem]] = [:]
+    private var moveCache: [String: [PhotoPreviewItem]] = [:]
     private var dayThumbCache: [String: PhotoPreviewItem] = [:]
     private var firstThumbCache: [String: UIImage?] = [:]
     private var placeThumbCache: [String: PhotoPreviewItem?] = [:]
@@ -1854,9 +1908,11 @@ actor StintPhotoFetcher {
     func invalidateCaches() {
         stintCache.removeAll()
         stayCache.removeAll()
+        moveCache.removeAll()
         dayThumbCache.removeAll()
         firstThumbCache.removeAll()
         placeThumbCache.removeAll()
+        heroImageCache.removeAll()
     }
 
     /// Fetches a crisp high-resolution image (downloading from iCloud if needed) for full-bleed hero banners.
@@ -1868,7 +1924,7 @@ actor StintPhotoFetcher {
         guard let asset = fetched.firstObject else { return nil }
         let img = await requestHighRes(asset: asset, size: maxSize)
         if let img {
-            if heroImageCache.count > 40 { heroImageCache.removeAll() }
+            if heroImageCache.count > 12 { heroImageCache.removeAll() }
             heroImageCache[assetID] = img
         }
         return img
@@ -1902,18 +1958,22 @@ actor StintPhotoFetcher {
 
         let center = place.location
         let maxDistance = max(place.radius * 1000.0, 2_000.0)
+        let requireLocation = Self.locatedOnly
         var gpsMatched: [PHAsset] = []
         var untaggedNearTime: [PHAsset] = []
 
         for i in 0..<assets.count {
             let asset = assets.object(at: i)
+            guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
             if place.countryCode != nil {
-                gpsMatched.append(asset)
-            } else if let loc = asset.location {
+                if !requireLocation || Self.hasValidLocation(asset.location) {
+                    gpsMatched.append(asset)
+                }
+            } else if Self.hasValidLocation(asset.location), let loc = asset.location {
                 if loc.distance(from: center) <= maxDistance {
                     gpsMatched.append(asset)
                 }
-            } else if let created = asset.creationDate, abs(created.timeIntervalSince(date)) <= 1_200 {
+            } else if !requireLocation, let created = asset.creationDate, abs(created.timeIntervalSince(date)) <= 1_200 {
                 untaggedNearTime.append(asset)
             }
         }
@@ -1961,7 +2021,7 @@ actor StintPhotoFetcher {
         for i in 0..<assets.count {
             let asset = assets.object(at: i)
             guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
-            if !requireLocation || asset.location != nil {
+            if !requireLocation || Self.hasValidLocation(asset.location) {
                 candidates.append(asset)
             }
         }
@@ -2015,7 +2075,8 @@ actor StintPhotoFetcher {
             let asset = assets.object(at: i)
             guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
             let dt = abs((asset.creationDate ?? date).timeIntervalSince(date))
-            if let loc = asset.location {
+            // [第一轮修复] 统一使用 hasValidLocation 排除 (0, 0) 空 EXIF 坐标壁纸
+            if Self.hasValidLocation(asset.location), let loc = asset.location {
                 let dist = loc.distance(from: target)
                 if dist <= maxDistanceMeters {
                     if let cur = bestGPS {
@@ -2071,7 +2132,8 @@ actor StintPhotoFetcher {
             let asset = assets.object(at: i)
             guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
             let fitsLocation: Bool
-            if let loc = asset.location {
+            // [第一轮修复] 严格校验有效非零坐标，防止带 (0, 0) 坐标的网络图片混入城市到访记录
+            if Self.hasValidLocation(asset.location), let loc = asset.location {
                 // 兼容新疆/内蒙古等地级市大跨度（如阿克苏地区常超 200km）
                 fitsLocation = loc.distance(from: stintCenter) <= 250_000
             } else {
@@ -2133,15 +2195,16 @@ actor StintPhotoFetcher {
     /// Assigns each photo exclusively to the single closest CityStint (GPS distance first, then time) so adjacent cities never show duplicate photos.
     private static func bestMatchingStintID(for asset: PHAsset, among stints: [CityStint], locatedOnly: Bool) -> String? {
         guard let created = asset.creationDate else { return nil }
+        let hasLoc = hasValidLocation(asset.location)
         let candidates = stints.filter { s in
             guard stintTimeDistance(from: created, to: s) <= 900 else { return false }
-            if let loc = asset.location {
+            if hasLoc, let loc = asset.location {
                 return loc.distance(from: CLLocation(latitude: s.latitude, longitude: s.longitude)) <= 50_000
             }
             return !locatedOnly
         }
         guard !candidates.isEmpty else { return nil }
-        if let loc = asset.location {
+        if hasLoc, let loc = asset.location {
             return candidates.min { a, b in
                 let da = loc.distance(from: CLLocation(latitude: a.latitude, longitude: a.longitude))
                 let db = loc.distance(from: CLLocation(latitude: b.latitude, longitude: b.longitude))
@@ -2166,13 +2229,15 @@ actor StintPhotoFetcher {
     }
 
     func stayPhotoItems(for stay: Stay, among dayStays: [Stay] = []) async -> [PhotoPreviewItem] {
-        if dayStays.isEmpty, let cached = stayCache[stay.id] { return cached }
+        let cacheKey = "\(stay.id.uuidString)|\(Int(stay.arrival.timeIntervalSince1970))|\(Int((stay.departure ?? stay.arrival).timeIntervalSince1970))|\(dayStays.count)"
+        if let cached = stayCache[cacheKey] { return cached }
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized || status == .limited else { return [] }
 
-        let start = stay.arrival.addingTimeInterval(-300)
+        let pad: TimeInterval = 120
+        let start = stay.arrival.addingTimeInterval(-pad)
         let rawEnd = Self.effectiveEnd(of: stay)
-        let end = rawEnd.addingTimeInterval(300)
+        let end = rawEnd.addingTimeInterval(pad)
         let options = PHFetchOptions()
         options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate <= %@", start as NSDate, end as NSDate)
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
@@ -2197,7 +2262,7 @@ actor StintPhotoFetcher {
             }
         }
         if stayCache.count > 160 { stayCache.removeAll() }
-        stayCache[stay.id] = items
+        stayCache[cacheKey] = items
         return items
     }
 
@@ -2217,7 +2282,7 @@ actor StintPhotoFetcher {
     private static func bestMatchingStayID(for asset: PHAsset, among stays: [Stay], locatedOnly: Bool) -> UUID? {
         guard let created = asset.creationDate else { return nil }
         let candidates = stays.filter { s in
-            timeDistance(from: created, to: s) <= 300
+            timeDistance(from: created, to: s) <= 120
                 && belongs(photoAt: asset.location, to: s.location, locatedOnly: locatedOnly)
         }
         guard !candidates.isEmpty else { return nil }
@@ -2238,6 +2303,83 @@ actor StintPhotoFetcher {
             if abs(ta - tb) > 1 { return ta < tb }
             return a.arrival < b.arrival
         }?.id
+    }
+
+    struct MoveSpan: Sendable, Hashable {
+        let id: String
+        let start: Date
+        let end: Date
+        let distance: Double
+    }
+
+    /// 当多段移动行程在起止边界重合或时间重叠时，把每张照片唯一归属给最匹配的一段（优先严格落入区间内、其次距离更长），避免同一张照片在相邻行程重复出现
+    private static func bestMatchingMoveID(for created: Date, among moves: [MoveSpan]) -> String? {
+        let candidates = moves.filter { created >= $0.start && created <= $0.end }
+        guard !candidates.isEmpty else { return nil }
+        return candidates.min { a, b in
+            let aStrict = created > a.start && created < a.end
+            let bStrict = created > b.start && created < b.end
+            if aStrict != bStrict { return aStrict }
+            if abs(a.distance - b.distance) > 10 { return a.distance > b.distance }
+            let aDur = a.end.timeIntervalSince(a.start)
+            let bDur = b.end.timeIntervalSince(b.start)
+            if abs(aDur - bDur) > 1 { return aDur > bDur }
+            if a.start != b.start { return a.start < b.start }
+            return a.id < b.id
+        }?.id
+    }
+
+    /// 获取某段移动行程（乘车/步行/骑行）途中拍摄的沿途照片，自动排除已归属到当天停留点或其他移动段的照片避免重复显示
+    func movePhotoItems(
+        from start: Date,
+        to end: Date,
+        title: String,
+        excluding dayStays: [Stay],
+        moveID: String? = nil,
+        among peerMoves: [MoveSpan] = []
+    ) async -> [PhotoPreviewItem] {
+        let key = "\(moveID ?? "")-\(Int(start.timeIntervalSince1970))-\(Int(end.timeIntervalSince1970))-\(dayStays.count)-\(peerMoves.count)"
+        if let cached = moveCache[key] { return cached }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return [] }
+        guard end > start else { return [] }
+
+        let options = PHFetchOptions()
+        options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate <= %@", start as NSDate, end as NSDate)
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+        options.fetchLimit = 40
+
+        let assets = PHAsset.fetchAssets(with: .image, options: options)
+        let requireLocation = Self.locatedOnly
+        let peers = peerMoves.count > 1 ? peerMoves : []
+        var items: [PhotoPreviewItem] = []
+        let cap = "\(title) · 沿途照片"
+        for i in 0..<assets.count {
+            let asset = assets.object(at: i)
+            guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
+            // [第一轮修复] 开启「只显示带定位照片」时同步过滤 (0, 0) 等无效坐标图片
+            if requireLocation && !Self.hasValidLocation(asset.location) { continue }
+            // 如果这张照片已经归属到当天某个停留点，不再在移动段里重复显示
+            if let created = asset.creationDate {
+                let ownedByStay = dayStays.contains { stay in
+                    Self.timeDistance(from: created, to: stay) <= 180
+                        && Self.belongs(photoAt: asset.location, to: stay.location, locatedOnly: requireLocation)
+                }
+                if ownedByStay { continue }
+                if let moveID, !peers.isEmpty,
+                   let bestID = Self.bestMatchingMoveID(for: created, among: peers),
+                   bestID != moveID {
+                    continue
+                }
+            }
+            if let img = await requestThumb(asset: asset, size: CGSize(width: 200, height: 200)) {
+                items.append(PhotoPreviewItem(id: asset.localIdentifier, assetID: asset.localIdentifier, thumbnail: img, caption: cap))
+                if items.count >= 24 { break }
+            }
+        }
+        if moveCache.count > 160 { moveCache.removeAll() }
+        moveCache[key] = items
+        return items
     }
 
     func stayPhotos(for stay: Stay) async -> [UIImage] {
@@ -2293,9 +2435,12 @@ actor StintPhotoFetcher {
             req.resizeMode = .fast
             req.isNetworkAccessAllowed = true
             let flag = OnceResumeFlag()
+            // [第二轮修复] 处理 PhotoKit 请求取消或 iCloud 下载报错时的回调，防止 Continuation 永不 resume 导致并发任务泄漏
             PHImageManager.default().requestImage(for: asset, targetSize: size, contentMode: .aspectFill, options: req) { img, info in
                 let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                if !isDegraded, flag.claim() {
+                let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                let hasError = info?[PHImageErrorKey] != nil
+                if (!isDegraded || isCancelled || hasError), flag.claim() {
                     cont.resume(returning: img)
                 }
             }

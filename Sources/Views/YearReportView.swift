@@ -227,7 +227,7 @@ struct YearReportView: View {
                 privacyZones: privacyZones
             )
 
-            let ground = yearChunks.filter { $0.mode != .flying }
+            let ground = yearChunks.filter { $0.mode != .flying && $0.hasTrack }
             let homeChunks = Self.homeArea(ground)
             let routes = homeChunks.map {
                 RouteLine(coordinates: $0.points.simplified(tolerance: 40).map { $0.coordinate.onMap }, color: $0.mode.color)
@@ -379,17 +379,18 @@ struct YearReportView: View {
     }
 
     private nonisolated static func homeArea(_ chunks: [TrackChunk]) -> [TrackChunk] {
-        guard chunks.count > 2 else { return chunks }
-        let lats = chunks.map { ($0.minLatitude + $0.maxLatitude) / 2 }.sorted()
-        let lons = chunks.map { ($0.minLongitude + $0.maxLongitude) / 2 }.sorted()
+        let tracked = chunks.filter(\.hasTrack)
+        guard tracked.count > 2 else { return tracked }
+        let lats = tracked.map { ($0.minLatitude + $0.maxLatitude) / 2 }.sorted()
+        let lons = tracked.map { ($0.minLongitude + $0.maxLongitude) / 2 }.sorted()
         let center = CLLocation(latitude: lats[lats.count / 2], longitude: lons[lons.count / 2])
-        let near = chunks.filter {
+        let near = tracked.filter {
             CLLocation(
                 latitude: ($0.minLatitude + $0.maxLatitude) / 2,
                 longitude: ($0.minLongitude + $0.maxLongitude) / 2
             ).distance(from: center) < 40_000
         }
-        return near.isEmpty ? chunks : near
+        return near.isEmpty ? tracked : near
     }
 
     @MainActor
@@ -1529,17 +1530,11 @@ private struct YearLongestDayPage: View {
     }
 
     private func zhMonthDayWeekday(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M月d日EEEE"
-        return f.string(from: date)
+        Formatters.string(date, format: "M月d日EEEE")
     }
 
     private func zhMonth(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M月"
-        return f.string(from: date)
+        Formatters.string(date, format: "M月")
     }
 
     private func formatKm(_ meters: Double) -> String {
@@ -1709,10 +1704,7 @@ private struct YearFavoritePage: View {
         }
 
         private func zhFullDate(_ d: Date) -> String {
-            let f = DateFormatter()
-            f.locale = Locale(identifier: "zh_CN")
-            f.dateFormat = "yyyy年M月d日"
-            return f.string(from: d)
+            Formatters.string(d, format: "yyyy年M月d日")
         }
     }
 }
@@ -1805,10 +1797,7 @@ private struct YearPolaroidTile: View {
     }
 
     private func zhMonthDay(_ d: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M月d日"
-        return f.string(from: d)
+        return Formatters.string(d, format: "M月d日")
     }
 }
 
@@ -1962,6 +1951,14 @@ private enum YearAssetLoader {
     private final class OnceFlag: @unchecked Sendable {
         private let lock = NSLock()
         private var done = false
+        private var reqID: PHImageRequestID = PHInvalidImageRequestID
+        func setRequestID(_ id: PHImageRequestID) {
+            lock.lock(); reqID = id; lock.unlock()
+        }
+        func cancelRequest() {
+            lock.lock(); let id = reqID; lock.unlock()
+            if id != PHInvalidImageRequestID { PHImageManager.default().cancelImageRequest(id) }
+        }
         func claim() -> Bool {
             lock.lock()
             defer { lock.unlock() }
@@ -1972,25 +1969,30 @@ private enum YearAssetLoader {
     }
 
     static func image(for asset: PHAsset, targetSize: CGSize) async -> UIImage? {
-        await withCheckedContinuation { cont in
-            let req = PHImageRequestOptions()
-            req.deliveryMode = .highQualityFormat
-            req.resizeMode = .fast
-            req.isNetworkAccessAllowed = true
-            let flag = OnceFlag()
-            PHImageManager.default().requestImage(
-                for: asset,
-                targetSize: targetSize,
-                contentMode: .aspectFill,
-                options: req
-            ) { img, info in
-                let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                let cancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
-                let hasError = info?[PHImageErrorKey] != nil
-                if (!isDegraded || cancelled || hasError), flag.claim() {
-                    cont.resume(returning: img)
+        let flag = OnceFlag()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                let req = PHImageRequestOptions()
+                req.deliveryMode = .highQualityFormat
+                req.resizeMode = .fast
+                req.isNetworkAccessAllowed = true
+                let id = PHImageManager.default().requestImage(
+                    for: asset,
+                    targetSize: targetSize,
+                    contentMode: .aspectFill,
+                    options: req
+                ) { img, info in
+                    let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                    let cancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                    let hasError = info?[PHImageErrorKey] != nil
+                    if (!isDegraded || cancelled || hasError), flag.claim() {
+                        cont.resume(returning: img)
+                    }
                 }
+                flag.setRequestID(id)
             }
+        } onCancel: {
+            flag.cancelRequest()
         }
     }
 }

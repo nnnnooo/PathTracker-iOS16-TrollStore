@@ -14,6 +14,7 @@ struct CalendarExportPreviewPayload: Identifiable {
 struct CalendarExportView: View {
     @EnvironmentObject private var store: DataStore
     @ObservedObject private var service = CalendarExportService.shared
+    @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
 
     private enum SheetRoute: Identifiable {
         case preview([Stay])
@@ -38,25 +39,22 @@ struct CalendarExportView: View {
 
     private struct CategoryChoice {
         let raw: String
-        let title: String
-        var color: Color {
-            let category = PlaceCategory(rawValue: raw)
-            return category == .other ? .gray : category.tint
-        }
+        var title: String { PlaceCategory.displayTitle(forRawValue: raw) }
+        var color: Color { PlaceCategory.displayTint(forRawValue: raw) }
         var symbol: String { PlaceCategory.displaySymbol(forRawValue: raw) }
     }
 
     private static let categoryChoices: [CategoryChoice] = [
-        CategoryChoice(raw: "home", title: "家"),
-        CategoryChoice(raw: "work", title: "公司"),
-        CategoryChoice(raw: "school", title: "学校"),
-        CategoryChoice(raw: "restaurant", title: "餐厅"),
-        CategoryChoice(raw: "cafe", title: "咖啡厅"),
-        CategoryChoice(raw: "mall", title: "商场"),
-        CategoryChoice(raw: "hotel", title: "酒店"),
-        CategoryChoice(raw: "sight", title: "景点"),
-        CategoryChoice(raw: "supermarket", title: "超市便利店"),
-        CategoryChoice(raw: "hair_salon", title: "理发店"),
+        CategoryChoice(raw: "home"),
+        CategoryChoice(raw: "work"),
+        CategoryChoice(raw: "school"),
+        CategoryChoice(raw: "restaurant"),
+        CategoryChoice(raw: "cafe"),
+        CategoryChoice(raw: "mall"),
+        CategoryChoice(raw: "hotel"),
+        CategoryChoice(raw: "sight"),
+        CategoryChoice(raw: "supermarket"),
+        CategoryChoice(raw: "hair_salon"),
     ]
 
     private var unsyncedCount: Int {
@@ -271,6 +269,13 @@ struct CalendarExportView: View {
                 Label("包括未标记的到访记录", systemImage: "questionmark.circle")
             }
 
+            Toggle(isOn: Binding(
+                get: { service.includePhotoShortStays },
+                set: { service.includePhotoShortStays = $0 }
+            )) {
+                Label("导出相册补录的短拍照点（<3分钟）", systemImage: "photo.on.rectangle")
+            }
+
             Button {
                 Haptics.selection()
                 activeSheet = .exclude
@@ -354,6 +359,7 @@ struct CalendarExportPreviewSheet: View {
     let stays: [Stay]
 
     @ObservedObject private var service = CalendarExportService.shared
+    @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var selected: Set<UUID>
@@ -434,12 +440,12 @@ struct CalendarExportPreviewSheet: View {
                 Circle()
                     .fill(badgeColor(stay).opacity(0.16))
                     .frame(width: 34, height: 34)
-                if stay.categoryRaw == nil && !stay.isLandmark {
+                if (stay.categoryRaw?.isEmpty ?? true) && !stay.isLandmark {
                     Text("?")
                         .font(.subheadline.weight(.bold))
                         .foregroundColor(.secondary)
                 } else {
-                    Image(systemName: PlaceCategory.displaySymbol(forRawValue: stay.categoryRaw))
+                    Image(systemName: stay.categoryDisplaySymbol)
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(badgeColor(stay))
                 }
@@ -476,9 +482,8 @@ struct CalendarExportPreviewSheet: View {
     }
 
     private func badgeColor(_ stay: Stay) -> Color {
-        let category = stay.category
-        if stay.isLandmark { return PlaceCategory.landmark.tint }
-        return category == .other ? .gray : category.tint
+        let hasCategory = (stay.categoryRaw?.isEmpty == false) || stay.isLandmark
+        return hasCategory ? stay.categoryDisplayTint : .gray
     }
 
     private func toggle(_ stay: Stay) {

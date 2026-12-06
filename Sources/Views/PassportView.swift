@@ -47,8 +47,6 @@ struct PassportView: View {
     @State private var summary: PassportSummary?
     @State private var activeSheet: ActiveSheet?
     @State private var needsRefreshAfterSheet = false
-    @State private var navigatedProvince: ChinaProvince?
-    @State private var isProvinceNavActive = false
     @State private var dataRefreshToken = 0
     @State private var chosenThemeAlertName: String?
 
@@ -58,7 +56,7 @@ struct PassportView: View {
         Group {
             if let summary {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
+                    LazyVStack(alignment: .leading, spacing: 18) {
                         Picker("范围", selection: $scope) {
                             Text("护照").tag(Scope.passport)
                             Text("省份").tag(Scope.provinces)
@@ -93,11 +91,13 @@ struct PassportView: View {
         }
         .background(Color(.systemGroupedBackground))
         .navigationTitle("护照与印章")
+        #if DEBUG
+        .debugPerfTrackPage("护照与印章")
+        #endif
         .navigationBarTitleDisplayMode(isRootTab ? .large : .inline)
-        .navigationDestination(isPresented: $isProvinceNavActive) {
-            if let province = navigatedProvince {
-                ProvinceDetailView(province: province)
-            }
+        .toolbar(.visible, for: .navigationBar)
+        .navigationDestination(for: ChinaProvince.self) { province in
+            ProvinceDetailView(province: province)
         }
         .onChange(of: scope) { _ in
             Haptics.selection()
@@ -149,7 +149,7 @@ struct PassportView: View {
                 .padding(28)
                 .presentationDetents([.height(260)])
             case .share(let item):
-                PassportActivityShareSheet(items: [item.image])
+                SystemShareSheet(items: [item.image])
             }
         }
         .alert(
@@ -282,14 +282,8 @@ struct PassportView: View {
             )
 
             ProvinceTileMapView(visits: summary.provinceVisits) { province in
-                if summary.provinceVisits[province.id] == nil {
-                    needsRefreshAfterSheet = false
-                    activeSheet = .unvisitedProvince(province)
-                } else {
-                    Haptics.light()
-                    navigatedProvince = province
-                    isProvinceNavActive = true
-                }
+                needsRefreshAfterSheet = false
+                activeSheet = .unvisitedProvince(province)
             }
             .padding(14)
             .background(StampPaperView(style: .seals))
@@ -415,11 +409,11 @@ struct PassportView: View {
                                                 .rotationEffect(.degrees(stamp.tilt * 0.55))
                                             Text(CityStampStyle.displayName(stamp))
                                                 .font(.footnote.weight(.semibold))
-                                                .foregroundColor(Color(red: 0.25, green: 0.22, blue: 0.2))
+                                                .foregroundColor(StampPaperView.adaptiveInk)
                                                 .lineLimit(1)
                                             Text(StampDateFormat.zhFull(stamp.date))
                                                 .font(.caption2)
-                                                .foregroundColor(Color(red: 0.45, green: 0.42, blue: 0.38))
+                                                .foregroundColor(StampPaperView.adaptiveSecondaryInk)
                                                 .lineLimit(1)
                                         }
                                     }
@@ -703,7 +697,7 @@ private struct PassportDataPage: View {
             let unit = proxy.size.width / 300
             let shape = BookCornerRect(topLeading: 3, bottomLeading: 3, bottomTrailing: 16 * unit, topTrailing: 16 * unit)
             ZStack(alignment: .topLeading) {
-                StampPaperView(theme: theme)
+                StampPaperView(theme: theme, forceLight: true)
                 VStack(alignment: .leading, spacing: 12 * unit) {
                     HStack {
                         Text("漫迹护照 · WAYTRACE PASSPORT")
@@ -804,7 +798,7 @@ private struct PassportStampPage: View {
             let unit = proxy.size.width / 300
             let shape = BookCornerRect(topLeading: 3, bottomLeading: 3, bottomTrailing: 16 * unit, topTrailing: 16 * unit)
             ZStack {
-                StampPaperView(theme: theme)
+                StampPaperView(theme: theme, forceLight: true)
                 VStack {
                     Text("签证 · VISAS")
                         .font(.custom("AvenirNextCondensed-DemiBold", fixedSize: 9 * unit))
@@ -1138,6 +1132,17 @@ private struct WorldStampMapSection: View {
                 VStack {
                     HStack(alignment: .top, spacing: 10) {
                         continentChips
+                        Button {
+                            Haptics.selection()
+                            AppOrientationLock.toggleOrientation()
+                        } label: {
+                            Image(systemName: "rotate.right")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundColor(.white)
+                                .frame(width: 40, height: 40)
+                                .background(Color.black.opacity(0.6), in: Circle())
+                        }
+                        .accessibilityLabel("切换横竖屏")
                         Button { isFullScreen = false } label: {
                             Image(systemName: "xmark")
                                 .font(.subheadline.weight(.bold))
@@ -1157,6 +1162,7 @@ private struct WorldStampMapSection: View {
                 }
             }
             .preferredColorScheme(.dark)
+            .allowLandscapeOrientation()
         }
     }
 
@@ -1435,10 +1441,19 @@ private struct ProvinceTileMapView: View {
             ZStack(alignment: .topLeading) {
                 ForEach(ChinaProvince.all) { province in
                     let visit = visits[province.id]
-                    Button { onSelect(province) } label: {
-                        tile(province, visit: visit, side: side)
+                    Group {
+                        if visit != nil {
+                            NavigationLink(value: province) {
+                                tile(province, visit: visit, side: side)
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Button { onSelect(province) } label: {
+                                tile(province, visit: nil, side: side)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .buttonStyle(.plain)
                     .offset(x: CGFloat(province.column) * (side + spacing), y: CGFloat(province.row) * (side + spacing))
                 }
             }
@@ -1455,11 +1470,11 @@ private struct ProvinceTileMapView: View {
                 .rotationEffect(.degrees(stamp.tilt * 0.35))
         } else {
             RoundedRectangle(cornerRadius: side * 0.16, style: .continuous)
-                .stroke(StampPaperView.defaultLine, style: StrokeStyle(lineWidth: 1, dash: [3, 2.5]))
+                .stroke(StampPaperView.adaptiveLine, style: StrokeStyle(lineWidth: 1, dash: [3, 2.5]))
                 .overlay {
                     Text(province.shortChar)
                         .font(.system(size: side * 0.5, weight: .heavy))
-                        .foregroundColor(StampPaperView.defaultLine)
+                        .foregroundColor(StampPaperView.adaptiveLine)
                 }
                 .frame(width: side, height: side)
         }
@@ -1472,7 +1487,7 @@ private struct CommemorativeTabSection: View {
     let summary: PassportSummary
     @State private var showsOtherSets = false
 
-    private let printed = Color(red: 0.25, green: 0.22, blue: 0.2)
+    private let printed = StampPaperView.adaptiveInk
 
     private func special(_ code: String) -> PassportStamp? {
         summary.specials.first { $0.code == code }
@@ -1527,7 +1542,7 @@ private struct CommemorativeTabSection: View {
 
                 if let highest = special("record.high") {
                     Rectangle()
-                        .fill(StampPaperView.defaultLine)
+                        .fill(StampPaperView.adaptiveLine)
                         .frame(height: 0.8)
                         .padding(.horizontal, 24)
                         .padding(.vertical, 12)
@@ -1637,7 +1652,7 @@ private struct CommemorativeTabSection: View {
                 .rotationEffect(.degrees(earned ? stamp.tilt * 0.55 : 0))
             Text(earned ? CityStampStyle.displayName(stamp) : (stamp.code == "equator" ? "还没跨过赤道" : "还没越过日期变更线"))
                 .font(.caption.weight(earned ? .semibold : .regular))
-                .foregroundColor(Color(red: 0.3, green: 0.27, blue: 0.24).opacity(earned ? 1 : 0.55))
+                .foregroundColor(StampPaperView.adaptiveInk.opacity(earned ? 1 : 0.55))
                 .lineLimit(1)
         }
     }
@@ -1654,7 +1669,7 @@ private struct CommemorativeTabSection: View {
                                 .rotationEffect(.degrees(stamp.tilt * 0.55))
                             Text(CityStampStyle.displayName(stamp))
                                 .font(.caption.weight(.semibold))
-                                .foregroundColor(Color(red: 0.3, green: 0.27, blue: 0.24))
+                                .foregroundColor(StampPaperView.adaptiveInk)
                                 .lineLimit(1)
                                 .frame(width: 104)
                         }
@@ -1760,12 +1775,4 @@ private struct StampSetRow: View {
 private struct ShareablePassportImage: Identifiable {
     let id = UUID()
     let image: UIImage
-}
-
-private struct PassportActivityShareSheet: UIViewControllerRepresentable {
-    let items: [Any]
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
-    }
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

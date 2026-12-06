@@ -2,7 +2,136 @@ import SwiftUI
 import MapKit
 import UIKit
 
-/// 走过的路：全屏深色轨迹总览地图（1:1 复原原版 RouteAtlasScreen / RouteAtlasView，适配 iOS 16）
+/// A country, province, or city that AllRoutesMapScreen can narrow down to.
+struct RoutePlace: Identifiable, Hashable {
+    enum Level: Int, CaseIterable {
+        case country, province, city
+
+        var title: String {
+            switch self {
+            case .country: return "国家 / 地区"
+            case .province: return "省份 / 州"
+            case .city: return "城市"
+            }
+        }
+    }
+
+    let level: Level
+    let id: String
+    let name: String
+    /// Consecutive visit intervals, oldest first; each ends at midnight after its last day.
+    let visits: [DateInterval]
+    let minLat: Double
+    let maxLat: Double
+    let minLon: Double
+    let maxLon: Double
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && lhs.visits == rhs.visits
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+    }
+
+    var days: Int {
+        visits.reduce(0) { $0 + max(1, Int(($1.duration / 86_400).rounded())) }
+    }
+
+    func visit(at date: Date) -> DateInterval? {
+        var low = 0, high = visits.count
+        while low < high {
+            let mid = (low + high) / 2
+            if visits[mid].end <= date { low = mid + 1 } else { high = mid }
+        }
+        return low < visits.count && visits[low].start <= date ? visits[low] : nil
+    }
+
+    func contains(_ line: AllRoutesMapScreen.AtlasLine) -> Bool {
+        guard line.mode != .flying, visit(at: line.start) != nil else { return false }
+        return line.maxLat >= minLat && line.minLat <= maxLat && line.maxLon >= minLon && line.minLon <= maxLon
+    }
+
+    private static func reach(_ level: Level) -> Double {
+        switch level {
+        case .country: return 0.6
+        case .province: return 0.35
+        case .city: return 0.2
+        }
+    }
+
+    static func all(from stays: [Stay], now: Date = Date(), calendar: Calendar = .current) -> [RoutePlace] {
+        struct Draft {
+            var level: Level
+            var name: String
+            var days: Set<Date> = []
+            var minLat: Double = .infinity
+            var maxLat: Double = -.infinity
+            var minLon: Double = .infinity
+            var maxLon: Double = -.infinity
+        }
+
+        var drafts: [String: Draft] = [:]
+        for stay in stays {
+            guard let code = stay.countryCode?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty else { continue }
+            var days: [Date] = []
+            var day = calendar.startOfDay(for: stay.arrival)
+            let last = max(stay.departure ?? now, stay.arrival)
+            while day <= last, days.count < 3_660 {
+                days.append(day)
+                guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+                day = next
+            }
+
+            let coord = stay.coordinate.onMap
+            let countryName = CountryText.localizedName(code: code)
+            var keys: [(String, Level, String)] = [("country|\(code)", .country, countryName)]
+
+            if let region = stay.region?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                keys.append(("province|\(code)|\(region)", .province, region))
+            }
+            if let city = stay.city?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty, city != "未知地点" {
+                keys.append(("city|\(code)|\(city)", .city, city))
+            }
+
+            for (key, level, name) in keys {
+                var draft = drafts[key] ?? Draft(level: level, name: name)
+                draft.days.formUnion(days)
+                draft.minLat = min(draft.minLat, coord.latitude)
+                draft.maxLat = max(draft.maxLat, coord.latitude)
+                draft.minLon = min(draft.minLon, coord.longitude)
+                draft.maxLon = max(draft.maxLon, coord.longitude)
+                drafts[key] = draft
+            }
+        }
+
+        return drafts.map { key, draft in
+            var visits: [DateInterval] = []
+            for day in draft.days.sorted() {
+                let end = calendar.date(byAdding: .day, value: 1, to: day) ?? day.addingTimeInterval(86_400)
+                if let last = visits.last, last.end >= day {
+                    visits[visits.count - 1] = DateInterval(start: last.start, end: end)
+                } else {
+                    visits.append(DateInterval(start: day, end: end))
+                }
+            }
+            let pad = reach(draft.level)
+            return RoutePlace(
+                level: draft.level,
+                id: key,
+                name: draft.name,
+                visits: visits,
+                minLat: draft.minLat - pad,
+                maxLat: draft.maxLat + pad,
+                minLon: draft.minLon - pad,
+                maxLon: draft.maxLon + pad
+            )
+        }
+        .sorted { ($0.days, $1.name) > ($1.days, $0.name) }
+    }
+}
+
+/// 走过的路：全屏深色轨迹总览地图（支持按国家/省份/城市与自选起止时间筛选，适配 iOS 16）
 struct AllRoutesMapScreen: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var store: DataStore
@@ -11,6 +140,7 @@ struct AllRoutesMapScreen: View {
     enum RouteSpan: Hashable {
         case today, week, month, year, all
         case past(Int)
+        case custom(DateInterval)
 
         static let quick: [RouteSpan] = [.today, .week, .month, .year, .all]
 
@@ -22,6 +152,7 @@ struct AllRoutesMapScreen: View {
             case .year: return "今年"
             case .all: return "全部"
             case .past(let y): return "\(y)"
+            case .custom: return "自选"
             }
         }
 
@@ -34,19 +165,21 @@ struct AllRoutesMapScreen: View {
             case .all: return nil
             case .past(let y):
                 return calendar.date(from: DateComponents(year: y)).flatMap { calendar.dateInterval(of: .year, for: $0) }
+            case .custom(let interval):
+                return interval
             }
         }
 
         var fitsWhole: Bool {
             switch self {
-            case .today, .week, .month: return true
+            case .today, .week, .month, .custom: return true
             case .year, .all, .past: return false
             }
         }
     }
 
     enum RouteKind: String, CaseIterable, Identifiable {
-        case all, onFoot, cycling, driving, flying
+        case all, onFoot, cycling, driving, train, flying
         var id: String { rawValue }
 
         func includes(_ mode: MovementMode) -> Bool {
@@ -55,6 +188,7 @@ struct AllRoutesMapScreen: View {
             case .onFoot: return mode == .walking || mode == .running
             case .cycling: return mode == .cycling
             case .driving: return mode == .automotive || mode == .subway
+            case .train: return mode == .train
             case .flying: return mode == .flying
             }
         }
@@ -65,6 +199,7 @@ struct AllRoutesMapScreen: View {
             case .onFoot: return "步行"
             case .cycling: return "骑行"
             case .driving: return "乘车"
+            case .train: return "高铁/火车"
             case .flying: return "飞行"
             }
         }
@@ -75,12 +210,13 @@ struct AllRoutesMapScreen: View {
             case .onFoot: return "figure.walk"
             case .cycling: return "bicycle"
             case .driving: return "car.fill"
+            case .train: return "train.side.front.car"
             case .flying: return "airplane"
             }
         }
 
         var tint: Color {
-            Color(lineColor(for: self == .flying ? .flying : .walking))
+            Color(lineColor(for: self == .flying ? .flying : (self == .train ? .train : .walking)))
         }
 
         func lineColor(for mode: MovementMode) -> UIColor {
@@ -92,6 +228,7 @@ struct AllRoutesMapScreen: View {
             case .onFoot: return UIColor(red: 0.45, green: 0.95, blue: 0.55, alpha: 1.0)
             case .cycling: return UIColor(red: 0.35, green: 0.92, blue: 0.95, alpha: 1.0)
             case .driving: return UIColor(red: 0.45, green: 0.68, blue: 1.0, alpha: 1.0)
+            case .train: return UIColor(red: 0.25, green: 0.84, blue: 0.98, alpha: 1.0)
             case .flying: return UIColor(red: 0.80, green: 0.62, blue: 1.0, alpha: 1.0)
             }
         }
@@ -123,14 +260,36 @@ struct AllRoutesMapScreen: View {
 
     @State private var span: RouteSpan = .all
     @State private var kind: RouteKind = .all
+    private enum ActiveSheet: Identifiable {
+        case placePicker
+        case visitList(RoutePlace)
+        case rangePicker
+
+        var id: String {
+            switch self {
+            case .placePicker: return "placePicker"
+            case .visitList(let place): return "visitList-\(place.id)"
+            case .rangePicker: return "rangePicker"
+            }
+        }
+    }
+
+    @State private var selectedPlace: RoutePlace?
+    @State private var activeSheet: ActiveSheet?
     @State private var allLines: [AtlasLine] = []
+    @State private var allPlaces: [RoutePlace] = []
     @State private var isLoaded = false
 
-    private var shown: [AtlasLine] {
+    private var inScope: [AtlasLine] {
         let interval = span.interval()
         return everything.filter { line in
-            kind.includes(line.mode) && (interval.map { line.start >= $0.start && line.start < $0.end } ?? true)
+            (interval.map { line.start >= $0.start && line.start < $0.end } ?? true)
+                && (selectedPlace?.contains(line) ?? true)
         }
+    }
+
+    private var shown: [AtlasLine] {
+        inScope.filter { kind.includes($0.mode) }
     }
 
     private var liveLine: AtlasLine? {
@@ -166,12 +325,9 @@ struct AllRoutesMapScreen: View {
     }
 
     private var availableKinds: [RouteKind] {
-        let interval = span.interval()
-        let inSpan = everything.filter { line in
-            interval.map { line.start >= $0.start && line.start < $0.end } ?? true
-        }
+        let pool = inScope
         return RouteKind.allCases.filter { k in
-            k == .all || inSpan.contains { k.includes($0.mode) }
+            k == .all || pool.contains { k.includes($0.mode) }
         }
     }
 
@@ -196,29 +352,50 @@ struct AllRoutesMapScreen: View {
         let f = DateFormatter()
         f.locale = Locale(identifier: "zh_CN")
         guard let interval = span.interval() else {
+            if let place = selectedPlace, let first = place.visits.first, let last = place.visits.last {
+                return place.visits.count == 1
+                    ? Self.formatDateInterval(first)
+                    : Self.formatDateInterval(DateInterval(start: first.start, end: last.end))
+            }
             guard let first = allLines.map(\.start).min() else { return nil }
             f.dateFormat = "yyyy年M月"
             return "从 \(f.string(from: first)) 至今"
         }
-        let end = interval.end.addingTimeInterval(-1)
+        let end = max(interval.start, interval.end.addingTimeInterval(-1))
         switch span {
         case .today:
             f.dateFormat = "M月d日 EEEE"
             return f.string(from: interval.start)
         case .week:
             f.dateFormat = "M月d日"
-            let s1 = f.string(from: interval.start)
-            let s2 = f.string(from: end)
-            return "\(s1) – \(s2)"
+            return "\(f.string(from: interval.start)) – \(f.string(from: end))"
         case .month:
             f.dateFormat = "yyyy年M月"
             return f.string(from: interval.start)
         case .year, .past:
             f.dateFormat = "yyyy年"
             return f.string(from: interval.start)
+        case .custom:
+            return Self.formatDateInterval(interval)
         case .all:
             return nil
         }
+    }
+
+    static func formatDateInterval(_ interval: DateInterval) -> String {
+        let cal = Calendar.current
+        let start = interval.start
+        let end = max(start, interval.end.addingTimeInterval(-1))
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        if cal.isDate(start, inSameDayAs: end) {
+            f.dateFormat = "yyyy年M月d日"
+            return f.string(from: start)
+        }
+        f.dateFormat = "yyyy年M月d日"
+        let s1 = f.string(from: start)
+        f.dateFormat = cal.isDate(start, equalTo: end, toGranularity: .year) ? "M月d日" : "yyyy年M月d日"
+        return "\(s1) – \(f.string(from: end))"
     }
 
     var body: some View {
@@ -229,8 +406,8 @@ struct AllRoutesMapScreen: View {
                 AllRoutesMKMapView(
                     lines: shown,
                     kind: kind,
-                    focus: "\(span)",
-                    fitsWhole: span.fitsWhole,
+                    focus: "\(span)|\(selectedPlace?.id ?? "")",
+                    fitsWhole: span.fitsWhole || selectedPlace != nil,
                     everywhere: allLines
                 )
                 .ignoresSafeArea()
@@ -256,9 +433,46 @@ struct AllRoutesMapScreen: View {
                 bottomControls
             }
         }
-        .task(id: store.chunks.count) {
+        .sheet(item: $activeSheet, onDismiss: { activeSheet = nil }) { sheet in
+            switch sheet {
+            case .placePicker:
+                RoutePlacePickerSheet(places: allPlaces, chosen: selectedPlace) { picked in
+                    Haptics.selection()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        selectedPlace = picked
+                        if picked != nil { span = .all }
+                    }
+                }
+            case .visitList(let place):
+                RouteVisitListSheet(
+                    place: place,
+                    lines: allLines.filter(place.contains),
+                    currentSpan: span
+                ) { picked in
+                    Haptics.selection()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        span = picked
+                    }
+                }
+            case .rangePicker:
+                RouteRangePickerSheet(
+                    initial: span.interval() ?? DateInterval(start: Date().addingTimeInterval(-7 * 86_400), end: Date()),
+                    earliest: allLines.first?.start
+                ) { interval in
+                    Haptics.selection()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        span = .custom(interval)
+                    }
+                }
+            }
+        }
+        .task(id: "\(store.chunks.count)|\(store.stays.count)") {
             await buildAtlasLines()
         }
+        #if DEBUG
+        .debugPerfTrackPage("走过的路")
+        #endif
+        .allowLandscapeOrientation()
     }
 
     private var topHeader: some View {
@@ -281,14 +495,102 @@ struct AllRoutesMapScreen: View {
                 }
                 .accessibilityLabel("关闭")
                 Spacer()
+                Button {
+                    Haptics.selection()
+                    AppOrientationLock.toggleOrientation()
+                } label: {
+                    Image(systemName: "rotate.right")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundColor(.white)
+                        .frame(width: 42, height: 42)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
+                }
+                .accessibilityLabel("切换横竖屏")
             }
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
     }
 
+    private var placeFilterRow: some View {
+        let goldTint = RouteKind.all.tint
+        return HStack(spacing: 8) {
+            Button {
+                Haptics.selection()
+                activeSheet = .placePicker
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "mappin.and.ellipse")
+                    if let place = selectedPlace {
+                        Text(place.name).lineLimit(1)
+                    } else {
+                        Text("全部地点")
+                    }
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.bold))
+                        .opacity(0.75)
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(selectedPlace == nil ? .white : .black)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(
+                    selectedPlace == nil ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(goldTint),
+                    in: Capsule()
+                )
+                .overlay(Capsule().stroke(Color.white.opacity(selectedPlace == nil ? 0.16 : 0), lineWidth: 0.8))
+            }
+            .buttonStyle(.plain)
+
+            if let place = selectedPlace {
+                Button {
+                    Haptics.selection()
+                    activeSheet = .visitList(place)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "clock")
+                        Text("\(place.visits.count) 次到访")
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.bold))
+                            .opacity(0.7)
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.8))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    Haptics.selection()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        selectedPlace = nil
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(.white)
+                        .frame(width: 32, height: 32)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().stroke(Color.white.opacity(0.16), lineWidth: 0.8))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+    }
+
     private var bottomControls: some View {
         VStack(spacing: 10) {
+            if !allPlaces.isEmpty {
+                placeFilterRow
+            }
+
             spanPicker
 
             if availableKinds.count > 2 {
@@ -369,6 +671,19 @@ struct AllRoutesMapScreen: View {
 
     private var spanPicker: some View {
         let goldTint = RouteKind.all.tint
+        let isCustomOrPast: Bool = {
+            switch span {
+            case .past, .custom: return true
+            default: return false
+            }
+        }()
+        let menuTitle: String? = {
+            switch span {
+            case .past(let y): return String(y)
+            case .custom: return "自选"
+            default: return nil
+            }
+        }()
         return HStack(spacing: 2) {
             ForEach(RouteSpan.quick, id: \.self) { option in
                 let selected = (span == option)
@@ -393,41 +708,52 @@ struct AllRoutesMapScreen: View {
                 .buttonStyle(.plain)
             }
 
-            if !pastYears.isEmpty {
-                Menu {
-                    Picker("年份", selection: $span) {
-                        ForEach(pastYears, id: \.self) { y in
-                            Text(String(y)).tag(RouteSpan.past(y))
-                        }
-                    }
+            Menu {
+                Button {
+                    activeSheet = .rangePicker
                 } label: {
-                    let pickedYear: Int? = {
-                        if case .past(let y) = span { return y }
-                        return nil
-                    }()
-                    HStack(spacing: 3) {
-                        if let pickedYear {
-                            Text(String(pickedYear))
-                                .monospacedDigit()
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                        Image(systemName: pickedYear == nil ? "calendar" : "chevron.up.chevron.down")
-                            .font(pickedYear == nil ? .subheadline.weight(.semibold) : .caption2.weight(.bold))
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundColor(pickedYear == nil ? .white : .black)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 9)
-                    .background {
-                        if pickedYear != nil { Capsule().fill(goldTint) }
-                    }
-                    .contentShape(Capsule())
+                    Label("自选起止时间…", systemImage: "calendar.badge.clock")
                 }
-                .layoutPriority(2)
+                if !pastYears.isEmpty {
+                    Divider()
+                    ForEach(pastYears, id: \.self) { y in
+                        Button {
+                            Haptics.selection()
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                span = .past(y)
+                            }
+                        } label: {
+                            if span == .past(y) {
+                                Label(String(y), systemImage: "checkmark")
+                            } else {
+                                Text(String(y))
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    if let menuTitle {
+                        Text(menuTitle)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    Image(systemName: isCustomOrPast ? "chevron.up.chevron.down" : "calendar")
+                        .font(isCustomOrPast ? .caption2.weight(.bold) : .subheadline.weight(.semibold))
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(isCustomOrPast ? .black : .white)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 9)
+                .background {
+                    if isCustomOrPast { Capsule().fill(goldTint) }
+                }
+                .contentShape(Capsule())
             }
+            .layoutPriority(2)
         }
         .padding(4)
         .background(.ultraThinMaterial, in: Capsule())
@@ -440,10 +766,10 @@ struct AllRoutesMapScreen: View {
             Image(systemName: "point.topright.arrow.triangle.backward.to.point.bottomleft.scurvepath")
                 .font(.largeTitle)
                 .foregroundColor(.white.opacity(0.5))
-            Text(span == .all ? "这里还没有路线" : "这段时间还没有路线")
+            Text(span == .all && selectedPlace == nil ? "这里还没有路线" : "当前筛选条件下没有路线")
                 .font(.headline)
                 .foregroundColor(.white)
-            Text("出门走走，路线会在这里亮起来。")
+            Text("切换地点或时间范围试试。")
                 .font(.subheadline)
                 .foregroundColor(.white.opacity(0.6))
         }
@@ -454,8 +780,9 @@ struct AllRoutesMapScreen: View {
 
     private func buildAtlasLines() async {
         let chunks = store.chunks
-        let built = await Task.detached(priority: .userInitiated) { () -> [AtlasLine] in
-            chunks.compactMap { chunk -> AtlasLine? in
+        let stays = store.stays
+        let built = await Task.detached(priority: .userInitiated) { () -> ([AtlasLine], [RoutePlace]) in
+            let lines = chunks.compactMap { chunk -> AtlasLine? in
                 let pts = chunk.points
                 guard pts.count >= 2 else { return nil }
                 let street = pts.simplified(tolerance: 12).map { $0.coordinate.onMap }
@@ -479,13 +806,208 @@ struct AllRoutesMapScreen: View {
                 )
             }
             .sorted { $0.start < $1.start }
+            let places = RoutePlace.all(from: stays)
+            return (lines, places)
         }.value
-        allLines = built
+        allLines = built.0
+        allPlaces = built.1
         isLoaded = true
     }
 }
 
-// MARK: - Multi-Layer Glowing MKMapView (Matches Screenshot 1)
+// MARK: - Place Picker, Visit List & Custom Date Range Sheets
+
+private struct RoutePlacePickerSheet: View {
+    let places: [RoutePlace]
+    let chosen: RoutePlace?
+    let onPick: (RoutePlace?) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    private var filtered: [RoutePlace] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return places }
+        return places.filter { $0.name.localizedCaseInsensitiveContains(q) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Section {
+                        Button {
+                            onPick(nil)
+                            dismiss()
+                        } label: {
+                            HStack {
+                                Label("全部地点", systemImage: "globe.asia.australia.fill")
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                if chosen == nil {
+                                    Image(systemName: "checkmark").foregroundColor(.accentColor)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                ForEach(RoutePlace.Level.allCases, id: \.self) { level in
+                    let items = filtered.filter { $0.level == level }
+                    if !items.isEmpty {
+                        Section(level.title) {
+                            ForEach(items) { item in
+                                Button {
+                                    onPick(item)
+                                    dismiss()
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.name)
+                                                .foregroundColor(.primary)
+                                            Text("\(item.days) 天 · \(item.visits.count) 次到访")
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                        }
+                                        Spacer()
+                                        if chosen?.id == item.id {
+                                            Image(systemName: "checkmark").foregroundColor(.accentColor)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索国家、省份或城市")
+            .navigationTitle("按地点筛选")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+private struct RouteVisitListSheet: View {
+    let place: RoutePlace
+    let lines: [AllRoutesMapScreen.AtlasLine]
+    let currentSpan: AllRoutesMapScreen.RouteSpan
+    let onPick: (AllRoutesMapScreen.RouteSpan) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button {
+                        onPick(.all)
+                        dismiss()
+                    } label: {
+                        HStack {
+                            Text("全部 \(place.visits.count) 次到访")
+                                .foregroundColor(.primary)
+                            Spacer()
+                            if currentSpan == .all {
+                                Image(systemName: "checkmark").foregroundColor(.accentColor)
+                            }
+                        }
+                    }
+                }
+
+                Section("按到访时段查看") {
+                    ForEach(place.visits.reversed(), id: \.self) { visit in
+                        let dist = lines.filter { $0.start >= visit.start && $0.start < visit.end }.reduce(0.0) { $0 + $1.distance }
+                        let days = max(1, Int((visit.duration / 86_400).rounded()))
+                        Button {
+                            onPick(.custom(visit))
+                            dismiss()
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(AllRoutesMapScreen.formatDateInterval(visit))
+                                        .foregroundColor(.primary)
+                                    Text("\(days) 天 · \(Formatters.distance(dist))")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                if case .custom(let cur) = currentSpan, cur == visit {
+                                    Image(systemName: "checkmark").foregroundColor(.accentColor)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(place.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+private struct RouteRangePickerSheet: View {
+    let earliest: Date?
+    let onPick: (DateInterval) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var startDate: Date
+    @State private var endDate: Date
+
+    init(initial: DateInterval, earliest: Date?, onPick: @escaping (DateInterval) -> Void) {
+        self.earliest = earliest
+        self.onPick = onPick
+        let cal = Calendar.current
+        _startDate = State(initialValue: cal.startOfDay(for: initial.start))
+        let adjustedEnd = max(initial.start, initial.end.addingTimeInterval(-1))
+        _endDate = State(initialValue: cal.startOfDay(for: adjustedEnd))
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    DatePicker("开始日期", selection: $startDate, in: (earliest ?? .distantPast)...Date(), displayedComponents: .date)
+                    DatePicker("结束日期", selection: $endDate, in: startDate...Date(), displayedComponents: .date)
+                } footer: {
+                    Text("将筛选并聚焦在所选起止日期（含当天）内的所有路线。")
+                }
+            }
+            .navigationTitle("自选起止时间")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("应用") {
+                        let cal = Calendar.current
+                        let s = cal.startOfDay(for: startDate)
+                        let eDay = cal.startOfDay(for: max(startDate, endDate))
+                        let e = cal.date(byAdding: .day, value: 1, to: eDay) ?? eDay.addingTimeInterval(86_400)
+                        onPick(DateInterval(start: s, end: e))
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+            .onChange(of: startDate) { newStart in
+                if endDate < newStart { endDate = newStart }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+}
+
+// MARK: - Multi-Layer Glowing MKMapView
 
 private struct AllRoutesMKMapView: UIViewRepresentable {
     let lines: [AllRoutesMapScreen.AtlasLine]
@@ -508,13 +1030,18 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         map.isPitchEnabled = false
         map.showsCompass = true
         map.showsScale = true
-        map.layoutMargins = UIEdgeInsets(top: 56, left: 8, bottom: 186, right: 8)
-        map.addOverlay(AtlasDuskOverlay.world(), level: .aboveRoads)
+        map.layoutMargins = UIEdgeInsets(top: 56, left: 8, bottom: 224, right: 8)
         return map
     }
 
     func updateUIView(_ map: MKMapView, context: Context) {
         context.coordinator.update(map, lines: lines, kind: kind, focus: focus, fitsWhole: fitsWhole, everywhere: everywhere)
+    }
+
+    static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
+        map.removeOverlays(map.overlays)
+        map.delegate = nil
+        coordinator.cleanup()
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
@@ -525,7 +1052,14 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         private var atHome = false
         private var drawnKey: String?
         private var countryCache: [String: [MKOverlay]] = [:]
-        private static let layers = 4
+        // 单层 halo + core（共 2 层叠加，相比原先 4x2+1=9 层全球瓦片缓存内存直降 ~80%）
+        private static let layers = 1
+
+        func cleanup() {
+            lines = []
+            countryCache = [:]
+            drawnKey = nil
+        }
 
         func update(_ map: MKMapView, lines: [AllRoutesMapScreen.AtlasLine], kind: AllRoutesMapScreen.RouteKind,
                     focus: String, fitsWhole: Bool, everywhere: [AllRoutesMapScreen.AtlasLine]) {
@@ -544,7 +1078,6 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
                 drawnKey = nil
             }
 
-            // layoutMargins already reserves top header & bottom controls; keep edgePadding tight so tracks fill the map
             let padding = UIEdgeInsets(top: 22, left: 26, bottom: 22, right: 26)
             if !framed, !lines.isEmpty {
                 framed = true
@@ -601,9 +1134,14 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
                 if det == .country { countryCache[key] = overlays }
             }
 
-            let old = map.overlays.filter { !($0 is AtlasDuskOverlay) }
-            map.addOverlays(overlays, level: .aboveRoads)
-            map.removeOverlays(old)
+            // 先移除旧覆盖层再添加新覆盖层，避免缩放/平移时新旧两套瓦片缓存同时驻留导致内存翻倍
+            let old = map.overlays
+            if !old.isEmpty {
+                map.removeOverlays(old)
+            }
+            if !overlays.isEmpty {
+                map.addOverlays(overlays, level: .aboveRoads)
+            }
         }
 
         private static func buildOverlays(_ lines: [AllRoutesMapScreen.AtlasLine],
@@ -630,17 +1168,12 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
-            if overlay is AtlasDuskOverlay {
-                let r = MKPolygonRenderer(overlay: overlay)
-                r.fillColor = UIColor(red: 0.02, green: 0.03, blue: 0.08, alpha: 0.55)
-                return r
-            }
             guard let overlay = overlay as? AtlasRouteOverlay else {
                 return MKOverlayRenderer(overlay: overlay)
             }
             let r = MKMultiPolylineRenderer(multiPolyline: overlay)
             let fine = overlay.detail == .street
-            r.strokeColor = overlay.color.withAlphaComponent(overlay.halo ? 0.12 : (overlay.flying ? 0.35 : 0.45))
+            r.strokeColor = overlay.color.withAlphaComponent(overlay.halo ? 0.24 : (overlay.flying ? 0.55 : 0.72))
             r.lineWidth = overlay.halo ? (fine ? 7.0 : 5.0) : (overlay.flying ? 1.2 : (fine ? 2.2 : 1.6))
             r.lineCap = .round
             r.lineJoin = .round
@@ -685,19 +1218,30 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         }
 
         private static func framing(_ lines: [AllRoutesMapScreen.AtlasLine]) -> MKMapRect {
-            let yearAgo = Date().addingTimeInterval(-365 * 86_400)
-            let recent = lines.filter { $0.start >= yearAgo && $0.mode != .flying }
-            let pool = recent.isEmpty ? lines : recent
+            let ground = lines.filter { $0.mode != .flying }
+            let pool = ground.isEmpty ? lines : ground
             guard !pool.isEmpty else { return MKMapRect.world }
 
-            let lats = pool.map { ($0.minLat + $0.maxLat) / 2 }.sorted()
-            let lons = pool.map { ($0.minLon + $0.maxLon) / 2 }.sorted()
-            let medLat = lats[lats.count / 2]
-            let medLon = lons[lons.count / 2]
-            let main = pool.filter {
-                abs(($0.minLat + $0.maxLat) / 2 - medLat) < 25 && abs(($0.minLon + $0.maxLon) / 2 - medLon) < 35
+            let allMinLat = pool.map(\.minLat).min() ?? 0
+            let allMaxLat = pool.map(\.maxLat).max() ?? 0
+            let allMinLon = pool.map(\.minLon).min() ?? 0
+            let allMaxLon = pool.map(\.maxLon).max() ?? 0
+
+            let target: [AllRoutesMapScreen.AtlasLine]
+            let medLat: Double
+            if (allMaxLon - allMinLon) <= 120 && (allMaxLat - allMinLat) <= 70 {
+                target = pool
+                medLat = (allMinLat + allMaxLat) / 2
+            } else {
+                let lats = pool.map { ($0.minLat + $0.maxLat) / 2 }.sorted()
+                let lons = pool.map { ($0.minLon + $0.maxLon) / 2 }.sorted()
+                medLat = lats[lats.count / 2]
+                let medLon = lons[lons.count / 2]
+                let main = pool.filter {
+                    abs(($0.minLat + $0.maxLat) / 2 - medLat) < 40 && abs(($0.minLon + $0.maxLon) / 2 - medLon) < 70
+                }
+                target = main.isEmpty ? pool : main
             }
-            let target = main.isEmpty ? pool : main
             var rect = MKMapRect.null
             for line in target {
                 for c in [

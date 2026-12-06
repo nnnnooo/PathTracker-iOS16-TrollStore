@@ -731,6 +731,20 @@ final class BlindBoxStore: ObservableObject {
         saveTickets()
     }
 
+    /// 合并恢复备份中的盲盒登机牌（本机同 ID 保留，补充备份中缺失的登机牌）
+    func mergeFromBackup(_ passes: [BoardingPass]) {
+        var existingIDs = Set(tickets.map(\.id))
+        var added = false
+        for pass in passes {
+            let converted = Self.ticket(from: pass)
+            if existingIDs.insert(converted.id).inserted {
+                tickets.append(converted)
+                added = true
+            }
+        }
+        if added { saveTickets() }
+    }
+
     private static func ticket(from pass: BoardingPass) -> BlindBox.Ticket {
         let place: BlindBox.Place
         if let must = BlindBox.mustSee(id: pass.placeID) {

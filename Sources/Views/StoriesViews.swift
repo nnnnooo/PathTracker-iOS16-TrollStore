@@ -124,7 +124,7 @@ struct WayTravellerPortrait {
         }()
 
         let quarterAgo = now.addingTimeInterval(-90 * 86_400)
-        let recent = stays.filter { $0.arrival >= quarterAgo && !$0.isFromPhotos }
+        let recent = stays.filter { $0.arrival >= quarterAgo && !$0.isRecalled }
         if !recent.isEmpty {
             func cell(_ s: Stay) -> Int64 {
                 Int64((s.latitude / 0.002).rounded(.down)) &* 1_000_003 &+ Int64((s.longitude / 0.002).rounded(.down))
@@ -1253,6 +1253,7 @@ private struct WayJourneySatelliteMapView: UIViewRepresentable {
             animTimer?.invalidate()
             animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] timer in
                 guard let self, let map = self.mapView else { timer.invalidate(); return }
+                guard UIApplication.shared.applicationState == .active, map.window != nil else { return }
                 if !self.animPrepared {
                     guard map.bounds.width > 10 && map.bounds.height > 10 else { return }
                     self.prepareRouteLayers(on: map)

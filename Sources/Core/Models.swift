@@ -60,8 +60,32 @@ struct TrackChunk: Identifiable, Hashable, Sendable {
         self.pointsData = pointsData
     }
 
+    /// 仅停留模式专用的无轨迹点交通段（pointCount = 0，不在地图绘制乱线，时间线仅展示交通图标与时长）
+    init(
+        id: UUID = UUID(),
+        startDate: Date,
+        endDate: Date,
+        mode: MovementMode,
+        distance: Double = 0,
+        tripID: UUID? = nil
+    ) {
+        self.id = id
+        self.startDate = startDate
+        self.endDate = endDate
+        self.distance = distance
+        self.pointCount = 0
+        self.minLatitude = 0
+        self.maxLatitude = 0
+        self.minLongitude = 0
+        self.maxLongitude = 0
+        self.modeRaw = mode.rawValue
+        self.tripID = tripID
+        self.pointsData = Data()
+    }
+
     var mode: MovementMode { MovementMode(rawValue: modeRaw) ?? .unknown }
     var points: [TrackPoint] { TrackCodec.decode(pointsData) }
+    var hasTrack: Bool { pointCount >= 2 }
     var duration: TimeInterval { max(0, endDate.timeIntervalSince(startDate)) }
     var averageSpeed: Double { duration > 0 ? distance / duration : 0 }
     var maxSpeed: Double { points.map(\.speed).max() ?? averageSpeed }
@@ -85,6 +109,7 @@ struct Stay: Identifiable, Hashable, Sendable {
     var categoryRaw: String?
     var street: String?
     var city: String?
+    var district: String?
     var region: String?
     var country: String?
     var countryCode: String?
@@ -96,6 +121,7 @@ struct Stay: Identifiable, Hashable, Sendable {
     var moodRaw: String?
     var sourceRaw: String?
     var timeZoneID: String?
+    var isUserLabeled: Bool = false
 
     init(
         id: UUID = UUID(),
@@ -114,6 +140,19 @@ struct Stay: Identifiable, Hashable, Sendable {
         self.isLandmark = false
         self.tagStateRaw = TagState.pending.rawValue
         self.sourceRaw = sourceRaw
+        self.isUserLabeled = false
+    }
+
+    /// 是否由用户手动标记过（手动改名、手动修改类型、或归类为家/公司/学校）
+    var isManuallyLabeled: Bool {
+        if isUserLabeled { return true }
+        if let custom = customName?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return true
+        }
+        if let raw = categoryRaw, ["home", "work", "school"].contains(raw) {
+            return true
+        }
+        return false
     }
 
     var coordinate: CLLocationCoordinate2D {
@@ -133,8 +172,24 @@ struct Stay: Identifiable, Hashable, Sendable {
         customName ?? placeName ?? street ?? city ?? "未知地点"
     }
 
+    /// 城市 + 区县（如「丽水市 青田县」「温州市 鹿城区」），自动去重同名
+    var cityDistrictText: String? {
+        let c = city?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let d = district?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        switch (c, d) {
+        case (let c?, let d?) where c != d && !c.contains(d):
+            return "\(c) \(d)"
+        case (let c?, _):
+            return c
+        case (nil, let d?):
+            return d
+        default:
+            return nil
+        }
+    }
+
     var subtitle: String? {
-        let parts = [city, country].compactMap { $0 }.removingDuplicates()
+        let parts = [cityDistrictText ?? city, country].compactMap { $0 }.removingDuplicates()
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
@@ -160,6 +215,24 @@ struct Stay: Identifiable, Hashable, Sendable {
 
     var isFromPhotos: Bool {
         sourceRaw == PhotoFootprints.source
+    }
+
+    var isManual: Bool {
+        sourceRaw == ManualVisit.source
+    }
+
+    var isFromTracks: Bool {
+        sourceRaw == ImportedPlaces.source
+    }
+
+    /// Known from a photo or put in by hand rather than recorded live:
+    /// lights up city/province/country/passport without acting as live position or triggering reunions/trips.
+    var isRecalled: Bool {
+        isFromPhotos || isManual
+    }
+
+    var cameInBulk: Bool {
+        sourceRaw != nil
     }
 }
 
@@ -231,16 +304,12 @@ struct Trip: Identifiable, Hashable, Sendable {
     var dateRangeText: String {
         let cal = Calendar.current
         let end = max(startDate, (endDate ?? Date()).addingTimeInterval(-1))
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
         if cal.isDate(startDate, inSameDayAs: end) {
-            f.dateFormat = "yyyy年M月d日"
-            return f.string(from: startDate)
+            return Formatters.string(startDate, format: "yyyy年M月d日")
         }
-        f.dateFormat = "yyyy年M月d日"
-        let s1 = f.string(from: startDate)
-        f.dateFormat = cal.isDate(startDate, equalTo: end, toGranularity: .year) ? "M月d日" : "yyyy年M月d日"
-        return "\(s1) – \(f.string(from: end))"
+        let s1 = Formatters.string(startDate, format: "yyyy年M月d日")
+        let endFmt = cal.isDate(startDate, equalTo: end, toGranularity: .year) ? "M月d日" : "yyyy年M月d日"
+        return "\(s1) – \(Formatters.string(end, format: endFmt))"
     }
 }
 
@@ -314,7 +383,7 @@ struct PlaceRule: Identifiable, Hashable, Codable, Sendable {
 }
 
 enum MovementMode: String, CaseIterable, Sendable {
-    case walking, running, cycling, automotive, subway, flying, unknown
+    case walking, running, cycling, automotive, subway, train, flying, unknown
 
     var title: String {
         switch self {
@@ -323,6 +392,7 @@ enum MovementMode: String, CaseIterable, Sendable {
         case .cycling: return "骑行"
         case .automotive: return "乘车"
         case .subway: return "地铁"
+        case .train: return "高铁/火车"
         case .flying: return "飞行"
         case .unknown: return "移动"
         }
@@ -335,6 +405,7 @@ enum MovementMode: String, CaseIterable, Sendable {
         case .cycling: return "bicycle"
         case .automotive: return "car.fill"
         case .subway: return "tram.fill.tunnel"
+        case .train: return "train.side.front.car"
         case .flying: return "airplane"
         case .unknown: return "location.north.line.fill"
         }
@@ -347,6 +418,7 @@ enum MovementMode: String, CaseIterable, Sendable {
         case .cycling: return .systemTeal
         case .automotive: return .systemBlue
         case .subway: return .systemIndigo
+        case .train: return .systemCyan
         case .flying: return .systemPurple
         case .unknown: return .systemGray
         }
@@ -412,23 +484,9 @@ enum PlaceCategory: Equatable, Sendable {
         }
     }
 
-    /// 商户名关键词兜底识别：仅在苹果原生类型缺失或只有通用「商店」时使用
+    /// 商户名关键词兜底识别：优先匹配用户自定义类型与自定义关键词，其次匹配内置关键词
     static func keywordRawValue(forMerchantName name: String?) -> String? {
-        guard let name, !name.isEmpty else { return nil }
-        let text = name.lowercased()
-        func hit(_ words: [String]) -> Bool {
-            words.contains { text.contains($0.lowercased()) }
-        }
-
-        if hit(["理发", "美发", "剪发", "造型", "barber", "hair", "salon"]) { return "hair_salon" }
-        if hit(["洗车", "汽修", "修车", "保养", "轮胎", "4s", "汽车服务", "汽车美容"]) { return "car_service" }
-        if hit(["菜鸟", "驿站", "快递", "丰巢", "速递", "邮局代收"]) { return "express" }
-        if hit(["足浴", "足疗", "按摩", "推拿", "spa", "美容", "美甲", "养生", "采耳"]) { return "wellness" }
-        if hit(["超市", "便利店", "便利", "罗森", "全家", "7-11", "711", "盒马", "山姆", "永辉", "华润", "物美"]) {
-            return "supermarket"
-        }
-        if hit(["ktv", "棋牌", "麻将", "茶楼", "桌游", "电玩", "网吧", "台球"]) { return "entertainment" }
-        return nil
+        PlaceCategoryPreferences.matchCategoryRawValue(forMerchantName: name)
     }
 
     /// 地标类型（用 rawValue 构造，避免依赖不同系统版本才有的枚举成员）
@@ -609,6 +667,36 @@ enum PlaceCategory: Equatable, Sendable {
         let cat = PlaceCategory(rawValue: rawValue)
         return cat == .other ? .gray : cat.tint
     }
+
+    /// 兜底映射：当调用方仅传入 PlaceCategory 枚举而未传 rawValue 时，仍可查询用户自定义覆盖
+    var defaultRawValue: String? {
+        switch self {
+        case .home: return "home"
+        case .school: return "school"
+        case .work: return "work"
+        case .food: return "restaurant"
+        case .cafe: return "cafe"
+        case .nightlife: return "nightlife"
+        case .shopping: return "mall"
+        case .landmark: return "sight"
+        case .museum: return "MKPOICategoryMuseum"
+        case .park: return "MKPOICategoryPark"
+        case .nature: return "MKPOICategoryNationalPark"
+        case .entertainment: return "MKPOICategoryTheater"
+        case .sports: return "MKPOICategoryFitnessCenter"
+        case .transport: return "MKPOICategoryPublicTransport"
+        case .airport: return "MKPOICategoryAirport"
+        case .hotel: return "hotel"
+        case .health: return "MKPOICategoryHospital"
+        case .hairSalon: return "hair_salon"
+        case .carService: return "car_service"
+        case .express: return "express"
+        case .wellness: return "wellness"
+        case .supermarket: return "supermarket"
+        case .arcade: return "entertainment"
+        case .other: return nil
+        }
+    }
 }
 
 /// 单个苹果原生地图类型的展示信息
@@ -618,7 +706,7 @@ struct PlaceCategoryOption: Identifiable, Equatable, Sendable {
     let symbol: String
 
     var category: PlaceCategory { PlaceCategory(rawValue: id) }
-    var tint: Color { category == .other ? .gray : category.tint }
+    var tint: Color { PlaceCategory.displayTint(forRawValue: id) }
 }
 
 /// 「更多类型」菜单的分组
@@ -772,26 +860,40 @@ enum Formatters {
         return "\(minutes)分钟"
     }
 
-    static func timeHM(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
+    private static let formatterLock = NSLock()
+    private static var formatterCache: [String: DateFormatter] = [:]
+
+    /// 线程安全的缓存 DateFormatter，避免视图滚动与刷新期间重复初始化 ICU 格式化器
+    static func string(_ date: Date, format: String, localeID: String = "zh_CN") -> String {
+        let key = "\(localeID)|\(format)"
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        let f: DateFormatter
+        if let cached = formatterCache[key] {
+            f = cached
+        } else {
+            let created = DateFormatter()
+            created.locale = Locale(identifier: localeID)
+            created.dateFormat = format
+            formatterCache[key] = created
+            f = created
+        }
         return f.string(from: date)
+    }
+
+    static func timeHM(_ date: Date) -> String {
+        string(date, format: "HH:mm", localeID: "en_US_POSIX")
     }
 
     static func dayTitle(_ date: Date) -> String {
         let cal = Calendar.current
         if cal.isDateInToday(date) { return "今天" }
         if cal.isDateInYesterday(date) { return "昨天" }
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = cal.isDate(date, equalTo: Date(), toGranularity: .year) ? "M月d日" : "yyyy年M月d日"
-        return f.string(from: date)
+        let fmt = cal.isDate(date, equalTo: Date(), toGranularity: .year) ? "M月d日" : "yyyy年M月d日"
+        return string(date, format: fmt)
     }
 
     static func weekdaySubtitle(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "yyyy年 · EEEE"
-        return f.string(from: date)
+        string(date, format: "yyyy年 · EEEE")
     }
 }
