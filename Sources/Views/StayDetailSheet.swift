@@ -2013,6 +2013,7 @@ struct PlaceRuleEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let stay: Stay
+    var preMatchedStayIDs: Set<UUID>? = nil
 
     @State private var ruleID: UUID?
     @State private var placeName: String = ""
@@ -2068,6 +2069,18 @@ struct PlaceRuleEditorSheet: View {
 
     private var effectiveCoord: CLLocationCoordinate2D {
         hasLoaded ? centerCoord : stay.coordinate
+    }
+
+    private var matchingVisits: [Stay] {
+        let centerLoc = CLLocation(latitude: effectiveCoord.latitude, longitude: effectiveCoord.longitude)
+        let targetName = activeTitle
+        return store.stays.filter { item in
+            if item.id == stay.id { return true }
+            if let seed = preMatchedStayIDs, seed.contains(item.id) { return true }
+            let d = item.location.distance(from: centerLoc)
+            return d <= radius || (item.displayName == targetName && d <= max(radius * 1.5, 220))
+        }
+        .sorted { $0.arrival > $1.arrival }
     }
 
     var body: some View {
@@ -2318,6 +2331,35 @@ struct PlaceRuleEditorSheet: View {
                     }
                     .padding(16)
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+
+                    // 5. 所有到访记录入口（对齐 Rond：点击查看按年月分组的清单，再点击单条进入 StayDetailSheet 修改/删除）
+                    let allVisits = matchingVisits
+                    NavigationLink {
+                        PlaceVisitsListView(
+                            placeTitle: activeTitle,
+                            centerCoordinate: coord,
+                            radius: radius,
+                            seedStayIDs: preMatchedStayIDs ?? Set(allVisits.map(\.id))
+                        )
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text("所有到访记录")
+                                .font(.body)
+                                .foregroundColor(.primary)
+                            Spacer()
+                            Text("\(allVisits.count)")
+                                .font(.body.monospacedDigit())
+                                .foregroundColor(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(Color(.tertiaryLabel))
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 15)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
                 .padding(16)
             }

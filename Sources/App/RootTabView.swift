@@ -79,7 +79,7 @@ struct RootTabView: View {
         switch tab {
         case .today: return "今天"
         case .world: return "足迹"
-        case .chinaMap: return "省市县"
+        case .chinaMap: return "地图"
         case .trips: return "旅程"
         case .stats: return "统计"
         }
@@ -99,9 +99,9 @@ struct RootTabView: View {
                 }
                 .tag(RootTab.world)
 
-            ChinaLightUpTabView(showingSettings: settingsBinding)
+            UnifiedMapTabView(showingSettings: settingsBinding)
                 .tabItem {
-                    Label("省市县", systemImage: "map.fill")
+                    Label("地图", systemImage: "map.fill")
                 }
                 .tag(RootTab.chinaMap)
 
