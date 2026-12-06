@@ -84,34 +84,32 @@ enum AppOrientationLock {
     }
 
     static func toggleOrientation() {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else { return }
-        let target: UIInterfaceOrientationMask = scene.interfaceOrientation.isLandscape ? .portrait : .landscapeRight
-        if WaytraceAppDelegate.orientationMask == .portrait {
-            WaytraceAppDelegate.orientationMask = .allButUpsideDown
-        }
-        for window in scene.windows {
-            window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
-            var presented = window.rootViewController?.presentedViewController
-            while let vc = presented {
-                vc.setNeedsUpdateOfSupportedInterfaceOrientations()
-                presented = vc.presentedViewController
+        let performToggle: @MainActor () -> Void = {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else { return }
+            let target: UIInterfaceOrientationMask = scene.interfaceOrientation.isLandscape ? .portrait : .landscapeRight
+            if WaytraceAppDelegate.orientationMask == .portrait {
+                WaytraceAppDelegate.orientationMask = .allButUpsideDown
             }
+            for window in scene.windows {
+                window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                var presented = window.rootViewController?.presentedViewController
+                while let vc = presented {
+                    vc.setNeedsUpdateOfSupportedInterfaceOrientations()
+                    presented = vc.presentedViewController
+                }
+            }
+            let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: target)
+            scene.requestGeometryUpdate(prefs) { _ in }
         }
-        let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: target)
-        scene.requestGeometryUpdate(prefs) { _ in }
-    }
 
-    private static func activeTransitionCoordinator(in scene: UIWindowScene) -> UIViewControllerTransitionCoordinator? {
-        for window in scene.windows {
-            if let tc = window.rootViewController?.transitionCoordinator { return tc }
-            var presented = window.rootViewController?.presentedViewController
-            while let vc = presented {
-                if let tc = vc.transitionCoordinator { return tc }
-                presented = vc.presentedViewController
+        if PresentationScheduler.isPresentationStackIdle() {
+            performToggle()
+        } else {
+            PresentationScheduler.whenReady {
+                performToggle()
             }
         }
-        return nil
     }
 
     private static func applyOrientationUpdate(in scene: UIWindowScene, forcePortrait: Bool) {
@@ -130,17 +128,25 @@ enum AppOrientationLock {
     }
 
     private static func notifyOrientationUpdate(forcePortrait: Bool) {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        for scene in scenes {
-            if forcePortrait, let tc = activeTransitionCoordinator(in: scene) {
-                tc.animate(alongsideTransition: nil) { _ in
-                    DispatchQueue.main.async {
-                        guard activeLandscapeTokens.isEmpty else { return }
-                        applyOrientationUpdate(in: scene, forcePortrait: true)
-                    }
-                }
-            } else {
+        let applyAll: @MainActor () -> Void = {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            for scene in scenes {
                 applyOrientationUpdate(in: scene, forcePortrait: forcePortrait)
+            }
+        }
+
+        if forcePortrait {
+            // 退场期间不打断 UIKit transitionCoordinator，先让出 1 帧并等待呈现栈彻底空闲后再恢复竖屏
+            PresentationScheduler.afterDismiss {
+                guard activeLandscapeTokens.isEmpty else { return }
+                applyAll()
+            }
+        } else if PresentationScheduler.isPresentationStackIdle() {
+            applyAll()
+        } else {
+            PresentationScheduler.whenReady {
+                guard !activeLandscapeTokens.isEmpty else { return }
+                applyAll()
             }
         }
     }

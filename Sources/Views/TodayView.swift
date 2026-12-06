@@ -2143,15 +2143,22 @@ private struct MoveDetailSheet: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
-                        if selectedMode != (chunks.first?.mode ?? selectedMode) {
-                            for chunk in chunks {
-                                store.updateChunkMode(id: chunk.id, mode: selectedMode)
-                            }
+                        let targetChunks = chunks
+                        let targetMode = selectedMode
+                        let changed = targetMode != (targetChunks.first?.mode ?? targetMode)
+                        if changed {
                             Haptics.success()
                         } else {
                             Haptics.selection()
                         }
                         dismiss()
+                        if changed {
+                            PresentationScheduler.afterDismiss {
+                                for chunk in targetChunks {
+                                    store.updateChunkMode(id: chunk.id, mode: targetMode)
+                                }
+                            }
+                        }
                     } label: {
                         Image(systemName: "checkmark")
                             .font(.subheadline.weight(.bold))
@@ -2163,10 +2170,16 @@ private struct MoveDetailSheet: View {
             }
             .confirmationDialog("确定删除这组轨迹吗？", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
                 Button("删除", role: .destructive) {
-                    for chunk in chunks {
-                        store.deleteChunk(id: chunk.id)
+                    let targetChunks = chunks
+                    Haptics.success()
+                    PresentationScheduler.afterDismiss {
+                        dismiss()
+                        PresentationScheduler.afterDismiss {
+                            for chunk in targetChunks {
+                                store.deleteChunk(id: chunk.id)
+                            }
+                        }
                     }
-                    dismiss()
                 }
                 Button("取消", role: .cancel) {}
             }
@@ -2864,16 +2877,22 @@ private struct MergeStaysSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("合并") {
                         let ids = Set(orderedStays.map(\.id))
-                        if let result = store.mergeStays(
-                            ids: ids,
-                            preferredPlaceStayID: selectedPlaceStayID,
-                            preferredCategoryRaw: selectedCategoryRaw,
-                            preferredIsLandmark: selectedIsLandmark
-                        ) {
-                            Haptics.success()
-                            onMerged(result.merged, result.removedIDs)
-                        }
+                        let preferredStayID = selectedPlaceStayID
+                        let preferredCat = selectedCategoryRaw
+                        let preferredLandmark = selectedIsLandmark
+                        let callback = onMerged
+                        Haptics.success()
                         dismiss()
+                        PresentationScheduler.afterDismiss {
+                            if let result = store.mergeStays(
+                                ids: ids,
+                                preferredPlaceStayID: preferredStayID,
+                                preferredCategoryRaw: preferredCat,
+                                preferredIsLandmark: preferredLandmark
+                            ) {
+                                callback(result.merged, result.removedIDs)
+                            }
+                        }
                     }
                     .fontWeight(.semibold)
                     .disabled(orderedStays.count < 2)
