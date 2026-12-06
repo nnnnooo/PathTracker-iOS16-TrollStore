@@ -289,6 +289,22 @@ enum TrackTidy {
         var result = Result()
 
         let selectedDrift = plan.driftItems.filter { selection.driftIDs.contains($0.id) }
+        var stayIDsToDelete = Set<UUID>()
+        for item in plan.shortImportedStays where selection.shortStayIDs.contains(item.id) {
+            stayIDsToDelete.insert(item.stay.id)
+        }
+        for item in plan.overlappingPhotoStays where selection.overlapStayIDs.contains(item.id) {
+            stayIDsToDelete.insert(item.stay.id)
+        }
+        let selectedDwells = plan.newDwells
+            .filter { selection.dwellIDs.contains($0.id) }
+            .map(\.dwell)
+
+        // 整理轨迹高危改动前先自动保存一份本地快照
+        if !selectedDrift.isEmpty || !stayIDsToDelete.isEmpty || !selectedDwells.isEmpty {
+            store.createAutoBackup(reason: .beforeTrackTidy, skipIfEmpty: true)
+        }
+
         var insertChunks: [TrackChunk] = []
         for item in selectedDrift {
             for id in item.deleteIDs {
@@ -302,21 +318,11 @@ enum TrackTidy {
             store.insertChunksBatch(insertChunks)
         }
 
-        var stayIDsToDelete = Set<UUID>()
-        for item in plan.shortImportedStays where selection.shortStayIDs.contains(item.id) {
-            stayIDsToDelete.insert(item.stay.id)
-        }
-        for item in plan.overlappingPhotoStays where selection.overlapStayIDs.contains(item.id) {
-            stayIDsToDelete.insert(item.stay.id)
-        }
         if !stayIDsToDelete.isEmpty {
-            store.deleteStays(ids: stayIDsToDelete)
+            store.deleteStays(ids: stayIDsToDelete, createAutoBackup: false)
             result.removedPlaces = stayIDsToDelete.count
         }
 
-        let selectedDwells = plan.newDwells
-            .filter { selection.dwellIDs.contains($0.id) }
-            .map(\.dwell)
         if !selectedDwells.isEmpty {
             result.places = ImportedPlaces.add(selectedDwells, to: store)
         }

@@ -352,7 +352,7 @@ final class DataStore: ObservableObject {
             updateStaysBatch(Array(toUpdate.values))
         }
         if !toDelete.isEmpty {
-            deleteStays(ids: toDelete)
+            deleteStays(ids: toDelete, createAutoBackup: false)
         }
     }
 
@@ -768,62 +768,312 @@ final class DataStore: ObservableObject {
         return target
     }
 
+    // MARK: - Anti-Data-Loss Fuse (Auto Local Snapshots & SQLite Integrity Validation)
+
+    enum AutoBackupReason: String, CaseIterable, Sendable {
+        case dailyColdStart    = "daily"
+        case beforeRestore     = "before_restore"
+        case beforeMerge       = "before_merge"
+        case beforeTrackTidy   = "before_tidy"
+        case beforeClearAll    = "before_clear"
+        case beforeBatchDelete = "before_batch_delete"
+        case manual            = "manual"
+
+        var title: String {
+            switch self {
+            case .dailyColdStart:    return "每日冷启动自动快照"
+            case .beforeRestore:     return "覆盖恢复前自动快照"
+            case .beforeMerge:       return "合并恢复前自动快照"
+            case .beforeTrackTidy:   return "整理轨迹前自动快照"
+            case .beforeClearAll:    return "清空数据前自动快照"
+            case .beforeBatchDelete: return "批量删除地点前自动快照"
+            case .manual:            return "手动创建本地快照"
+            }
+        }
+    }
+
+    struct AutoBackupSnapshot: Identifiable, Sendable {
+        let id: String
+        let url: URL
+        let createdAt: Date
+        let reasonTitle: String
+        let fileSize: Int64
+        let chunkCount: Int
+        let stayCount: Int
+        let tripCount: Int
+    }
+
+    static let maxAutoBackupCount = 5
+    private static let dailyAutoBackupDefaultsKey = "wt16.autobackup.lastDailyKey"
+
+    var autoBackupsDirectoryURL: URL {
+        dbURL.deletingLastPathComponent().appendingPathComponent("AutoBackups", isDirectory: true)
+    }
+
+    /// 在高危操作前或每日首次冷启动时静默创建一份独立单文件 SQLite 快照，并滚动保留最近 5 份。
+    @discardableResult
+    func createAutoBackup(reason: AutoBackupReason, skipIfEmpty: Bool = true) -> AutoBackupSnapshot? {
+        if skipIfEmpty && chunks.isEmpty && stays.isEmpty && trips.isEmpty {
+            return nil
+        }
+        let fm = FileManager.default
+        let dir = autoBackupsDirectoryURL
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        snapshotAuxiliaryStateIntoDB()
+        execute("PRAGMA wal_checkpoint(TRUNCATE);")
+
+        let tsFormatter = DateFormatter()
+        tsFormatter.locale = Locale(identifier: "en_US_POSIX")
+        tsFormatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = tsFormatter.string(from: Date())
+        var fileName = "auto-\(stamp)-\(reason.rawValue).sqlite"
+        var targetURL = dir.appendingPathComponent(fileName)
+        if fm.fileExists(atPath: targetURL.path) {
+            let shortID = String(UUID().uuidString.prefix(4))
+            fileName = "auto-\(stamp)-\(shortID)-\(reason.rawValue).sqlite"
+            targetURL = dir.appendingPathComponent(fileName)
+        }
+
+        let escapedPath = targetURL.path.replacingOccurrences(of: "'", with: "''")
+        var created = false
+        if let db, sqlite3_exec(db, "VACUUM INTO '\(escapedPath)';", nil, nil, nil) == SQLITE_OK,
+           fm.fileExists(atPath: targetURL.path) {
+            created = true
+        } else {
+            do {
+                try fm.copyItem(at: dbURL, to: targetURL)
+                var outDB: OpaquePointer?
+                if sqlite3_open_v2(targetURL.path, &outDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let outDB {
+                    sqlite3_exec(outDB, "PRAGMA journal_mode=DELETE;", nil, nil, nil)
+                    sqlite3_close(outDB)
+                    try? fm.removeItem(atPath: targetURL.path + "-wal")
+                    try? fm.removeItem(atPath: targetURL.path + "-shm")
+                }
+                created = fm.fileExists(atPath: targetURL.path)
+            } catch {
+                created = false
+            }
+        }
+
+        guard created else { return nil }
+        pruneOldAutoBackups(keeping: Self.maxAutoBackupCount)
+        return Self.inspectAutoBackupFile(at: targetURL)
+    }
+
+    /// 每天首次冷启动打开主库后静默备份一份（每日最多 1 份，空库跳过）。
+    func performDailyColdStartBackupIfNeeded() {
+        guard !chunks.isEmpty || !stays.isEmpty || !trips.isEmpty else { return }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        let todayKey = f.string(from: Date())
+        let ud = UserDefaults.standard
+        guard ud.string(forKey: Self.dailyAutoBackupDefaultsKey) != todayKey else { return }
+        if createAutoBackup(reason: .dailyColdStart, skipIfEmpty: true) != nil {
+            ud.set(todayKey, forKey: Self.dailyAutoBackupDefaultsKey)
+        }
+    }
+
+    /// 列出本地自动快照（最新在前，最多保留 5 份）。
+    func listAutoBackups() -> [AutoBackupSnapshot] {
+        let fm = FileManager.default
+        let dir = autoBackupsDirectoryURL
+        guard let files = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+
+        let sqliteFiles = files.filter { $0.pathExtension.lowercased() == "sqlite" }
+        let snapshots = sqliteFiles.compactMap { Self.inspectAutoBackupFile(at: $0) }
+        return snapshots.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    func deleteAutoBackup(_ snapshot: AutoBackupSnapshot) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: snapshot.url)
+        try? fm.removeItem(atPath: snapshot.url.path + "-wal")
+        try? fm.removeItem(atPath: snapshot.url.path + "-shm")
+    }
+
+    private func pruneOldAutoBackups(keeping maxCount: Int) {
+        let fm = FileManager.default
+        let dir = autoBackupsDirectoryURL
+        guard let files = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        let sorted = files
+            .filter { $0.pathExtension.lowercased() == "sqlite" }
+            .sorted { a, b in
+                let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if da != db { return da > db }
+                return a.lastPathComponent > b.lastPathComponent
+            }
+
+        guard sorted.count > maxCount else { return }
+        for oldURL in sorted.dropFirst(maxCount) {
+            try? fm.removeItem(at: oldURL)
+            try? fm.removeItem(atPath: oldURL.path + "-wal")
+            try? fm.removeItem(atPath: oldURL.path + "-shm")
+        }
+    }
+
+    nonisolated private static func inspectAutoBackupFile(at url: URL) -> AutoBackupSnapshot? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return nil }
+        let attrs = try? fm.attributesOfItem(atPath: url.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let modDate = (attrs?[.modificationDate] as? Date) ?? Date()
+
+        let stem = url.deletingPathExtension().lastPathComponent
+        let reasonTitle: String = {
+            if let reason = AutoBackupReason.allCases.first(where: { stem.hasSuffix("-" + $0.rawValue) }) {
+                return reason.title
+            }
+            return "自动本地快照"
+        }()
+
+        var chunkCount = 0
+        var stayCount = 0
+        var tripCount = 0
+        var db: OpaquePointer?
+        if sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db {
+            defer { sqlite3_close(db) }
+            chunkCount = queryTableCount(db: db, table: "track_chunks") ?? 0
+            stayCount = queryTableCount(db: db, table: "stays") ?? 0
+            tripCount = queryTableCount(db: db, table: "trips") ?? 0
+        }
+
+        return AutoBackupSnapshot(
+            id: url.lastPathComponent,
+            url: url,
+            createdAt: modDate,
+            reasonTitle: reasonTitle,
+            fileSize: size,
+            chunkCount: chunkCount,
+            stayCount: stayCount,
+            tripCount: tripCount
+        )
+    }
+
+    nonisolated private static func queryTableCount(db: OpaquePointer, table: String) -> Int? {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM \(table);", -1, &stmt, nil) == SQLITE_OK else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return Int(sqlite3_column_int64(stmt, 0))
+    }
+
+    /// 在动主库之前对备份临时副本执行 `PRAGMA quick_check` + 核心表可读性校验。
+    /// 返回 `nil` 表示通过；返回非空中文错误字符串表示应立即中止并保持原主库完好无损。
+    nonisolated static func validateSQLiteBackup(at tempURL: URL) -> String? {
+        var testDB: OpaquePointer?
+        let openRC = sqlite3_open_v2(tempURL.path, &testDB, SQLITE_OPEN_READWRITE, nil)
+        guard openRC == SQLITE_OK, let testDB else {
+            let msg = testDB.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "code \(openRC)"
+            if let testDB { sqlite3_close(testDB) }
+            return "无法打开 SQLite 数据库（\(msg)），原本地数据未受影响。"
+        }
+        defer { sqlite3_close(testDB) }
+
+        // 兼容旧版 WAL 头部文件，先转为 DELETE 日志模式
+        sqlite3_exec(testDB, "PRAGMA journal_mode=DELETE;", nil, nil, nil)
+
+        // 1. PRAGMA quick_check 结构完整性校验
+        var qcStmt: OpaquePointer?
+        let qcPrep = sqlite3_prepare_v2(testDB, "PRAGMA quick_check;", -1, &qcStmt, nil)
+        guard qcPrep == SQLITE_OK else {
+            let err = String(cString: sqlite3_errmsg(testDB))
+            sqlite3_finalize(qcStmt)
+            return "备份文件已损坏（无法执行 PRAGMA quick_check：\(err)），已中止操作，原本地数据完好无损。"
+        }
+        var qcRows: [String] = []
+        while sqlite3_step(qcStmt) == SQLITE_ROW {
+            if let cStr = sqlite3_column_text(qcStmt, 0) {
+                qcRows.append(String(cString: cStr))
+            }
+        }
+        sqlite3_finalize(qcStmt)
+
+        guard !qcRows.isEmpty, qcRows.allSatisfy({ $0.lowercased() == "ok" }) else {
+            let detail = qcRows.first ?? "无返回结果"
+            return "备份文件完整性校验未通过（PRAGMA quick_check：\(detail)），已中止恢复，原本地数据完好无损。"
+        }
+
+        // 2. 校验核心数据表（track_chunks、stays）存在且可读
+        var tableNames = Set<String>()
+        var tblStmt: OpaquePointer?
+        if sqlite3_prepare_v2(
+            testDB,
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('track_chunks','stays');",
+            -1,
+            &tblStmt,
+            nil
+        ) == SQLITE_OK {
+            while sqlite3_step(tblStmt) == SQLITE_ROW {
+                if let cStr = sqlite3_column_text(tblStmt, 0) {
+                    tableNames.insert(String(cString: cStr))
+                }
+            }
+        }
+        sqlite3_finalize(tblStmt)
+
+        guard tableNames.contains("track_chunks") && tableNames.contains("stays") else {
+            return "文件不是有效的漫迹16 数据库备份（缺少 track_chunks 或 stays 核心数据表）。如果是 Rond 备份，请使用「导入 Rond 数据」。"
+        }
+
+        guard queryTableCount(db: testDB, table: "track_chunks") != nil,
+              queryTableCount(db: testDB, table: "stays") != nil else {
+            return "备份文件核心表（track_chunks / stays）无法正常读取，已中止恢复，原本地数据完好无损。"
+        }
+
+        return nil
+    }
+
     func restoreBackup(from sourceURL: URL) -> (success: Bool, errorMessage: String?) {
         let accessed = sourceURL.startAccessingSecurityScopedResource()
         defer { if accessed { sourceURL.stopAccessingSecurityScopedResource() } }
 
         let fm = FileManager.default
         let tempURL = fm.temporaryDirectory.appendingPathComponent("waytrace16-restore-\(UUID().uuidString).sqlite")
-        let backupOldURL = fm.temporaryDirectory.appendingPathComponent("waytrace16-old-\(UUID().uuidString).sqlite")
+        let stagedURL = dbURL.deletingLastPathComponent().appendingPathComponent("waytrace16-staged-\(UUID().uuidString).sqlite")
         defer {
             try? fm.removeItem(at: tempURL)
             try? fm.removeItem(atPath: tempURL.path + "-wal")
             try? fm.removeItem(atPath: tempURL.path + "-shm")
-            try? fm.removeItem(at: backupOldURL)
+            try? fm.removeItem(at: stagedURL)
+            try? fm.removeItem(atPath: stagedURL.path + "-wal")
+            try? fm.removeItem(atPath: stagedURL.path + "-shm")
         }
 
-        // 1. 先拷贝到临时路径，以 READWRITE 打开以兼容旧版 WAL 头部的 .sqlite 备份文件
+        // 1. 先拷贝到临时路径，在不碰主库的前提下执行 PRAGMA quick_check + 核心表可读性校验
         do {
             try fm.copyItem(at: sourceURL, to: tempURL)
         } catch {
             return (false, "无法读取所选文件：\(error.localizedDescription)")
         }
 
-        var testDB: OpaquePointer?
-        let openRC = sqlite3_open_v2(tempURL.path, &testDB, SQLITE_OPEN_READWRITE, nil)
-        guard openRC == SQLITE_OK, let testDB else {
-            let msg = testDB.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "code \(openRC)"
-            if let testDB { sqlite3_close(testDB) }
-            return (false, "无法打开 SQLite 数据库（\(msg)）")
+        if let validationError = Self.validateSQLiteBackup(at: tempURL) {
+            return (false, validationError)
         }
 
-        // 兼容旧版 WAL 头部文件，先转为 DELETE 模式再校验主表
-        sqlite3_exec(testDB, "PRAGMA journal_mode=DELETE;", nil, nil, nil)
+        // 2. 校验全部通过后，高危替换前先自动保存一份本地快照
+        createAutoBackup(reason: .beforeRestore, skipIfEmpty: true)
 
-        var hasSchema = false
-        var stmt: OpaquePointer?
-        let prepRC = sqlite3_prepare_v2(
-            testDB,
-            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('stays','track_chunks','trips');",
-            -1,
-            &stmt,
-            nil
-        )
-        if prepRC == SQLITE_OK {
-            hasSchema = (sqlite3_step(stmt) == SQLITE_ROW)
-        }
-        let prepErr = prepRC == SQLITE_OK ? nil : String(cString: sqlite3_errmsg(testDB))
-        sqlite3_finalize(stmt)
-        sqlite3_close(testDB)
-
-        guard hasSchema else {
-            if let prepErr {
-                return (false, "数据库校验失败：\(prepErr)")
-            }
-            return (false, "文件不是有效的漫迹16 数据库备份（缺少主数据表）。")
+        // 3. 将校验通过的副本暂存到主库同目录，确保 replaceItemAt 同卷原子替换（严禁先删旧库再拷新库）
+        do {
+            try fm.copyItem(at: tempURL, to: stagedURL)
+        } catch {
+            return (false, "准备原子替换副本失败：\(error.localizedDescription)，原本地数据未受影响。")
         }
 
-        // 2. 备份当前数据库后再替换，失败则自动回滚
         execute("PRAGMA wal_checkpoint(TRUNCATE);")
         if let db {
             sqlite3_close(db)
@@ -831,13 +1081,15 @@ final class DataStore: ObservableObject {
         }
         let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
         let shmURL = URL(fileURLWithPath: dbURL.path + "-shm")
-        try? fm.copyItem(at: dbURL, to: backupOldURL)
 
         do {
+            if fm.fileExists(atPath: dbURL.path) {
+                _ = try fm.replaceItemAt(dbURL, withItemAt: stagedURL, backupItemName: nil, options: [])
+            } else {
+                try fm.moveItem(at: stagedURL, to: dbURL)
+            }
             try? fm.removeItem(at: walURL)
             try? fm.removeItem(at: shmURL)
-            try? fm.removeItem(at: dbURL)
-            try fm.copyItem(at: tempURL, to: dbURL)
             openDatabase()
             createTables()
             reloadAll()
@@ -848,14 +1100,10 @@ final class DataStore: ObservableObject {
             let extraSummary = extras.isEmpty ? nil : extras.joined(separator: "、")
             return (true, extraSummary)
         } catch {
-            if fm.fileExists(atPath: backupOldURL.path) {
-                try? fm.removeItem(at: dbURL)
-                try? fm.copyItem(at: backupOldURL, to: dbURL)
-            }
             openDatabase()
             createTables()
             reloadAll()
-            return (false, "替换本地数据库失败：\(error.localizedDescription)")
+            return (false, "原子替换本地数据库失败：\(error.localizedDescription)，原本地数据完好无损。")
         }
     }
 
@@ -879,6 +1127,13 @@ final class DataStore: ObservableObject {
             return (false, "无法读取所选备份文件：\(error.localizedDescription)")
         }
 
+        if let validationError = Self.validateSQLiteBackup(at: tempURL) {
+            return (false, validationError)
+        }
+
+        // 合并写入前先自动保存本地快照
+        createAutoBackup(reason: .beforeMerge, skipIfEmpty: true)
+
         var srcDB: OpaquePointer?
         guard sqlite3_open_v2(tempURL.path, &srcDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let srcDB else {
             if let srcDB { sqlite3_close(srcDB) }
@@ -886,17 +1141,6 @@ final class DataStore: ObservableObject {
         }
         defer { sqlite3_close(srcDB) }
         sqlite3_exec(srcDB, "PRAGMA journal_mode=DELETE;", nil, nil, nil)
-
-        // Validate schema
-        var hasSchema = false
-        var checkStmt: OpaquePointer?
-        if sqlite3_prepare_v2(srcDB, "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('stays','track_chunks','trips');", -1, &checkStmt, nil) == SQLITE_OK {
-            hasSchema = (sqlite3_step(checkStmt) == SQLITE_ROW)
-        }
-        sqlite3_finalize(checkStmt)
-        guard hasSchema else {
-            return (false, "文件不是有效的漫迹16 数据库备份（缺少主数据表）。")
-        }
 
         // Earliest timestamp of existing local data (to close stale open stays imported from an older backup)
         let backupExportedAt = readBackupExportedAt(from: srcDB, fallbackFileURL: sourceURL)
@@ -1195,6 +1439,11 @@ final class DataStore: ObservableObject {
             return (false, err)
         }
 
+        // 写入主库前自动保存一份本地快照
+        onProgress(0.42, "正在创建恢复前自动快照…")
+        await Task.yield()
+        createAutoBackup(reason: .beforeMerge, skipIfEmpty: true)
+
         // 2. 分批写入轨迹切片
         if !payload.chunks.isEmpty {
             let totalChunks = payload.chunks.count
@@ -1398,6 +1647,11 @@ final class DataStore: ObservableObject {
             return String(cString: cStr)
         }
 
+        report(0.08, "正在校验备份完整性（PRAGMA quick_check）…")
+        if let validationError = Self.validateSQLiteBackup(at: tempURL) {
+            return ParsedBackupPayload(chunks: [], stays: [], backupOpenIDs: [], trips: [], privacyZones: [], placeRules: [], exportedAt: nil, auxBlobs: [:], errorMessage: validationError)
+        }
+
         var srcDB: OpaquePointer?
         guard sqlite3_open_v2(tempURL.path, &srcDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let srcDB else {
             if let srcDB { sqlite3_close(srcDB) }
@@ -1405,16 +1659,6 @@ final class DataStore: ObservableObject {
         }
         defer { sqlite3_close(srcDB) }
         sqlite3_exec(srcDB, "PRAGMA journal_mode=DELETE;", nil, nil, nil)
-
-        var hasSchema = false
-        var checkStmt: OpaquePointer?
-        if sqlite3_prepare_v2(srcDB, "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('stays','track_chunks','trips');", -1, &checkStmt, nil) == SQLITE_OK {
-            hasSchema = (sqlite3_step(checkStmt) == SQLITE_ROW)
-        }
-        sqlite3_finalize(checkStmt)
-        guard hasSchema else {
-            return ParsedBackupPayload(chunks: [], stays: [], backupOpenIDs: [], trips: [], privacyZones: [], placeRules: [], exportedAt: nil, auxBlobs: [:], errorMessage: "文件不是有效的漫迹16 数据库备份（缺少主数据表）。如果是 Rond 备份，请使用下方「导入 Rond 数据」。")
-        }
 
         report(0.12, "正在读取轨迹切片…")
         var addedChunks: [TrackChunk] = []
@@ -1763,8 +2007,11 @@ final class DataStore: ObservableObject {
         stays.removeAll { $0.id == id }
     }
 
-    func deleteStays(ids: Set<UUID>) {
+    func deleteStays(ids: Set<UUID>, createAutoBackup: Bool = true) {
         guard let db, !ids.isEmpty else { return }
+        if createAutoBackup && ids.count >= 2 {
+            self.createAutoBackup(reason: .beforeBatchDelete, skipIfEmpty: true)
+        }
         for existing in stays where ids.contains(existing.id) && existing.isFromPhotos {
             DeletedPhotoVisits.remember(existing)
         }
@@ -1832,7 +2079,7 @@ final class DataStore: ObservableObject {
         let removeIDs = Set(targets.map(\.id).filter { $0 != survivorID })
         // 必须先删除被合并的旧记录再写入 merged，最后才执行重叠检查，防止 sanitizeOverlappingStays 把 merged 与待删旧记录冲突后双双删掉
         if !removeIDs.isEmpty {
-            deleteStays(ids: removeIDs)
+            deleteStays(ids: removeIDs, createAutoBackup: false)
         }
         upsertStay(merged, notify: false)
         stays.sort { $0.arrival > $1.arrival }
@@ -2040,6 +2287,7 @@ final class DataStore: ObservableObject {
     }
 
     func deleteAllData() {
+        createAutoBackup(reason: .beforeClearAll, skipIfEmpty: true)
         execute("DELETE FROM track_chunks;")
         execute("DELETE FROM stays;")
         execute("DELETE FROM trips;")

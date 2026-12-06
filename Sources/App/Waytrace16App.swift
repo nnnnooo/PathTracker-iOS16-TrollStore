@@ -11,6 +11,7 @@ final class WaytraceAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        CrashBlackbox.shared.install()
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         let resumeAction = UNNotificationAction(
@@ -269,16 +270,22 @@ struct Waytrace16App: App {
                     Task { await StintPhotoFetcher.shared.invalidateCaches() }
                 }
                 .onAppear {
+                    CrashBlackbox.shared.setAppForegroundActive(scenePhase == .active)
                     tagger.enqueue()
                     Task {
                         await requestInitialPermissionsIfNeeded()
                         await PhotoFootprints.importNewPhotosIfEnabled(into: store, tagger: tagger)
+                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                        await MainActor.run {
+                            store.performDailyColdStartBackupIfNeeded()
+                        }
                     }
                 }
         }
         .onChange(of: scenePhase) { phase in
             switch phase {
             case .active:
+                CrashBlackbox.shared.setAppForegroundActive(true)
                 engine.refreshState()
                 liveActivity.refreshSupport()
                 liveActivity.sync()
@@ -289,12 +296,13 @@ struct Waytrace16App: App {
                     await PhotoFootprints.importNewPhotosIfEnabled(into: store, tagger: tagger)
                 }
             case .background:
+                CrashBlackbox.shared.setAppForegroundActive(false)
                 engine.persistNow()
                 ChinaGeoLoader.releaseMemoryCaches()
                 TripsMemoryCleaner.releaseMemoryCaches()
                 Task { await StintPhotoFetcher.shared.invalidateCaches() }
             default:
-                break
+                CrashBlackbox.shared.setAppForegroundActive(false)
             }
         }
     }
