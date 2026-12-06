@@ -216,12 +216,16 @@ struct SettingsView: View {
                 case .tidyPreview(let plan):
                     TrackTidyPreviewSheet(plan: plan) { selection in
                         activeSheet = nil
-                        commitTrackTidy(plan: plan, selection: selection)
+                        PresentationScheduler.afterDismiss {
+                            commitTrackTidy(plan: plan, selection: selection)
+                        }
                     }
                 case .photoFixPreview(let candidates):
                     PhotoManualLocationFixPreviewSheet(candidates: candidates) { retagUnlabeled in
                         activeSheet = nil
-                        commitPhotoManualLocationFix(candidates: candidates, retagUnlabeled: retagUnlabeled)
+                        PresentationScheduler.afterDismiss {
+                            commitPhotoManualLocationFix(candidates: candidates, retagUnlabeled: retagUnlabeled)
+                        }
                     }
                 }
             }
