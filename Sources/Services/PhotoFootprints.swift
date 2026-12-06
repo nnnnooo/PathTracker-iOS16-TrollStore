@@ -832,6 +832,28 @@ enum DeletedPhotoVisits {
         UserDefaults.standard.removeObject(forKey: key)
     }
 
+    static func exportRawRows() -> [[Double]] {
+        stored
+    }
+
+    static func restoreRawRows(_ incoming: [[Double]], merge: Bool) {
+        let valid = incoming.filter { $0.count == 4 && $0.allSatisfy(\.isFinite) }
+        if !merge {
+            UserDefaults.standard.set(Array(valid.suffix(limit)), forKey: key)
+            return
+        }
+        guard !valid.isEmpty else { return }
+        var combined = stored
+        var seen = Set(combined.map { "\(Int($0[0]))|\(Int($0[1]))|\(Int(($0[2] * 10_000).rounded()))|\(Int(($0[3] * 10_000).rounded()))" })
+        for row in valid {
+            let sig = "\(Int(row[0]))|\(Int(row[1]))|\(Int((row[2] * 10_000).rounded()))|\(Int((row[3] * 10_000).rounded()))"
+            if seen.insert(sig).inserted {
+                combined.append(row)
+            }
+        }
+        UserDefaults.standard.set(Array(combined.suffix(limit)), forKey: key)
+    }
+
     private static var stored: [[Double]] {
         UserDefaults.standard.array(forKey: key) as? [[Double]] ?? []
     }

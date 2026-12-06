@@ -145,6 +145,21 @@ final class DataStore: ObservableObject {
         sqlite3_exec(db, sql, nil, nil, nil)
     }
 
+    /// 在 SQLite 写事务（BEGIN IMMEDIATE）内原子执行批量写操作；任何步骤失败自动 ROLLBACK，避免半截写入或挂起事务导致后续写库失败。
+    @discardableResult
+    private func runTransaction(_ body: (OpaquePointer) -> Bool) -> Bool {
+        guard let db else { return false }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            return false
+        }
+        let ok = body(db)
+        if ok, sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK {
+            return true
+        }
+        sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+        return false
+    }
+
     func reloadAll() {
         self.chunks = fetchAllChunksFromDB()
         sanitizeCorruptedChunks()
@@ -275,6 +290,28 @@ final class DataStore: ObservableObject {
             let curEnd = cur.departure ?? Date.distantFuture
 
             if cur.arrival < prevEnd {
+                // 特殊保护：两条均未闭合（departure == nil）时，绝不能用较早的旧幽灵停留删掉更新的活跃 openStay
+                if prev.departure == nil && cur.departure == nil {
+                    if cur.arrival.timeIntervalSince(prev.arrival) >= 60 {
+                        prev.departure = cur.arrival
+                        kept[kept.count - 1] = prev
+                        toUpdate[prev.id] = prev
+                        kept.append(cur)
+                    } else if cur.isFromPhotos && !prev.isFromPhotos {
+                        if absorbUserMetadata(from: cur, into: &prev) {
+                            kept[kept.count - 1] = prev
+                            toUpdate[prev.id] = prev
+                        }
+                        toDelete.insert(cur.id)
+                    } else {
+                        if absorbUserMetadata(from: prev, into: &cur) {
+                            toUpdate[cur.id] = cur
+                        }
+                        toDelete.insert(prev.id)
+                        kept[kept.count - 1] = cur
+                    }
+                    continue
+                }
                 // 情况 1：cur 完全被 prev 包裹（例如长停留中间插进一条几分钟的漂移/照片停留）
                 if curEnd <= prevEnd {
                     if cur.isFromPhotos && !prev.isFromPhotos {
@@ -404,52 +441,68 @@ final class DataStore: ObservableObject {
 
     private func snapshotAuxiliaryStateIntoDB() {
         let encoder = JSONEncoder()
-        execute("BEGIN TRANSACTION;")
-        if let visasData = try? encoder.encode(VisaStore.shared.visas) {
-            writeBackupStateBlob(key: "visas", data: visasData)
-        }
-        if let borderData = try? encoder.encode(BorderStampOverrides.load()) {
-            writeBackupStateBlob(key: "border_overrides", data: borderData)
-        }
-        let chinaSnap = ChinaRegionsStore.shared.exportBackupSnapshot()
-        if let chinaData = try? encoder.encode(ChinaRegionsBackupPayload(areas: chinaSnap.payload, removed: chinaSnap.removed)) {
-            writeBackupStateBlob(key: "china_regions", data: chinaData)
-        }
-        let mustSeeSnap = MustSeeUserStore.shared.exportBackupSnapshot()
-        if let mustSeeData = try? encoder.encode(mustSeeSnap) {
-            writeBackupStateBlob(key: "must_see", data: mustSeeData)
-        }
-        if let blindBoxData = try? encoder.encode(BlindBoxStore.shared.savedPasses) {
-            writeBackupStateBlob(key: "blind_box", data: blindBoxData)
-        }
-        if let categoryPrefsData = try? encoder.encode(PlaceCategoryPreferences.shared.exportBackupSnapshot()) {
-            writeBackupStateBlob(key: "place_category_prefs", data: categoryPrefsData)
-        }
         let ud = UserDefaults.standard
-        let prefs = UserPrefsBackupPayload(
-            profileName: ud.string(forKey: "wt16.profile.name"),
-            profileSubtitle: ud.string(forKey: "wt16.profile.subtitle"),
-            nationality: ud.string(forKey: "wt16.profile.nationality"),
-            passportTheme: ud.string(forKey: "wt16.passport.theme"),
-            dismissedTrips: ud.stringArray(forKey: "wt16.trips.dismissedDiscovered"),
-            photosLocatedOnly: ud.object(forKey: StintPhotoFetcher.locatedOnlyKey) as? Bool,
-            journeyRoute: ud.string(forKey: "wt16.journey.route"),
-            hapticsEnabled: ud.object(forKey: Haptics.enabledKey) as? Bool,
-            pinnedCategories: PlaceCategoryPreferences.shared.pinned,
-            showOnThisDay: ud.object(forKey: "wt16.onThisDay.enabled") as? Bool
-        )
-        if let prefsData = try? encoder.encode(prefs) {
-            writeBackupStateBlob(key: "user_prefs", data: prefsData)
+        let visitRuleModes = ["stayOnly", "battery", "balanced", "precise", "continuous", "imported"]
+        var visitRulesMap: [String: Int] = [:]
+        for mode in visitRuleModes {
+            visitRulesMap[mode] = VisitRule.minutes(forModeRaw: mode)
         }
-        // 记录备份导出时间戳，恢复时用于判断备份中未结束的停留是否已经"过旧"
-        if let exportedAtData = try? encoder.encode(Date().timeIntervalSince1970) {
-            writeBackupStateBlob(key: "backup_exported_at", data: exportedAtData)
+        runTransaction { _ in
+            if let visasData = try? encoder.encode(VisaStore.shared.visas) {
+                writeBackupStateBlob(key: "visas", data: visasData)
+            }
+            if let borderData = try? encoder.encode(BorderStampOverrides.load()) {
+                writeBackupStateBlob(key: "border_overrides", data: borderData)
+            }
+            let chinaSnap = ChinaRegionsStore.shared.exportBackupSnapshot()
+            if let chinaData = try? encoder.encode(ChinaRegionsBackupPayload(areas: chinaSnap.payload, removed: chinaSnap.removed)) {
+                writeBackupStateBlob(key: "china_regions", data: chinaData)
+            }
+            let mustSeeSnap = MustSeeUserStore.shared.exportBackupSnapshot()
+            if let mustSeeData = try? encoder.encode(mustSeeSnap) {
+                writeBackupStateBlob(key: "must_see", data: mustSeeData)
+            }
+            if let blindBoxData = try? encoder.encode(BlindBoxStore.shared.savedPasses) {
+                writeBackupStateBlob(key: "blind_box", data: blindBoxData)
+            }
+            if let categoryPrefsData = try? encoder.encode(PlaceCategoryPreferences.shared.exportBackupSnapshot()) {
+                writeBackupStateBlob(key: "place_category_prefs", data: categoryPrefsData)
+            }
+            if let antiDriftData = try? encoder.encode(AntiDriftConfig.load()) {
+                writeBackupStateBlob(key: "anti_drift_config", data: antiDriftData)
+            }
+            if let visitRulesData = try? encoder.encode(visitRulesMap) {
+                writeBackupStateBlob(key: "visit_rules", data: visitRulesData)
+            }
+            let deletedPhotoRows = DeletedPhotoVisits.exportRawRows()
+            if !deletedPhotoRows.isEmpty, let deletedPhotoData = try? encoder.encode(deletedPhotoRows) {
+                writeBackupStateBlob(key: "deleted_photo_visits", data: deletedPhotoData)
+            }
+            let prefs = UserPrefsBackupPayload(
+                profileName: ud.string(forKey: "wt16.profile.name"),
+                profileSubtitle: ud.string(forKey: "wt16.profile.subtitle"),
+                nationality: ud.string(forKey: "wt16.profile.nationality"),
+                passportTheme: ud.string(forKey: "wt16.passport.theme"),
+                dismissedTrips: ud.stringArray(forKey: "wt16.trips.dismissedDiscovered"),
+                photosLocatedOnly: ud.object(forKey: StintPhotoFetcher.locatedOnlyKey) as? Bool,
+                journeyRoute: ud.string(forKey: "wt16.journey.route"),
+                hapticsEnabled: ud.object(forKey: Haptics.enabledKey) as? Bool,
+                pinnedCategories: PlaceCategoryPreferences.shared.pinned,
+                showOnThisDay: ud.object(forKey: "wt16.onThisDay.enabled") as? Bool
+            )
+            if let prefsData = try? encoder.encode(prefs) {
+                writeBackupStateBlob(key: "user_prefs", data: prefsData)
+            }
+            // 记录备份导出时间戳，恢复时用于判断备份中未结束的停留是否已经"过旧"
+            if let exportedAtData = try? encoder.encode(Date().timeIntervalSince1970) {
+                writeBackupStateBlob(key: "backup_exported_at", data: exportedAtData)
+            }
+            // 日历导出标记：换机恢复后避免把同一批记录重复写入系统日历
+            if let calendarData = try? encoder.encode(CalendarExportService.shared.exportBackupSnapshot()) {
+                writeBackupStateBlob(key: "calendar_exported_ids", data: calendarData)
+            }
+            return true
         }
-        // 日历导出标记：换机恢复后避免把同一批记录重复写入系统日历
-        if let calendarData = try? encoder.encode(CalendarExportService.shared.exportBackupSnapshot()) {
-            writeBackupStateBlob(key: "calendar_exported_ids", data: calendarData)
-        }
-        execute("COMMIT;")
     }
 
     // MARK: - Stale Restored Stay Handling
@@ -595,6 +648,20 @@ final class DataStore: ObservableObject {
             CalendarExportService.shared.restoreFromBackup(calendarIDs, merge: merge)
             if !calendarIDs.isEmpty { summary.append("日历导出标记（\(calendarIDs.count) 条）") }
         }
+        if let data = readBackupStateBlob(key: "anti_drift_config", from: targetDB),
+           let antiDrift = try? decoder.decode(AntiDriftConfig.self, from: data) {
+            antiDrift.save()
+        }
+        if let data = readBackupStateBlob(key: "visit_rules", from: targetDB),
+           let rulesMap = try? decoder.decode([String: Int].self, from: data) {
+            for (mode, mins) in rulesMap {
+                VisitRule.setMinutes(mins, forModeRaw: mode)
+            }
+        }
+        if let data = readBackupStateBlob(key: "deleted_photo_visits", from: targetDB),
+           let rows = try? decoder.decode([[Double]].self, from: data) {
+            DeletedPhotoVisits.restoreRawRows(rows, merge: merge)
+        }
         if let data = readBackupStateBlob(key: "user_prefs", from: targetDB),
            let prefs = try? decoder.decode(UserPrefsBackupPayload.self, from: data) {
             let ud = UserDefaults.standard
@@ -677,11 +744,20 @@ final class DataStore: ObservableObject {
            fm.fileExists(atPath: target.path) {
             created = true
         } else {
-            // 兜底直接拷贝并转换为 DELETE 日志模式
+            // 兜底拷贝主库及未合并的 WAL/SHM（防止 checkpoint busy 时丢失最新写入），再转换为独立 DELETE 模式
             do {
                 try fm.copyItem(at: dbURL, to: target)
+                let srcWal = dbURL.path + "-wal"
+                let srcShm = dbURL.path + "-shm"
+                if fm.fileExists(atPath: srcWal) {
+                    try? fm.copyItem(atPath: srcWal, toPath: target.path + "-wal")
+                }
+                if fm.fileExists(atPath: srcShm) {
+                    try? fm.copyItem(atPath: srcShm, toPath: target.path + "-shm")
+                }
                 var outDB: OpaquePointer?
                 if sqlite3_open_v2(target.path, &outDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let outDB {
+                    sqlite3_exec(outDB, "PRAGMA wal_checkpoint(TRUNCATE);", nil, nil, nil)
                     sqlite3_exec(outDB, "PRAGMA journal_mode=DELETE;", nil, nil, nil)
                     sqlite3_close(outDB)
                     try? fm.removeItem(atPath: target.path + "-wal")
@@ -744,7 +820,7 @@ final class DataStore: ObservableObject {
         if !scope.contains(.passportAndExtras) {
             sqlite3_exec(
                 outDB,
-                "DELETE FROM app_backup_state WHERE key IN ('visas','border_overrides','must_see','blind_box','place_category_prefs','calendar_exported_ids','user_prefs');",
+                "DELETE FROM app_backup_state WHERE key IN ('visas','border_overrides','must_see','blind_box','place_category_prefs','calendar_exported_ids','anti_drift_config','visit_rules','deleted_photo_visits','user_prefs');",
                 nil,
                 nil,
                 nil
@@ -778,6 +854,7 @@ final class DataStore: ObservableObject {
         case beforeClearAll    = "before_clear"
         case beforeBatchDelete = "before_batch_delete"
         case beforePhotoFix    = "before_photo_fix"
+        case beforeImport      = "before_import"
         case manual            = "manual"
 
         var title: String {
@@ -789,6 +866,7 @@ final class DataStore: ObservableObject {
             case .beforeClearAll:    return "清空数据前自动快照"
             case .beforeBatchDelete: return "批量删除地点前自动快照"
             case .beforePhotoFix:    return "相册坐标纠偏前自动快照"
+            case .beforeImport:      return "导入轨迹/Rond 前自动快照"
             case .manual:            return "手动创建本地快照"
             }
         }
@@ -845,8 +923,17 @@ final class DataStore: ObservableObject {
         } else {
             do {
                 try fm.copyItem(at: dbURL, to: targetURL)
+                let srcWal = dbURL.path + "-wal"
+                let srcShm = dbURL.path + "-shm"
+                if fm.fileExists(atPath: srcWal) {
+                    try? fm.copyItem(atPath: srcWal, toPath: targetURL.path + "-wal")
+                }
+                if fm.fileExists(atPath: srcShm) {
+                    try? fm.copyItem(atPath: srcShm, toPath: targetURL.path + "-shm")
+                }
                 var outDB: OpaquePointer?
                 if sqlite3_open_v2(targetURL.path, &outDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let outDB {
+                    sqlite3_exec(outDB, "PRAGMA wal_checkpoint(TRUNCATE);", nil, nil, nil)
                     sqlite3_exec(outDB, "PRAGMA journal_mode=DELETE;", nil, nil, nil)
                     sqlite3_close(outDB)
                     try? fm.removeItem(atPath: targetURL.path + "-wal")
@@ -1615,6 +1702,20 @@ final class DataStore: ObservableObject {
             CalendarExportService.shared.restoreFromBackup(calendarIDs, merge: merge)
             if !calendarIDs.isEmpty { summary.append("日历导出标记（\(calendarIDs.count) 条）") }
         }
+        if let data = blobs["anti_drift_config"],
+           let antiDrift = try? decoder.decode(AntiDriftConfig.self, from: data) {
+            antiDrift.save()
+        }
+        if let data = blobs["visit_rules"],
+           let rulesMap = try? decoder.decode([String: Int].self, from: data) {
+            for (mode, mins) in rulesMap {
+                VisitRule.setMinutes(mins, forModeRaw: mode)
+            }
+        }
+        if let data = blobs["deleted_photo_visits"],
+           let rows = try? decoder.decode([[Double]].self, from: data) {
+            DeletedPhotoVisits.restoreRawRows(rows, merge: merge)
+        }
         if let data = blobs["user_prefs"],
            let prefs = try? decoder.decode(UserPrefsBackupPayload.self, from: data) {
             let ud = UserDefaults.standard
@@ -1875,15 +1976,16 @@ final class DataStore: ObservableObject {
     }
 
     func insertChunksBatch(_ newChunks: [TrackChunk]) {
-        guard let db, !newChunks.isEmpty else { return }
+        guard !newChunks.isEmpty else { return }
         let sql = """
         INSERT OR REPLACE INTO track_chunks
         (id, start_date, end_date, distance, point_count, min_lat, max_lat, min_lon, max_lon, mode_raw, trip_id, points_data)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
-        execute("BEGIN TRANSACTION;")
-        var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+        let committed = runTransaction { db in
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(stmt) }
             for chunk in newChunks {
                 sqlite3_reset(stmt)
                 bindText(stmt, 1, chunk.id.uuidString)
@@ -1900,11 +2002,11 @@ final class DataStore: ObservableObject {
                 _ = chunk.pointsData.withUnsafeBytes { raw in
                     sqlite3_bind_blob(stmt, 12, raw.baseAddress, Int32(chunk.pointsData.count), SQLITE_TRANSIENT)
                 }
-                sqlite3_step(stmt)
+                if sqlite3_step(stmt) != SQLITE_DONE { return false }
             }
-            sqlite3_finalize(stmt)
+            return true
         }
-        execute("COMMIT;")
+        guard committed else { return }
 
         var map = Dictionary(uniqueKeysWithValues: chunks.map { ($0.id, $0) })
         for chunk in newChunks { map[chunk.id] = chunk }
@@ -1977,19 +2079,27 @@ final class DataStore: ObservableObject {
     }
 
     func insertStaysBatch(_ newStays: [Stay]) {
-        guard let db, !newStays.isEmpty else { return }
-        execute("BEGIN TRANSACTION;")
-        for stay in newStays { writeStayRow(stay, db: db) }
-        execute("COMMIT;")
+        guard !newStays.isEmpty else { return }
+        let committed = runTransaction { db in
+            for stay in newStays {
+                if !writeStayRow(stay, db: db) { return false }
+            }
+            return true
+        }
+        guard committed else { return }
         stays.append(contentsOf: newStays)
         stays.sort { $0.arrival > $1.arrival }
     }
 
     func updateStaysBatch(_ updated: [Stay]) {
-        guard let db, !updated.isEmpty else { return }
-        execute("BEGIN TRANSACTION;")
-        for stay in updated { writeStayRow(stay, db: db) }
-        execute("COMMIT;")
+        guard !updated.isEmpty else { return }
+        let committed = runTransaction { db in
+            for stay in updated {
+                if !writeStayRow(stay, db: db) { return false }
+            }
+            return true
+        }
+        guard committed else { return }
         var map = Dictionary(uniqueKeysWithValues: stays.map { ($0.id, $0) })
         for stay in updated { map[stay.id] = stay }
         stays = map.values.sorted { $0.arrival > $1.arrival }
@@ -2010,24 +2120,25 @@ final class DataStore: ObservableObject {
     }
 
     func deleteStays(ids: Set<UUID>, createAutoBackup: Bool = true) {
-        guard let db, !ids.isEmpty else { return }
+        guard !ids.isEmpty else { return }
         if createAutoBackup && ids.count >= 2 {
             self.createAutoBackup(reason: .beforeBatchDelete, skipIfEmpty: true)
         }
-        for existing in stays where ids.contains(existing.id) && existing.isFromPhotos {
-            DeletedPhotoVisits.remember(existing)
-        }
-        execute("BEGIN TRANSACTION;")
-        var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "DELETE FROM stays WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK {
+        let committed = runTransaction { db in
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "DELETE FROM stays WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(stmt) }
             for id in ids {
                 sqlite3_reset(stmt)
                 bindText(stmt, 1, id.uuidString)
-                sqlite3_step(stmt)
+                if sqlite3_step(stmt) != SQLITE_DONE { return false }
             }
+            return true
         }
-        sqlite3_finalize(stmt)
-        execute("COMMIT;")
+        guard committed else { return }
+        for existing in stays where ids.contains(existing.id) && existing.isFromPhotos {
+            DeletedPhotoVisits.remember(existing)
+        }
         stays.removeAll { ids.contains($0.id) }
     }
 
@@ -2696,7 +2807,8 @@ final class DataStore: ObservableObject {
 
     // MARK: - SQLite Helpers
 
-    private func writeStayRow(_ stay: Stay, db: OpaquePointer) {
+    @discardableResult
+    private func writeStayRow(_ stay: Stay, db: OpaquePointer) -> Bool {
         let sql = """
         INSERT OR REPLACE INTO stays
         (id, arrival, departure, latitude, longitude, sample_count, place_name, category_raw,
@@ -2705,7 +2817,7 @@ final class DataStore: ObservableObject {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
         defer { sqlite3_finalize(stmt) }
 
         bindText(stmt, 1, stay.id.uuidString)
@@ -2734,7 +2846,7 @@ final class DataStore: ObservableObject {
         bindOptionalText(stmt, 20, stay.moodRaw)
         bindOptionalText(stmt, 21, stay.district)
         sqlite3_bind_int(stmt, 22, stay.isUserLabeled ? 1 : 0)
-        sqlite3_step(stmt)
+        return sqlite3_step(stmt) == SQLITE_DONE
     }
 
     private func fetchAllChunksFromDB() -> [TrackChunk] {
