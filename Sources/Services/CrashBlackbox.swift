@@ -11,6 +11,9 @@ private var blackboxPreviousExceptionHandler: (@convention(c) (NSException) -> V
 private let blackboxStateBufferSize = 256
 private let blackboxPageBuffer = UnsafeMutablePointer<CChar>.allocate(capacity: blackboxStateBufferSize)
 private let blackboxModalBuffer = UnsafeMutablePointer<CChar>.allocate(capacity: blackboxStateBufferSize)
+private let blackboxIntBuffer = UnsafeMutablePointer<CChar>.allocate(capacity: 32)
+private let blackboxMaxFrames: Int32 = 64
+private let blackboxFramesBuffer = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: Int(blackboxMaxFrames))
 private var blackboxWindowCount: Int32 = 0
 private var blackboxDidInitBuffers = false
 
@@ -19,10 +22,12 @@ private func blackboxInitStaticBuffersIfNeeded() {
     blackboxDidInitBuffers = true
     blackboxPageBuffer.initialize(repeating: 0, count: blackboxStateBufferSize)
     blackboxModalBuffer.initialize(repeating: 0, count: blackboxStateBufferSize)
-    "未知".withCString { src in
+    blackboxIntBuffer.initialize(repeating: 0, count: 32)
+    blackboxFramesBuffer.initialize(repeating: nil, count: Int(blackboxMaxFrames))
+    _ = "未知".withCString { src in
         strncpy(blackboxPageBuffer, src, blackboxStateBufferSize - 1)
     }
-    "无弹窗".withCString { src in
+    _ = "无弹窗".withCString { src in
         strncpy(blackboxModalBuffer, src, blackboxStateBufferSize - 1)
     }
 }
@@ -52,33 +57,27 @@ private func blackboxWriteLiteral(_ fd: Int32, _ literal: StaticString) {
     }
 }
 
-/// Async-signal-safe unsigned integer formatting (decimal).
+/// Async-signal-safe signed integer formatting (decimal, zero heap allocation).
 private func blackboxWriteInt(_ fd: Int32, _ value: Int64) {
-    var buf = [CChar](repeating: 0, count: 32)
-    var v = value
     var idx = 31
-    let negative = v < 0
-    if negative { v = -v }
+    let negative = value < 0
+    var v: UInt64 = negative ? UInt64(bitPattern: 0 &- value) : UInt64(value)
     if v == 0 {
         idx -= 1
-        buf[idx] = 48 // '0'
+        blackboxIntBuffer[idx] = 48 // '0'
     } else {
         while v > 0 && idx > 1 {
             idx -= 1
-            buf[idx] = CChar(48 + (v % 10))
+            blackboxIntBuffer[idx] = CChar(48 + (v % 10))
             v /= 10
         }
     }
     if negative && idx > 0 {
         idx -= 1
-        buf[idx] = 45 // '-'
+        blackboxIntBuffer[idx] = 45 // '-'
     }
     let count = 31 - idx
-    buf.withUnsafeBufferPointer { ptr in
-        if let base = ptr.baseAddress {
-            _ = Darwin.write(fd, base.advanced(by: idx), count)
-        }
-    }
+    _ = Darwin.write(fd, blackboxIntBuffer.advanced(by: idx), count)
 }
 
 private func blackboxSignalName(_ sig: Int32) -> StaticString {
@@ -117,17 +116,9 @@ private let blackboxSignalHandler: @convention(c) (Int32) -> Void = { sig in
             blackboxWriteInt(fd, Int64(blackboxWindowCount))
             blackboxWriteLiteral(fd, "\n--- backtrace ---\n")
 
-            var frames = [UnsafeMutableRawPointer?](repeating: nil, count: 64)
-            let frameCount = frames.withUnsafeMutableBufferPointer { buf -> Int32 in
-                guard let base = buf.baseAddress else { return 0 }
-                return backtrace(base, Int32(buf.count))
-            }
+            let frameCount = backtrace(blackboxFramesBuffer, blackboxMaxFrames)
             if frameCount > 0 {
-                frames.withUnsafeMutableBufferPointer { buf in
-                    if let base = buf.baseAddress {
-                        backtrace_symbols_fd(base, frameCount, fd)
-                    }
-                }
+                backtrace_symbols_fd(blackboxFramesBuffer, frameCount, fd)
             }
             blackboxWriteLiteral(fd, "=== END CRASH ===\n")
             _ = Darwin.fsync(fd)
