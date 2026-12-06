@@ -212,13 +212,18 @@ struct MergeTripsSheet: View {
             coverEmoji: mergedEmoji,
             activityRaw: nil
         )
-        store.upsertTrip(merged)
-        for trip in selectedTrips where trip.id != keptID {
-            store.deleteTrip(id: trip.id)
-        }
+        let toDelete = selectedTrips.filter { $0.id != keptID }.map(\.id)
+        let storeRef = store
+        let callback = onMerged
         Haptics.success()
-        onMerged?(merged)
         dismiss()
+        PresentationScheduler.afterDismiss {
+            storeRef.upsertTrip(merged)
+            for id in toDelete {
+                storeRef.deleteTrip(id: id)
+            }
+            callback?(merged)
+        }
     }
 }
 
@@ -413,10 +418,14 @@ struct SplitTripSheet: View {
             coverEmoji: trip.coverEmoji,
             activityRaw: trip.activityRaw
         )
-        store.upsertTrip(part1)
-        store.upsertTrip(part2)
+        let storeRef = store
+        let callback = onSplit
         Haptics.success()
-        onSplit?(part1, part2)
         dismiss()
+        PresentationScheduler.afterDismiss {
+            storeRef.upsertTrip(part1)
+            storeRef.upsertTrip(part2)
+            callback?(part1, part2)
+        }
     }
 }

@@ -167,7 +167,7 @@ struct VisaWalletView: View {
                 isReadingPhoto = true
                 defer { isReadingPhoto = false }
                 if let data = try? await newItem.loadTransferable(type: Data.self),
-                   let image = UIImage(data: data),
+                   let image = ImageDecoder.downsample(data: data, maxPixelSize: 2200),
                    let parsed = await MRZParser.recognize(image: image) {
                     await MainActor.run {
                         Haptics.success()

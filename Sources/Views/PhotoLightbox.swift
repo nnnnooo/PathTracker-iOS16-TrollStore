@@ -385,6 +385,19 @@ private struct NativeZoomableImageView: UIViewRepresentable {
         }
     }
 
+    static func dismantleUIView(_ scroll: UIScrollView, coordinator: Coordinator) {
+        scroll.delegate = nil
+        if let gestures = scroll.gestureRecognizers {
+            for gesture in gestures {
+                gesture.delegate = nil
+                scroll.removeGestureRecognizer(gesture)
+            }
+        }
+        coordinator.imageView?.image = nil
+        coordinator.imageView = nil
+        coordinator.scrollView = nil
+    }
+
     final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
         var parent: NativeZoomableImageView
         weak var scrollView: UIScrollView?

@@ -327,7 +327,7 @@ final class ProfileAvatarStore: ObservableObject {
     }
 
     func save(imageData: Data) {
-        guard let raw = UIImage(data: imageData) else { return }
+        guard let raw = ImageDecoder.downsample(data: imageData, maxPixelSize: 1024) else { return }
         let cropped = Self.squareResize(raw, targetSide: 512)
         guard let jpeg = cropped.jpegData(compressionQuality: 0.86) else { return }
         let url = Self.fileURL
