@@ -462,6 +462,12 @@ enum RondImporter {
         }
 
         let totalInsert = toInsert.count
+        if totalInsert > 0 || !selectedTrips.isEmpty {
+            onProgress(0.12, "正在创建导入前自动快照…")
+            await Task.yield()
+            store.createAutoBackup(reason: .beforeImport, skipIfEmpty: true)
+        }
+
         if totalInsert > 0 {
             let batchSize = 400
             var offset = 0

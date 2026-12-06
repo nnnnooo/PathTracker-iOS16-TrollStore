@@ -376,6 +376,12 @@ enum GPXImporter {
             return (newChunks, newStays, summary)
         }.value
 
+        if !work.chunks.isEmpty || !work.stays.isEmpty {
+            onProgress?(0.62, "正在创建导入前自动快照…")
+            await Task.yield()
+            store.createAutoBackup(reason: .beforeImport, skipIfEmpty: true)
+        }
+
         if !work.chunks.isEmpty {
             let totalChunks = work.chunks.count
             let batchSize = 200
