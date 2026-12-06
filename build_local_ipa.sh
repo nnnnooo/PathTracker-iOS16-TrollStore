@@ -5,7 +5,7 @@ SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 REPO_ROOT="$( cd "$SCRIPT_DIR/.." && pwd )"
 BUNDLE_ID="${BUNDLE_ID:-com.waytrace.ios16}"
 APP_NAME="${APP_NAME:-漫迹16}"
-APP_VERSION="${APP_VERSION:-1.8.50}"
+APP_VERSION="${APP_VERSION:-1.8.51}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(date +%y%m%d%H%M)}"
 if [ -z "${IPA_NAME:-}" ]; then
     if [[ "$BUNDLE_ID" == *.test ]]; then
@@ -81,6 +81,11 @@ WORK_DIR="/tmp/Waytrace16_build_$(date +%s)"
 APP_DIR="$WORK_DIR/Payload/Waytrace16.app"
 mkdir -p "$APP_DIR"
 trap 'rm -rf "$WORK_DIR"' EXIT
+
+# 3.5 编译前静态代码门禁（设置 SKIP_AUDIT=1 可应急跳过）
+if [ "${SKIP_AUDIT:-0}" != "1" ] && [ -f "$SCRIPT_DIR/scripts/audit_static.sh" ]; then
+    bash "$SCRIPT_DIR/scripts/audit_static.sh"
+fi
 
 # 4. 收集全部 Swift 源文件并编译 Release 二进制
 SWIFT_FILES=()
