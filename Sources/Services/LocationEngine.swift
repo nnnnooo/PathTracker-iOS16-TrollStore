@@ -132,6 +132,10 @@ final class LocationEngine: ObservableObject {
             if isEnabled {
                 if !isLockedByShortcut { start() }
             } else {
+                if isLockedByShortcut {
+                    isLockedByShortcut = false
+                    UserDefaults.standard.set(false, forKey: AntiDriftConfig.shortcutLockKey)
+                }
                 stop()
             }
         }
@@ -744,8 +748,8 @@ final class LocationEngine: ObservableObject {
         isSettled = true
         settledSessionStartedAt = Date()
         activity = .stationary
-        setStayFence(around: stay.coordinate)
         syncPlaceRuleFences()
+        setStayFence(around: stay.coordinate)
         if !isHardwareGPSBlocked {
             manager.startMonitoringVisits()
         }
@@ -794,16 +798,24 @@ final class LocationEngine: ObservableObject {
     func handleDeletedStay(id: UUID) {
         guard openStay?.id == id else { return }
         openStay = nil
-        clearStayFence()
         anchor = nil
+        let wasSettled = isSettled
+        unsettle()
         recordDiagnosticEvent(kind: "删除停留", detail: "已清理被删除的当前停留状态")
+        if wasSettled, isRecording, usesContinuousGPS, hasAnyPermission {
+            start()
+        }
     }
 
     /// 防御性校验：若 openStay 已被外部从数据库删除，立即清零避免阻塞后续定位建点
     private func pruneDeletedOpenStayIfNeeded() {
         if let stay = openStay, !store.stays.contains(where: { $0.id == stay.id }) {
             openStay = nil
-            clearStayFence()
+            let wasSettled = isSettled
+            unsettle()
+            if wasSettled, isRecording, usesContinuousGPS, hasAnyPermission {
+                start()
+            }
         }
     }
 
@@ -1079,7 +1091,8 @@ final class LocationEngine: ObservableObject {
     func refreshState() {
         validateActiveTrip()
         if pausedUntil != nil, !isPaused { resume() }
-        if isRecording, activity == .off, !isSettled {
+        pruneDeletedOpenStayIfNeeded()
+        if isRecording, !isSettled, (activity == .off || (usesContinuousGPS && !isUpdatingGPS && hasAnyPermission)) {
             start()
         } else if isRecording, isSettled, hasAnyPermission {
             // 前台打开 App 时做一次低功耗单次定位校验，防止小半径围栏（如 40m）系统漏报离开事件
@@ -1333,12 +1346,31 @@ final class LocationEngine: ObservableObject {
 
         if isSettled, let stay = openStay, let last = locations.last {
             publishLocationIfNeeded(last)
+            // 过滤冷启动或单次复核时系统下发的过期缓存定位，防止旧坐标误关当前停留
+            guard abs(last.timestamp.timeIntervalSince(engineNow)) < 5 * 60, last.timestamp >= stay.arrival else {
+                setActivityIfChanged(.stationary)
+                persistDiagnostics(force: false)
+                return
+            }
             let activeRadius = effectiveFenceRadius(for: stay.location)
             let dist = last.distance(from: stay.location)
             // 常规唤醒要求精度 <= 300m 且超出围栏；若为高速/跨区显著位置变化（位移 > max(3倍围栏, 600m) 且精度 <= 1500m）也立即唤醒避免漏掉整段高速
             let normalExit = last.horizontalAccuracy > 0 && last.horizontalAccuracy <= 300 && dist > activeRadius + min(last.horizontalAccuracy, 80)
             let slcHighwayExit = last.horizontalAccuracy > 0 && last.horizontalAccuracy <= 1500 && dist > max(activeRadius * 3, 600)
             if normalExit || slcHighwayExit {
+                if isLockedByShortcut {
+                    setActivityIfChanged(.stationary)
+                    persistDiagnostics(force: false)
+                    return
+                }
+                let chargingLocked = antiDriftConfig.enableChargingLock && AntiDriftGuard.isDeviceCharging()
+                let clearlyDrivingAway = (last.speed >= 5.0) || (dist > max(activeRadius * 3, 1500))
+                if chargingLocked && !clearlyDrivingAway {
+                    recordDiagnosticEvent(kind: "充电锁定", detail: "设备正在充电且未显著位移，保持停留休眠")
+                    setActivityIfChanged(.stationary)
+                    persistDiagnostics(force: false)
+                    return
+                }
                 recordDiagnosticEvent(kind: "超出围栏", detail: "实测距停留点 \(Int(dist))m（精度 \(Int(last.horizontalAccuracy))m / 阈值 \(Int(activeRadius))m），唤醒 GPS", wake: true)
                 if pendingPoints.isEmpty {
                     pendingPoints = [TrackPoint(CLLocation(coordinate: stay.coordinate, altitude: 0, horizontalAccuracy: 10,
@@ -1346,7 +1378,7 @@ final class LocationEngine: ObservableObject {
                 }
                 lastSignificantMoveAt = last.timestamp
                 close(stay, at: last.timestamp)
-                leftFence()
+                performLeftFence()
                 if last.horizontalAccuracy <= 1500 {
                     pendingPoints.append(TrackPoint(last))
                     lastAcceptedLocation = last
@@ -1362,6 +1394,13 @@ final class LocationEngine: ObservableObject {
         if !usesContinuousGPS {
             handleCoarse(locations)
             return
+        }
+
+        // 地下室/飞行模式等「无信号休眠」后，若显著位置变化重新送来有效定位，立即重启连续 GPS 解除死锁
+        if !isUpdatingGPS, !isSettled, hasAnyPermission,
+           locations.contains(where: { $0.horizontalAccuracy > 0 && $0.horizontalAccuracy <= 1500 }) {
+            recordDiagnosticEvent(kind: "信号恢复", detail: "无信号休眠后重新收到有效定位，恢复连续 GPS", wake: true)
+            start()
         }
 
         for location in locations {
@@ -1632,6 +1671,10 @@ final class LocationEngine: ObservableObject {
                 recordDiagnosticEvent(kind: "到访离开", detail: "CLVisit 触发离开，唤醒记录", wake: true)
                 performLeftFence()
             }
+        } else if usesContinuousGPS, !isUpdatingGPS, !isSettled, isRecording, hasAnyPermission {
+            // 无信号休眠期间收到系统到访事件，主动唤醒恢复连续定位
+            recordDiagnosticEvent(kind: "到访唤醒", detail: "无信号休眠期间收到 CLVisit，恢复连续定位", wake: true)
+            start()
         }
         guard !usesContinuousGPS, isRecording else { return }
         let arrived = visit.arrivalDate != .distantPast ? visit.arrivalDate : Date()
@@ -2194,10 +2237,13 @@ final class LocationEngine: ObservableObject {
         clearStayFence()
         guard CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self) else { return }
         let centerLoc = CLLocation(latitude: center.latitude, longitude: center.longitude)
-        // 若当前停留已落在某个活跃地点规则内，该地点本身已注册活跃地理围栏，避免重复注册同心围栏导致双倍唤醒耗电
+        // 仅当当前停留所属活跃地点规则确实已注册在系统围栏中时，才跳过同心停留围栏，避免 15 个名额裁剪后漏挂围栏
         if let activeRule = store.activePlaceRule(containing: centerLoc, tolerance: 20) {
-            lastFenceRadius = activeRule.radius
-            return
+            let expectedID = Self.placeFencePrefix + activeRule.id.uuidString
+            if manager.monitoredRegions.contains(where: { $0.identifier == expectedID }) {
+                lastFenceRadius = activeRule.radius
+                return
+            }
         }
         let fenceRadius = effectiveFenceRadius(for: centerLoc)
         lastFenceRadius = fenceRadius
@@ -2226,10 +2272,15 @@ final class LocationEngine: ObservableObject {
               CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self) else { return }
         let activeRules = store.placeRules.filter { $0.isActive }
         guard !activeRules.isEmpty else { return }
-        let refLoc = currentLocation ?? openStay?.location
+        let openStayRuleID = openStay.flatMap { store.activePlaceRule(containing: $0.location, tolerance: 20)?.id }
+        let refLoc = openStay?.location ?? currentLocation
         let sorted: [PlaceRule]
         if let refLoc {
-            sorted = activeRules.sorted { $0.location.distance(from: refLoc) < $1.location.distance(from: refLoc) }
+            sorted = activeRules.sorted { a, b in
+                if a.id == openStayRuleID { return true }
+                if b.id == openStayRuleID { return false }
+                return a.location.distance(from: refLoc) < b.location.distance(from: refLoc)
+            }
         } else {
             sorted = activeRules
         }
