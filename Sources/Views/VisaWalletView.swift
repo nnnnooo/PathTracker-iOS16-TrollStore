@@ -143,8 +143,7 @@ struct VisaWalletView: View {
             activeSheet = nil
             if let pending = pendingEditorAfterDismiss {
                 pendingEditorAfterDismiss = nil
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 80_000_000)
+                PresentationScheduler.whenReady {
                     if activeSheet == nil {
                         activeSheet = .editor(pending)
                     }

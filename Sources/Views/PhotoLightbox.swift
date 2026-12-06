@@ -46,7 +46,9 @@ enum PhotoLightboxPresenter {
         hosting.view.backgroundColor = .clear
         hosting.view.alpha = 0
 
-        previousKeyWindow = scene.windows.first { $0.isKeyWindow }
+        let activeMainWindow = scene.windows.first { $0.isKeyWindow && !$0.isHidden }
+            ?? scene.windows.first { !$0.isHidden && $0.windowLevel == .normal }
+        previousKeyWindow = activeMainWindow
         let overlayWindow = UIWindow(windowScene: scene)
         overlayWindow.windowLevel = .normal + 1
         overlayWindow.backgroundColor = .clear
@@ -63,15 +65,47 @@ enum PhotoLightboxPresenter {
         guard let window = currentWindow, !isDismissing else { return }
         isDismissing = true
         window.isUserInteractionEnabled = false
-        UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseIn]) {
-            window.rootViewController?.view.alpha = 0
-        } completion: { _ in
+
+        var finalized = false
+        let finalizeDismiss: () -> Void = {
+            guard !finalized else { return }
+            finalized = true
+            let scene = window.windowScene
+                ?? UIApplication.shared.connectedScenes
+                    .compactMap { $0 as? UIWindowScene }
+                    .first { $0.activationState == .foregroundActive }
+                ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+
+            window.alpha = 0
             window.isHidden = true
             window.rootViewController = nil
-            currentWindow = nil
+            window.windowScene = nil
+            if currentWindow === window {
+                currentWindow = nil
+            }
             isDismissing = false
-            previousKeyWindow?.makeKeyAndVisible()
+
+            // 优先恢复原 KeyWindow；若其已失效或隐藏，自动兜底查找主场景中的正常层级应用窗口重新激活
+            let targetWindow: UIWindow? = {
+                if let prev = previousKeyWindow, prev !== window, !prev.isHidden, prev.windowScene != nil {
+                    return prev
+                }
+                return scene?.windows.first { $0 !== window && !$0.isHidden && $0.windowLevel == .normal }
+                    ?? scene?.windows.first { $0 !== window && !$0.isHidden }
+            }()
             previousKeyWindow = nil
+            targetWindow?.makeKeyAndVisible()
+        }
+
+        UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseIn, .beginFromCurrentState]) {
+            window.rootViewController?.view.alpha = 0
+        } completion: { _ in
+            finalizeDismiss()
+        }
+
+        // 超时兜底：即便动画被系统打断或未触发 completion，也强制拆除覆盖窗口并恢复主窗口焦点
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            finalizeDismiss()
         }
     }
 }

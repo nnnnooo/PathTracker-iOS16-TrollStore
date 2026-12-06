@@ -239,8 +239,7 @@ struct TripsView: View {
                 activeSheet = nil
                 if let target = pendingCalendarNavTarget {
                     pendingCalendarNavTarget = nil
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 80_000_000)
+                    PresentationScheduler.whenReady {
                         navPath.append(target)
                     }
                 }
@@ -2675,9 +2674,11 @@ struct EditTripSheet: View {
                         updated.startDate = startDate
                         updated.endDate = max(startDate, endDate)
                         updated.notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
-                        store.upsertTrip(updated)
                         Haptics.success()
                         dismiss()
+                        PresentationScheduler.afterDismiss {
+                            store.upsertTrip(updated)
+                        }
                     } label: {
                         Image(systemName: "checkmark")
                             .font(.subheadline.weight(.bold))
@@ -2833,9 +2834,12 @@ struct NewTripSheet: View {
                         let s = cal.startOfDay(for: startDate)
                         let e = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: endDate)) ?? endDate
                         let name = title.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "未命名旅程"
-                        store.upsertTrip(Trip(title: name, startDate: s, endDate: e, notes: notes, coverEmoji: "🧳"))
+                        let savedNotes = notes
                         Haptics.success()
                         dismiss()
+                        PresentationScheduler.afterDismiss {
+                            store.upsertTrip(Trip(title: name, startDate: s, endDate: e, notes: savedNotes, coverEmoji: "🧳"))
+                        }
                     }
                 }
             }

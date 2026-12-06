@@ -377,8 +377,7 @@ private struct RondPlacesMapContent: View {
                         focusToken &+= 1
                     },
                     onOpenDetail: { entity in
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 120_000_000)
+                        PresentationScheduler.afterDismiss {
                             activeSheet = .placeRule(entity)
                         }
                     }
@@ -1632,7 +1631,7 @@ struct PlaceVisitsListView: View {
         .navigationTitle(placeTitle)
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $selectedStay) { stay in
-            StayDetailSheet(stay: stay, showsDayLink: true)
+            StayDetailSheet(stay: stay, showsDayLink: true, allowsPlaceRuleEdit: false)
         }
     }
 

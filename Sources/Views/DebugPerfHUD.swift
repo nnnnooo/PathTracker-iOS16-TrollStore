@@ -628,6 +628,8 @@ final class DebugPerfMonitor: ObservableObject {
                 lines.append("[\(Self.timeFormatter.string(from: item.timestamp))] [\(item.kind)] \(item.detail)")
             }
         }
+        lines.append("")
+        lines.append(PresentationScheduler.dumpUIHierarchyReport())
         return lines.joined(separator: "\n")
     }
 
@@ -731,6 +733,7 @@ struct DebugPerfHUDOverlay: View {
     @State private var didInitializePosition = false
     @State private var dragStartPosition: CGPoint?
     @State private var copiedToast = false
+    @State private var copiedFreezeToast = false
 
     private static let shortTimeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -921,20 +924,30 @@ struct DebugPerfHUDOverlay: View {
             }
 
             // 快捷操作栏
-            HStack(spacing: 6) {
-                hudActionButton(title: "📌 标记", tint: .orange) {
-                    monitor.addManualBookmark()
-                }
-                hudActionButton(title: copiedToast ? "已复制 ✓" : "复制日志", tint: copiedToast ? .green : .blue) {
-                    UIPasteboard.general.string = monitor.exportLogReport()
-                    Haptics.success()
-                    copiedToast = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                        copiedToast = false
+            VStack(spacing: 5) {
+                HStack(spacing: 6) {
+                    hudActionButton(title: "📌 标记", tint: .orange) {
+                        monitor.addManualBookmark()
+                    }
+                    hudActionButton(title: copiedToast ? "已复制 ✓" : "复制日志", tint: copiedToast ? .green : .blue) {
+                        UIPasteboard.general.string = monitor.exportLogReport()
+                        Haptics.success()
+                        copiedToast = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            copiedToast = false
+                        }
+                    }
+                    hudActionButton(title: "清空", tint: .gray) {
+                        monitor.clearLogs()
                     }
                 }
-                hudActionButton(title: "清空", tint: .gray) {
-                    monitor.clearLogs()
+                hudActionButton(title: copiedFreezeToast ? "已复制卡死现场快照 ✓" : "🧊 抓取卡死现场快照（Window / Modal 链）", tint: copiedFreezeToast ? .green : .purple) {
+                    UIPasteboard.general.string = PresentationScheduler.dumpUIHierarchyReport()
+                    Haptics.success()
+                    copiedFreezeToast = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                        copiedFreezeToast = false
+                    }
                 }
             }
         }
