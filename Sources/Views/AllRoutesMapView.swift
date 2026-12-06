@@ -132,10 +132,40 @@ struct RoutePlace: Identifiable, Hashable {
 }
 
 /// 走过的路：全屏深色轨迹总览地图（支持按国家/省份/城市与自选起止时间筛选，适配 iOS 16）
+enum RoutesBaseMapStyle: String, CaseIterable, Identifiable {
+    case night
+    case standard
+    case satellite
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .night: return "夜间地图"
+        case .standard: return "标准地图"
+        case .satellite: return "卫星地图"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .night: return "moon.stars.fill"
+        case .standard: return "map"
+        case .satellite: return "globe.asia.australia.fill"
+        }
+    }
+}
+
+private final class RoutesMapCaptureProxy {
+    weak var mapView: MKMapView?
+}
+
 struct AllRoutesMapScreen: View {
+    var embeddedInUnifiedMap: Bool = false
+    var sharedRegion: Binding<MKCoordinateRegion?> = .constant(nil)
+
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @EnvironmentObject private var store: DataStore
     @EnvironmentObject private var engine: LocationEngine
+    @AppStorage("wt16.routesMap.style") private var mapStyleRaw: String = RoutesBaseMapStyle.night.rawValue
 
     enum RouteSpan: Hashable {
         case today, week, month, year, all
@@ -264,12 +294,14 @@ struct AllRoutesMapScreen: View {
         case placePicker
         case visitList(RoutePlace)
         case rangePicker
+        case share(ShareImage)
 
         var id: String {
             switch self {
             case .placePicker: return "placePicker"
             case .visitList(let place): return "visitList-\(place.id)"
             case .rangePicker: return "rangePicker"
+            case .share(let img): return "share-\(img.id)"
             }
         }
     }
@@ -279,6 +311,17 @@ struct AllRoutesMapScreen: View {
     @State private var allLines: [AtlasLine] = []
     @State private var allPlaces: [RoutePlace] = []
     @State private var isLoaded = false
+    @State private var landscapeControlsCollapsed = false
+    @State private var recenterToken = 0
+    @State private var captureProxy = RoutesMapCaptureProxy()
+
+    private var mapStyle: RoutesBaseMapStyle {
+        RoutesBaseMapStyle(rawValue: mapStyleRaw) ?? .night
+    }
+
+    private var isLandscape: Bool {
+        verticalSizeClass == .compact
+    }
 
     private var inScope: [AtlasLine] {
         let interval = span.interval()
@@ -408,7 +451,14 @@ struct AllRoutesMapScreen: View {
                     kind: kind,
                     focus: "\(span)|\(selectedPlace?.id ?? "")",
                     fitsWhole: span.fitsWhole || selectedPlace != nil,
-                    everywhere: allLines
+                    everywhere: allLines,
+                    mapStyle: mapStyle,
+                    initialRegion: sharedRegion.wrappedValue,
+                    recenterToken: recenterToken,
+                    captureProxy: captureProxy,
+                    onRegionChanged: { reg in
+                        sharedRegion.wrappedValue = reg
+                    }
                 )
                 .ignoresSafeArea()
 
@@ -424,13 +474,17 @@ struct AllRoutesMapScreen: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(mapStyle == .standard ? nil : .dark)
         .overlay(alignment: .top) {
             topHeader
         }
         .safeAreaInset(edge: .bottom) {
             if isLoaded {
-                bottomControls
+                if isLandscape {
+                    landscapeBottomControls
+                } else {
+                    bottomControls
+                }
             }
         }
         .sheet(item: $activeSheet, onDismiss: { activeSheet = nil }) { sheet in
@@ -464,6 +518,12 @@ struct AllRoutesMapScreen: View {
                         span = .custom(interval)
                     }
                 }
+            case .share(let shareImg):
+                ShareCardsSheet(
+                    cards: [shareImg],
+                    title: "分享走过的路",
+                    note: store.privacyZones.isEmpty ? nil : "隐私区域内的轨迹和地点已隐藏"
+                )
             }
         }
         .task(id: "\(store.chunks.count)|\(store.stays.count)") {
@@ -476,41 +536,297 @@ struct AllRoutesMapScreen: View {
     }
 
     private var topHeader: some View {
-        ZStack {
-            Text("走过的路")
-                .font(.headline.weight(.bold))
-                .foregroundColor(.white)
-                .shadow(color: .black.opacity(0.5), radius: 4)
-
-            HStack {
+        HStack(alignment: .top) {
+            if !embeddedInUnifiedMap {
                 Button {
                     dismiss()
                 } label: {
                     Image(systemName: "xmark")
                         .font(.subheadline.weight(.bold))
                         .foregroundColor(.white)
-                        .frame(width: 42, height: 42)
+                        .frame(width: 38, height: 38)
                         .background(.ultraThinMaterial, in: Circle())
                         .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
                 }
                 .accessibilityLabel("关闭")
-                Spacer()
+            }
+            Spacer()
+            if isLandscape {
+                HStack(spacing: 8) {
+                    routesActionButtons(size: 34)
+                }
+            } else {
+                VStack(spacing: 8) {
+                    routesActionButtons(size: 36)
+                }
+            }
+        }
+        .overlay(alignment: .top) {
+            if !embeddedInUnifiedMap {
+                Text("走过的路")
+                    .font(.headline.weight(.bold))
+                    .foregroundColor(.white)
+                    .shadow(color: .black.opacity(0.5), radius: 4)
+                    .padding(.top, 8)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, embeddedInUnifiedMap ? (isLandscape ? 46 : 56) : 8)
+    }
+
+    @ViewBuilder
+    private func routesActionButtons(size: CGFloat) -> some View {
+        Button {
+            Haptics.selection()
+            AppOrientationLock.toggleOrientation()
+        } label: {
+            Image(systemName: "rotate.right")
+                .font(.footnote.weight(.bold))
+                .foregroundColor(.primary)
+                .frame(width: size, height: size)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .accessibilityLabel("切换横竖屏")
+
+        Button {
+            Haptics.selection()
+            recenterToken &+= 1
+        } label: {
+            Image(systemName: "viewfinder")
+                .font(.footnote.weight(.bold))
+                .foregroundColor(.primary)
+                .frame(width: size, height: size)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .accessibilityLabel("复位轨迹视野")
+
+        Menu {
+            ForEach(RoutesBaseMapStyle.allCases) { style in
                 Button {
                     Haptics.selection()
-                    AppOrientationLock.toggleOrientation()
+                    mapStyleRaw = style.rawValue
                 } label: {
-                    Image(systemName: "rotate.right")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundColor(.white)
-                        .frame(width: 42, height: 42)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
+                    if mapStyle == style {
+                        Label(style.title, systemImage: "checkmark")
+                    } else {
+                        Label(style.title, systemImage: style.symbol)
+                    }
                 }
-                .accessibilityLabel("切换横竖屏")
+            }
+        } label: {
+            Image(systemName: "square.3.layers.3d")
+                .font(.footnote.weight(.bold))
+                .foregroundColor(.primary)
+                .frame(width: size, height: size)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .accessibilityLabel("切换底图样式")
+
+        Button {
+            Haptics.selection()
+            captureAndShareRoutes()
+        } label: {
+            Image(systemName: "square.and.arrow.up")
+                .font(.footnote.weight(.bold))
+                .foregroundColor(.primary)
+                .frame(width: size, height: size)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .accessibilityLabel("分享轨迹图")
+    }
+
+    @MainActor
+    private func captureAndShareRoutes() {
+        guard let mapView = captureProxy.mapView, mapView.bounds.width > 10, mapView.bounds.height > 10 else { return }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = UIScreen.main.scale
+        let base = UIGraphicsImageRenderer(size: mapView.bounds.size, format: format).image { _ in
+            mapView.drawHierarchy(in: mapView.bounds, afterScreenUpdates: false)
+        }
+        let size = base.size
+        let composed = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            base.draw(at: .zero)
+            let cg = ctx.cgContext
+            let badgeH: CGFloat = 54
+            let badgeW: CGFloat = min(size.width - 32, 300)
+            let rect = CGRect(x: 16, y: size.height - badgeH - 18, width: badgeW, height: badgeH)
+            let path = UIBezierPath(roundedRect: rect, cornerRadius: 18)
+            cg.setFillColor(UIColor.black.withAlphaComponent(0.68).cgColor)
+            path.fill()
+            cg.setStrokeColor(UIColor.white.withAlphaComponent(0.22).cgColor)
+            path.lineWidth = 1
+            path.stroke()
+
+            let titleStr = "\(totalDistanceText) · \(daysCount) 天"
+            let subStr = [selectedPlace?.name ?? "走过的路", rangeText ?? span.title].joined(separator: " · ")
+            let tAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 16, weight: .bold),
+                .foregroundColor: UIColor.white
+            ]
+            let sAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 11.5, weight: .medium),
+                .foregroundColor: UIColor.white.withAlphaComponent(0.75)
+            ]
+            (titleStr as NSString).draw(at: CGPoint(x: rect.minX + 14, y: rect.minY + 9), withAttributes: tAttr)
+            (subStr as NSString).draw(at: CGPoint(x: rect.minX + 14, y: rect.minY + 31), withAttributes: sAttr)
+        }
+        activeSheet = .share(ShareImage(id: "routes-\(UUID().uuidString)", title: "走过的路", image: composed))
+    }
+
+    /// 横屏专属：单行极简胶囊栏（可一键收起），释放 85%+ 地图视野
+    private var landscapeBottomControls: some View {
+        let goldTint = RouteKind.all.tint
+        return HStack(spacing: 8) {
+            if landscapeControlsCollapsed {
+                Button {
+                    Haptics.selection()
+                    withAnimation(.easeInOut(duration: 0.2)) { landscapeControlsCollapsed = false }
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(totalDistanceText)
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                        Text("\(daysCount)天")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundColor(.white.opacity(0.75))
+                        Image(systemName: "chevron.up")
+                            .font(.caption2.weight(.bold))
+                            .foregroundColor(goldTint)
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.8))
+                }
+                .buttonStyle(.plain)
+                Spacer(minLength: 0)
+            } else {
+                HStack(spacing: 6) {
+                    if !allPlaces.isEmpty {
+                        Button {
+                            Haptics.selection()
+                            activeSheet = .placePicker
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "mappin.and.ellipse")
+                                Text(selectedPlace?.name ?? "全部地点")
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(selectedPlace == nil ? .white : .black)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(selectedPlace == nil ? Color.white.opacity(0.12) : goldTint, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Menu {
+                        ForEach(RouteSpan.quick, id: \.self) { option in
+                            Button {
+                                Haptics.selection()
+                                span = option
+                            } label: {
+                                if span == option { Label(option.title, systemImage: "checkmark") } else { Text(option.title) }
+                            }
+                        }
+                        Divider()
+                        Button {
+                            activeSheet = .rangePicker
+                        } label: {
+                            Label("自选起止时间…", systemImage: "calendar.badge.clock")
+                        }
+                        if !pastYears.isEmpty {
+                            Divider()
+                            ForEach(pastYears, id: \.self) { y in
+                                Button {
+                                    Haptics.selection()
+                                    span = .past(y)
+                                } label: {
+                                    if span == .past(y) { Label(String(y), systemImage: "checkmark") } else { Text(String(y)) }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "calendar")
+                            Text(span.title)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(goldTint, in: Capsule())
+                    }
+
+                    if availableKinds.count > 2 {
+                        Menu {
+                            ForEach(availableKinds) { option in
+                                Button {
+                                    Haptics.selection()
+                                    kind = option
+                                } label: {
+                                    if kind == option {
+                                        Label(option.title, systemImage: "checkmark")
+                                    } else {
+                                        Label(option.title, systemImage: option.symbol)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: kind.symbol)
+                                Text(kind.title)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(kind == .all ? .white : .black)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(kind == .all ? Color.white.opacity(0.12) : kind.tint, in: Capsule())
+                        }
+                    }
+
+                    Divider().frame(height: 18).overlay(Color.white.opacity(0.22))
+
+                    HStack(spacing: 8) {
+                        Text(totalDistanceText)
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        Text("\(daysCount)天")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundColor(.white.opacity(0.75))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 4)
+
+                    Button {
+                        Haptics.selection()
+                        withAnimation(.easeInOut(duration: 0.2)) { landscapeControlsCollapsed = true }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.caption2.weight(.bold))
+                            .foregroundColor(.white.opacity(0.8))
+                            .frame(width: 26, height: 26)
+                            .background(Color.white.opacity(0.12), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("收起底部栏")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.8))
             }
         }
         .padding(.horizontal, 16)
-        .padding(.top, 8)
+        .padding(.bottom, 6)
     }
 
     private var placeFilterRow: some View {
@@ -1015,27 +1331,64 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
     let focus: String
     let fitsWhole: Bool
     let everywhere: [AllRoutesMapScreen.AtlasLine]
+    let mapStyle: RoutesBaseMapStyle
+    let initialRegion: MKCoordinateRegion?
+    let recenterToken: Int
+    let captureProxy: RoutesMapCaptureProxy
+    var onRegionChanged: ((MKCoordinateRegion) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> MKMapView {
         let map = MKMapView()
         map.delegate = context.coordinator
-        map.overrideUserInterfaceStyle = .dark
-        let config = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
-        config.pointOfInterestFilter = .excludingAll
-        config.showsTraffic = false
-        map.preferredConfiguration = config
+        applyMapStyle(mapStyle, to: map)
         map.showsUserLocation = false
         map.isPitchEnabled = false
-        map.showsCompass = true
-        map.showsScale = true
-        map.layoutMargins = UIEdgeInsets(top: 56, left: 8, bottom: 224, right: 8)
+        map.showsCompass = false
+        map.showsScale = false
+        map.layoutMargins = UIEdgeInsets(top: 56, left: 8, bottom: 180, right: 8)
+        captureProxy.mapView = map
+        if let initialRegion {
+            map.setRegion(initialRegion, animated: false)
+            context.coordinator.markExternallyFramed()
+        }
         return map
     }
 
     func updateUIView(_ map: MKMapView, context: Context) {
-        context.coordinator.update(map, lines: lines, kind: kind, focus: focus, fitsWhole: fitsWhole, everywhere: everywhere)
+        captureProxy.mapView = map
+        applyMapStyle(mapStyle, to: map)
+        context.coordinator.onRegionChanged = onRegionChanged
+        context.coordinator.update(map, lines: lines, kind: kind, focus: focus, fitsWhole: fitsWhole, everywhere: everywhere, recenterToken: recenterToken)
+    }
+
+    private func applyMapStyle(_ style: RoutesBaseMapStyle, to map: MKMapView) {
+        switch style {
+        case .night:
+            if map.overrideUserInterfaceStyle != .dark { map.overrideUserInterfaceStyle = .dark }
+            if !(map.preferredConfiguration is MKStandardMapConfiguration) {
+                let cfg = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
+                cfg.pointOfInterestFilter = .excludingAll
+                cfg.showsTraffic = false
+                map.preferredConfiguration = cfg
+            }
+        case .standard:
+            if map.overrideUserInterfaceStyle != .unspecified { map.overrideUserInterfaceStyle = .unspecified }
+            if !(map.preferredConfiguration is MKStandardMapConfiguration) {
+                let cfg = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .default)
+                cfg.pointOfInterestFilter = .excludingAll
+                cfg.showsTraffic = false
+                map.preferredConfiguration = cfg
+            }
+        case .satellite:
+            if map.overrideUserInterfaceStyle != .dark { map.overrideUserInterfaceStyle = .dark }
+            if !(map.preferredConfiguration is MKHybridMapConfiguration) {
+                let cfg = MKHybridMapConfiguration(elevationStyle: .flat)
+                cfg.pointOfInterestFilter = .excludingAll
+                map.preferredConfiguration = cfg
+            }
+        }
     }
 
     static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
@@ -1050,10 +1403,16 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         private var focus = ""
         private var framed = false
         private var atHome = false
+        private var lastRecenterToken = 0
         private var drawnKey: String?
         private var countryCache: [String: [MKOverlay]] = [:]
+        var onRegionChanged: ((MKCoordinateRegion) -> Void)?
         // 单层 halo + core（共 2 层叠加，相比原先 4x2+1=9 层全球瓦片缓存内存直降 ~80%）
         private static let layers = 1
+
+        func markExternallyFramed() {
+            framed = true
+        }
 
         func cleanup() {
             lines = []
@@ -1062,14 +1421,16 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         }
 
         func update(_ map: MKMapView, lines: [AllRoutesMapScreen.AtlasLine], kind: AllRoutesMapScreen.RouteKind,
-                    focus: String, fitsWhole: Bool, everywhere: [AllRoutesMapScreen.AtlasLine]) {
+                    focus: String, fitsWhole: Bool, everywhere: [AllRoutesMapScreen.AtlasLine], recenterToken: Int) {
             let changed = lines.count != self.lines.count
                 || lines.first?.id != self.lines.first?.id
                 || lines.last?.id != self.lines.last?.id
                 || kind != self.kind
                 || lines.last?.distance != self.lines.last?.distance
 
-            let refilter = framed && (kind != self.kind || focus != self.focus) && !lines.isEmpty
+            let forceRecenter = recenterToken != lastRecenterToken
+            lastRecenterToken = recenterToken
+            let refilter = (framed && (kind != self.kind || focus != self.focus) && !lines.isEmpty) || (forceRecenter && !lines.isEmpty)
             self.lines = lines
             self.kind = kind
             self.focus = focus
@@ -1096,6 +1457,9 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
 
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
             redraw(mapView)
+            if mapView.bounds.width > 10 && mapView.bounds.height > 10 {
+                onRegionChanged?(mapView.region)
+            }
         }
 
         private func detail(for map: MKMapView) -> AllRoutesMapScreen.AtlasLine.Detail {

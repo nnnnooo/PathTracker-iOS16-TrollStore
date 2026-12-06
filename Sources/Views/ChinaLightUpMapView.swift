@@ -103,6 +103,8 @@ struct ChinaLightUpTabView: View {
 struct ChinaLightUpSection: View {
     @Binding var isFullScreen: Bool
     @Binding var hideChrome: Bool
+    var embeddedInUnifiedMap: Bool = false
+    var sharedRegion: Binding<MKCoordinateRegion?> = .constant(nil)
 
     @EnvironmentObject private var store: DataStore
     @EnvironmentObject private var chinaStore: ChinaRegionsStore
@@ -139,9 +141,16 @@ struct ChinaLightUpSection: View {
         ChinaMapLayerStyle(rawValue: mapStyleRaw) ?? .standard
     }
 
-    init(isFullScreen: Binding<Bool> = .constant(false), hideChrome: Binding<Bool> = .constant(false)) {
+    init(
+        isFullScreen: Binding<Bool> = .constant(false),
+        hideChrome: Binding<Bool> = .constant(false),
+        embeddedInUnifiedMap: Bool = false,
+        sharedRegion: Binding<MKCoordinateRegion?> = .constant(nil)
+    ) {
         _isFullScreen = isFullScreen
         _hideChrome = hideChrome
+        self.embeddedInUnifiedMap = embeddedInUnifiedMap
+        self.sharedRegion = sharedRegion
     }
 
     private var litCountForCurrentLevel: Int {
@@ -190,8 +199,9 @@ struct ChinaLightUpSection: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: isFullScreen ? 0 : 12) {
-            if !isFullScreen {
+        let effectiveFullScreen = embeddedInUnifiedMap || isFullScreen
+        VStack(alignment: .leading, spacing: effectiveFullScreen ? 0 : 12) {
+            if !effectiveFullScreen {
                 // Summary Header
                 HStack(alignment: .center, spacing: 8) {
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
@@ -218,7 +228,7 @@ struct ChinaLightUpSection: View {
 
             // Single persistent MKMapView instance
             Group {
-                if isFullScreen {
+                if effectiveFullScreen {
                     mapContainer(interactive: true, fullScreen: true)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -261,7 +271,10 @@ struct ChinaLightUpSection: View {
             case .sync:
                 ChinaGitHubSyncSheet(initialLevel: level)
             case .share(let item):
-                GPXActivityShareSheet(items: [item.image])
+                ShareCardsSheet(
+                    cards: [ShareImage(id: "china-map", title: "省市县足迹", image: item.image)],
+                    title: "分享省市县足迹"
+                )
             }
         }
     }
@@ -280,18 +293,21 @@ struct ChinaLightUpSection: View {
                 worldBorderRings: worldBorderRings,
                 litKeys: currentLitSet,
                 highlightedFeatureID: selectedInfo?.feature.id,
-                fitRegion: fitRegion,
+                fitRegion: sharedRegion.wrappedValue ?? fitRegion,
                 level: level,
                 mapStyle: mapStyle,
                 isEditing: isEditing,
                 isDark: effectiveIsDark,
                 renderRevision: renderRevision,
                 interactive: interactive,
-                captureProxy: captureProxy
+                captureProxy: captureProxy,
+                onRegionChanged: { reg in
+                    sharedRegion.wrappedValue = reg
+                }
             ) { tapped in
                 handleRegionTap(tapped)
             }
-            .ignoresSafeArea(edges: hideChrome ? .all : [])
+            .ignoresSafeArea(edges: (hideChrome || embeddedInUnifiedMap) ? .all : [])
 
             if isLoadingLevel {
                 ProgressView("加载\(level.fullTitle)…")
@@ -355,7 +371,7 @@ struct ChinaLightUpSection: View {
                         .padding(.trailing, 12)
                     }
                 }
-                .padding(.top, isLandscapeFullScreen ? 8 : 12)
+                .padding(.top, embeddedInUnifiedMap ? (isLandscapeFullScreen ? 46 : 56) : (isLandscapeFullScreen ? 8 : 12))
 
                 if let toastText {
                     Text(toastText)
@@ -414,7 +430,7 @@ struct ChinaLightUpSection: View {
 
     @ViewBuilder
     private func mapActionButtons(fullScreen: Bool, hudAccent: Color, buttonSize: CGFloat, closeLast: Bool) -> some View {
-        if !closeLast {
+        if !closeLast && !embeddedInUnifiedMap {
             closeOrExpandButton(fullScreen: fullScreen, buttonSize: buttonSize)
         }
 
@@ -517,7 +533,7 @@ struct ChinaLightUpSection: View {
         }
         .accessibilityLabel("分享省市县足迹图")
 
-        if closeLast {
+        if closeLast && !embeddedInUnifiedMap {
             closeOrExpandButton(fullScreen: fullScreen, buttonSize: buttonSize)
         }
     }
@@ -1425,6 +1441,7 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
     let renderRevision: Int
     let interactive: Bool
     let captureProxy: ChinaMapCaptureProxy
+    var onRegionChanged: ((MKCoordinateRegion) -> Void)? = nil
     let onTapFeature: (ChinaGeoFeature) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -1543,6 +1560,9 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
 
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
             redrawVectorOverlay(on: mapView)
+            if mapView.bounds.width > 10 && mapView.bounds.height > 10 {
+                parent.onRegionChanged?(mapView.region)
+            }
         }
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {

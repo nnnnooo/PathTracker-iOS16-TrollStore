@@ -183,7 +183,6 @@ struct StatsView: View {
                     .pickerStyle(.segmented)
 
                     milestonesSummaryCard
-                    allRoutesBannerCard
                     yearBannerCard
                     distanceChartCard
                     if !periodModeStats.isEmpty {

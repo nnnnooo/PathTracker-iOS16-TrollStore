@@ -1,0 +1,1276 @@
+import SwiftUI
+import MapKit
+import CoreLocation
+import UIKit
+
+// MARK: - Unified Full-Screen Map Tab (省市县 / 地点 / 轨迹)
+
+enum UnifiedMapMode: String, CaseIterable, Identifiable {
+    case regions
+    case places
+    case routes
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .regions: return "省市县"
+        case .places: return "地点"
+        case .routes: return "轨迹"
+        }
+    }
+}
+
+enum PlacesBaseMapStyle: String, CaseIterable, Identifiable {
+    case standard
+    case night
+    case satellite
+    case hybrid
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .standard: return "标准地图"
+        case .night: return "夜间地图"
+        case .satellite: return "卫星地图"
+        case .hybrid: return "混合地图"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .standard: return "map"
+        case .night: return "moon.stars.fill"
+        case .satellite: return "globe.asia.australia.fill"
+        case .hybrid: return "square.2.layers.3d.top.filled"
+        }
+    }
+}
+
+struct UnifiedMapTabView: View {
+    @Binding var showingSettings: Bool
+    @AppStorage("wt16.map.lastMode") private var modeRaw: String = UnifiedMapMode.regions.rawValue
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    @State private var sharedRegion: MKCoordinateRegion?
+
+    private var mode: UnifiedMapMode {
+        UnifiedMapMode(rawValue: modeRaw) ?? .regions
+    }
+
+    private var isLandscape: Bool {
+        verticalSizeClass == .compact
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack(alignment: .top) {
+                Group {
+                    switch mode {
+                    case .regions:
+                        ChinaLightUpSection(
+                            isFullScreen: .constant(true),
+                            hideChrome: .constant(isLandscape),
+                            embeddedInUnifiedMap: true,
+                            sharedRegion: $sharedRegion
+                        )
+                    case .places:
+                        RondPlacesMapContent(sharedRegion: $sharedRegion)
+                    case .routes:
+                        AllRoutesMapScreen(
+                            embeddedInUnifiedMap: true,
+                            sharedRegion: $sharedRegion
+                        )
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                // Top Floating 3-Mode Switcher + Profile Button (Zero Title Bar, Full-Screen Map)
+                topFloatingSwitcher
+            }
+            .toolbar(.hidden, for: .navigationBar)
+            .toolbar(isLandscape ? .hidden : .automatic, for: .tabBar)
+            .allowLandscapeOrientation(true)
+        }
+    }
+
+    private var topFloatingSwitcher: some View {
+        ZStack {
+            HStack(spacing: 2) {
+                ForEach(UnifiedMapMode.allCases) { item in
+                    let active = (mode == item)
+                    Button {
+                        guard mode != item else { return }
+                        Haptics.selection()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            modeRaw = item.rawValue
+                        }
+                    } label: {
+                        Text(item.title)
+                            .font(.subheadline.weight(active ? .bold : .semibold))
+                            .foregroundColor(active ? .white : .primary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background {
+                                if active {
+                                    Capsule().fill(Color.accentColor)
+                                }
+                            }
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(3)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.7))
+            .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
+
+            HStack {
+                Spacer()
+                ProfileToolbarButton(showingSettings: $showingSettings, avatarSize: isLandscape ? 30 : 32)
+                    .padding(2)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .shadow(color: .black.opacity(0.12), radius: 5, y: 2)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, isLandscape ? 6 : 8)
+    }
+}
+
+// MARK: - Rond-Style Clustered Places Map Mode
+
+private struct MapPlaceEntity: Identifiable {
+    let id: String
+    let name: String
+    let coordinate: CLLocationCoordinate2D
+    let categoryRaw: String?
+    let isLandmark: Bool
+    let visitCount: Int
+    let totalDuration: TimeInterval
+    let latestStay: Stay
+    let stayIDs: Set<UUID>
+    let rule: PlaceRule?
+
+    var isMarked: Bool {
+        categoryRaw != nil || isLandmark
+    }
+
+    var displayTint: UIColor {
+        if !isMarked { return UIColor.systemGray }
+        return UIColor(PlaceCategory.displayTint(forRawValue: isLandmark ? "sight" : categoryRaw))
+    }
+
+    var displaySymbol: String {
+        if isLandmark { return "star.fill" }
+        if let raw = categoryRaw, !raw.isEmpty {
+            return PlaceCategory.displaySymbol(forRawValue: raw)
+        }
+        return "mappin"
+    }
+
+    var displayCategoryTitle: String {
+        if isLandmark { return "景点" }
+        if let raw = categoryRaw, !raw.isEmpty {
+            return PlaceCategory.displayTitle(forRawValue: raw)
+        }
+        return "未标记"
+    }
+}
+
+private enum PlacesFilter: String, CaseIterable, Identifiable {
+    case all
+    case unmarked
+    case frequent
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: return "全部"
+        case .unmarked: return "未标记"
+        case .frequent: return "常去"
+        }
+    }
+}
+
+private final class PlacesMapCaptureProxy {
+    weak var mapView: MKMapView?
+}
+
+private struct RondPlacesMapContent: View {
+    @Binding var sharedRegion: MKCoordinateRegion?
+
+    @EnvironmentObject private var store: DataStore
+    @EnvironmentObject private var engine: LocationEngine
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @AppStorage("wt16.placesMap.style") private var mapStyleRaw: String = PlacesBaseMapStyle.standard.rawValue
+
+    @State private var entities: [MapPlaceEntity] = []
+    @State private var filter: PlacesFilter = .all
+    @State private var showTracksOverlay = false
+    @State private var recenterToken = 0
+    @State private var locateUserToken = 0
+    @State private var isLoading = true
+    @State private var captureProxy = PlacesMapCaptureProxy()
+
+    private enum ActiveSheet: Identifiable {
+        case placeRule(MapPlaceEntity)
+        case placeList
+        case share(ShareImage)
+
+        var id: String {
+            switch self {
+            case .placeRule(let e): return "rule-\(e.id)"
+            case .placeList: return "placeList"
+            case .share(let img): return "share-\(img.id)"
+            }
+        }
+    }
+    @State private var activeSheet: ActiveSheet?
+    @State private var focusCoordinate: CLLocationCoordinate2D?
+    @State private var focusToken = 0
+
+    private var mapStyle: PlacesBaseMapStyle {
+        PlacesBaseMapStyle(rawValue: mapStyleRaw) ?? .standard
+    }
+
+    private var isLandscape: Bool {
+        verticalSizeClass == .compact
+    }
+
+    private var filteredEntities: [MapPlaceEntity] {
+        switch filter {
+        case .all: return entities
+        case .unmarked: return entities.filter { !$0.isMarked }
+        case .frequent: return entities.filter { $0.visitCount >= 3 }
+        }
+    }
+
+    private var unmarkedCount: Int {
+        entities.reduce(0) { $0 + ($1.isMarked ? 0 : 1) }
+    }
+
+    private var frequentCount: Int {
+        entities.reduce(0) { $0 + ($1.visitCount >= 3 ? 1 : 0) }
+    }
+
+    private var trackOverlayCoords: [[CLLocationCoordinate2D]] {
+        guard showTracksOverlay else { return [] }
+        return store.chunks.compactMap { chunk in
+            guard chunk.hasTrack, chunk.mode != .flying, chunk.points.count >= 2 else { return nil }
+            let simplified = chunk.points.simplified(tolerance: 60).map { $0.coordinate.onMap }
+            return simplified.count >= 2 ? simplified : nil
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            RondPlacesClusterMKMapView(
+                entities: filteredEntities,
+                trackPolylines: trackOverlayCoords,
+                mapStyle: mapStyle,
+                initialRegion: sharedRegion,
+                recenterToken: recenterToken,
+                locateUserToken: locateUserToken,
+                userLocation: engine.currentLocation?.coordinate,
+                focusCoordinate: focusCoordinate,
+                focusToken: focusToken,
+                captureProxy: captureProxy,
+                onRegionChanged: { reg in
+                    sharedRegion = reg
+                },
+                onSelectEntity: { entity in
+                    Haptics.selection()
+                    activeSheet = .placeRule(entity)
+                }
+            )
+            .ignoresSafeArea()
+
+            if isLoading && entities.isEmpty {
+                ProgressView("整理地点中…")
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: Capsule())
+            }
+
+            VStack(spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
+                    // Top-left count & quick filter strip (Rond-style)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text("\(filteredEntities.count) 个地点")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundColor(.primary)
+                            if showTracksOverlay {
+                                Text("· 叠加轨迹")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundColor(.orange)
+                            }
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
+
+                        HStack(spacing: 4) {
+                            filterChip(.all, count: entities.count)
+                            filterChip(.unmarked, count: unmarkedCount)
+                            filterChip(.frequent, count: frequentCount)
+                        }
+                    }
+                    .padding(.leading, 12)
+
+                    Spacer(minLength: 4)
+
+                    if isLandscape {
+                        HStack(spacing: 8) {
+                            placesActionButtons(size: 34)
+                        }
+                        .padding(.trailing, 12)
+                    } else {
+                        VStack(spacing: 8) {
+                            placesActionButtons(size: 36)
+                        }
+                        .padding(.trailing, 12)
+                    }
+                }
+                .padding(.top, isLandscape ? 46 : 56)
+
+                Spacer()
+            }
+            .environment(\.colorScheme, (mapStyle == .night || mapStyle == .satellite || mapStyle == .hybrid) ? .dark : .light)
+        }
+        .task(id: "\(store.stays.count)|\(store.placeRules.count)|\(store.stays.first?.displayName ?? "")|\(store.stays.first?.categoryRaw ?? "")") {
+            await rebuildEntities()
+        }
+        .sheet(item: $activeSheet, onDismiss: { activeSheet = nil }) { sheet in
+            switch sheet {
+            case .placeRule(let entity):
+                PlaceRuleEditorSheet(
+                    stay: entity.latestStay,
+                    preMatchedStayIDs: entity.stayIDs
+                )
+            case .placeList:
+                MapPlacesSearchSheet(
+                    entities: entities,
+                    initialFilter: filter,
+                    onLocate: { entity in
+                        focusCoordinate = entity.coordinate.onMap
+                        focusToken &+= 1
+                    },
+                    onOpenDetail: { entity in
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 120_000_000)
+                            activeSheet = .placeRule(entity)
+                        }
+                    }
+                )
+            case .share(let img):
+                ShareCardsSheet(
+                    cards: [img],
+                    title: "分享足迹地点图",
+                    note: store.privacyZones.isEmpty ? nil : "隐私区域内的轨迹和地点已隐藏"
+                )
+            }
+        }
+    }
+
+    private func filterChip(_ item: PlacesFilter, count: Int) -> some View {
+        let selected = (filter == item)
+        return Button {
+            Haptics.selection()
+            withAnimation(.easeInOut(duration: 0.18)) {
+                filter = item
+            }
+        } label: {
+            Text(item == .all ? item.title : "\(item.title) \(count)")
+                .font(.caption2.weight(selected ? .bold : .semibold).monospacedDigit())
+                .foregroundColor(selected ? .white : .primary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(
+                    selected ? AnyShapeStyle(item == .unmarked ? Color.orange : Color.accentColor) : AnyShapeStyle(.ultraThinMaterial),
+                    in: Capsule()
+                )
+                .shadow(color: .black.opacity(0.08), radius: 3, y: 1)
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func placesActionButtons(size: CGFloat) -> some View {
+        Button {
+            Haptics.selection()
+            AppOrientationLock.toggleOrientation()
+        } label: {
+            Image(systemName: "rotate.right")
+                .font(.footnote.weight(.bold))
+                .foregroundColor(.primary)
+                .frame(width: size, height: size)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .accessibilityLabel("切换横竖屏")
+
+        Button {
+            Haptics.selection()
+            locateUserToken &+= 1
+        } label: {
+            Image(systemName: "location")
+                .font(.footnote.weight(.bold))
+                .foregroundColor(.primary)
+                .frame(width: size, height: size)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .accessibilityLabel("定位到当前位置")
+
+        Button {
+            Haptics.selection()
+            recenterToken &+= 1
+        } label: {
+            Image(systemName: "viewfinder")
+                .font(.footnote.weight(.bold))
+                .foregroundColor(.primary)
+                .frame(width: size, height: size)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .accessibilityLabel("查看全部地点")
+
+        Menu {
+            ForEach(PlacesBaseMapStyle.allCases) { style in
+                Button {
+                    Haptics.selection()
+                    mapStyleRaw = style.rawValue
+                } label: {
+                    if mapStyle == style {
+                        Label(style.title, systemImage: "checkmark")
+                    } else {
+                        Label(style.title, systemImage: style.symbol)
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "square.3.layers.3d")
+                .font(.footnote.weight(.bold))
+                .foregroundColor(.primary)
+                .frame(width: size, height: size)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .accessibilityLabel("切换底图样式")
+
+        Button {
+            Haptics.selection()
+            withAnimation(.easeInOut(duration: 0.2)) {
+                showTracksOverlay.toggle()
+            }
+        } label: {
+            Image(systemName: "point.topleft.down.curvedto.point.bottomright.up")
+                .font(.footnote.weight(.bold))
+                .foregroundColor(showTracksOverlay ? .white : .primary)
+                .frame(width: size, height: size)
+                .background(
+                    showTracksOverlay ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.ultraThinMaterial),
+                    in: Circle()
+                )
+        }
+        .accessibilityLabel(showTracksOverlay ? "隐藏叠加轨迹" : "叠加轨迹底线")
+
+        Button {
+            Haptics.selection()
+            activeSheet = .placeList
+        } label: {
+            Image(systemName: "list.bullet")
+                .font(.footnote.weight(.bold))
+                .foregroundColor(.primary)
+                .frame(width: size, height: size)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .accessibilityLabel("搜索地点列表")
+
+        Button {
+            Haptics.selection()
+            captureAndSharePlaces()
+        } label: {
+            Image(systemName: "square.and.arrow.up")
+                .font(.footnote.weight(.bold))
+                .foregroundColor(.primary)
+                .frame(width: size, height: size)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .accessibilityLabel("分享地点地图")
+    }
+
+    @MainActor
+    private func captureAndSharePlaces() {
+        guard let mapView = captureProxy.mapView, mapView.bounds.width > 10, mapView.bounds.height > 10 else { return }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = UIScreen.main.scale
+        let base = UIGraphicsImageRenderer(size: mapView.bounds.size, format: format).image { _ in
+            mapView.drawHierarchy(in: mapView.bounds, afterScreenUpdates: false)
+        }
+        let size = base.size
+        let composed = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            base.draw(at: .zero)
+            let cg = ctx.cgContext
+            let rect = CGRect(x: 16, y: size.height - 68, width: min(size.width - 32, 230), height: 50)
+            let path = UIBezierPath(roundedRect: rect, cornerRadius: 16)
+            cg.setFillColor(UIColor.black.withAlphaComponent(0.68).cgColor)
+            path.fill()
+            let tAttr: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 16, weight: .bold), .foregroundColor: UIColor.white]
+            let sAttr: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 11.5, weight: .medium), .foregroundColor: UIColor.white.withAlphaComponent(0.75)]
+            ("\(filteredEntities.count) 个地点" as NSString).draw(at: CGPoint(x: rect.minX + 14, y: rect.minY + 8), withAttributes: tAttr)
+            ("漫迹足迹地点" as NSString).draw(at: CGPoint(x: rect.minX + 14, y: rect.minY + 29), withAttributes: sAttr)
+        }
+        activeSheet = .share(ShareImage(id: "places-\(UUID().uuidString)", title: "足迹地点", image: composed))
+    }
+
+    private func rebuildEntities() async {
+        let staysSnap = store.stays
+        let rulesSnap = store.placeRules
+        let built = await Task.detached(priority: .userInitiated) { () -> [MapPlaceEntity] in
+            Self.clusterStays(stays: staysSnap, rules: rulesSnap)
+        }.value
+        guard !Task.isCancelled else { return }
+        entities = built
+        isLoading = false
+    }
+
+    private nonisolated static func fastMeters(_ lat1: Double, _ lon1: Double, _ lat2: Double, _ lon2: Double) -> Double {
+        let rad = Double.pi / 180.0
+        let dLat = (lat2 - lat1) * rad
+        let dLon = (lon2 - lon1) * rad
+        let a = sin(dLat * 0.5)
+        let b = sin(dLon * 0.5)
+        let h = a * a + cos(lat1 * rad) * cos(lat2 * rad) * b * b
+        return 12_742_000.0 * asin(min(1.0, sqrt(h)))
+    }
+
+    private nonisolated static func clusterStays(stays: [Stay], rules: [PlaceRule]) -> [MapPlaceEntity] {
+        struct Bucket {
+            var id: String
+            var name: String
+            var latSum: Double
+            var lonSum: Double
+            var count: Int
+            var totalDuration: TimeInterval
+            var categoryRaw: String?
+            var isLandmark: Bool
+            var latestStay: Stay
+            var stayIDs: Set<UUID>
+            var rule: PlaceRule?
+            var centerLat: Double
+            var centerLon: Double
+        }
+
+        let sorted = stays.sorted { $0.arrival > $1.arrival }
+        var buckets: [Bucket] = []
+        // 空间网格索引加速 10,000+ 条停留记录聚合（~200m 格网）
+        var grid: [Int64: [Int]] = [:]
+
+        func cellKey(_ lat: Double, _ lon: Double) -> Int64 {
+            let gx = Int64((lat / 0.002).rounded(.down))
+            let gy = Int64((lon / 0.002).rounded(.down))
+            return gx &* 1_000_003 &+ gy
+        }
+
+        for stay in sorted {
+            let name = stay.displayName
+            let matchedRule = rules.first { rule in
+                abs(rule.latitude - stay.latitude) < 0.006
+                    && abs(rule.longitude - stay.longitude) < 0.006
+                    && fastMeters(rule.latitude, rule.longitude, stay.latitude, stay.longitude) <= rule.radius
+            }
+
+            let gx = Int64((stay.latitude / 0.002).rounded(.down))
+            let gy = Int64((stay.longitude / 0.002).rounded(.down))
+            var foundIdx: Int?
+
+            for dx in -1...1 {
+                for dy in -1...1 {
+                    let key = (gx + Int64(dx)) &* 1_000_003 &+ (gy + Int64(dy))
+                    guard let candidates = grid[key] else { continue }
+                    for idx in candidates {
+                        let b = buckets[idx]
+                        if let mr = matchedRule, let br = b.rule, mr.id == br.id {
+                            foundIdx = idx
+                            break
+                        }
+                        if b.name == name {
+                            let d = fastMeters(b.centerLat, b.centerLon, stay.latitude, stay.longitude)
+                            if d <= max(b.rule?.radius ?? 140, 140) {
+                                foundIdx = idx
+                                break
+                            }
+                        }
+                    }
+                    if foundIdx != nil { break }
+                }
+                if foundIdx != nil { break }
+            }
+
+            if let idx = foundIdx {
+                buckets[idx].count += 1
+                buckets[idx].latSum += stay.latitude
+                buckets[idx].lonSum += stay.longitude
+                buckets[idx].totalDuration += stay.duration
+                buckets[idx].stayIDs.insert(stay.id)
+                if buckets[idx].categoryRaw == nil, let cat = stay.categoryRaw {
+                    buckets[idx].categoryRaw = cat
+                }
+                if stay.isLandmark { buckets[idx].isLandmark = true }
+            } else {
+                let lat = matchedRule?.latitude ?? stay.latitude
+                let lon = matchedRule?.longitude ?? stay.longitude
+                let b = Bucket(
+                    id: matchedRule?.id.uuidString ?? "p-\(stay.id.uuidString)",
+                    name: matchedRule?.name ?? name,
+                    latSum: stay.latitude,
+                    lonSum: stay.longitude,
+                    count: 1,
+                    totalDuration: stay.duration,
+                    categoryRaw: matchedRule?.categoryRaw ?? stay.categoryRaw,
+                    isLandmark: stay.isLandmark,
+                    latestStay: stay,
+                    stayIDs: [stay.id],
+                    rule: matchedRule,
+                    centerLat: lat,
+                    centerLon: lon
+                )
+                let newIndex = buckets.count
+                buckets.append(b)
+                grid[cellKey(lat, lon), default: []].append(newIndex)
+            }
+        }
+
+        return buckets.map { b in
+            let coord = b.rule?.coordinate ?? CLLocationCoordinate2D(
+                latitude: b.latSum / Double(max(1, b.count)),
+                longitude: b.lonSum / Double(max(1, b.count))
+            )
+            return MapPlaceEntity(
+                id: b.id,
+                name: b.name,
+                coordinate: coord,
+                categoryRaw: b.categoryRaw,
+                isLandmark: b.isLandmark,
+                visitCount: b.count,
+                totalDuration: b.totalDuration,
+                latestStay: b.latestStay,
+                stayIDs: b.stayIDs,
+                rule: b.rule
+            )
+        }
+        .sorted { $0.visitCount > $1.visitCount }
+    }
+}
+
+// MARK: - Native MKMapView with Rond-Style Clustering Bubbles & Optional Track Overlay
+
+private final class PlaceEntityAnnotation: NSObject, MKAnnotation {
+    let entity: MapPlaceEntity
+    let coordinate: CLLocationCoordinate2D
+    var title: String? { entity.name }
+    var subtitle: String? { entity.displayCategoryTitle }
+
+    init(entity: MapPlaceEntity) {
+        self.entity = entity
+        self.coordinate = entity.coordinate.onMap
+    }
+}
+
+private struct RondPlacesClusterMKMapView: UIViewRepresentable {
+    let entities: [MapPlaceEntity]
+    let trackPolylines: [[CLLocationCoordinate2D]]
+    let mapStyle: PlacesBaseMapStyle
+    let initialRegion: MKCoordinateRegion?
+    let recenterToken: Int
+    let locateUserToken: Int
+    let userLocation: CLLocationCoordinate2D?
+    let focusCoordinate: CLLocationCoordinate2D?
+    let focusToken: Int
+    let captureProxy: PlacesMapCaptureProxy
+    var onRegionChanged: ((MKCoordinateRegion) -> Void)?
+    let onSelectEntity: (MapPlaceEntity) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onSelectEntity: onSelectEntity) }
+
+    func makeUIView(context: Context) -> MKMapView {
+        let map = MKMapView()
+        map.delegate = context.coordinator
+        map.showsCompass = false
+        map.showsScale = false
+        map.isPitchEnabled = false
+        map.showsUserLocation = true
+        applyStyle(mapStyle, to: map)
+        captureProxy.mapView = map
+
+        if let initialRegion {
+            map.setRegion(initialRegion, animated: false)
+            context.coordinator.didFrameInitial = true
+        }
+        return map
+    }
+
+    func updateUIView(_ map: MKMapView, context: Context) {
+        captureProxy.mapView = map
+        applyStyle(mapStyle, to: map)
+        context.coordinator.onRegionChanged = onRegionChanged
+        context.coordinator.onSelectEntity = onSelectEntity
+
+        // 1. Update place annotations only when data signature changes
+        let sig = "\(entities.count)|\(entities.first?.id ?? "")|\(entities.last?.id ?? "")|\(entities.reduce(0) { $0 &+ $1.visitCount })"
+        if context.coordinator.lastEntitySig != sig {
+            context.coordinator.lastEntitySig = sig
+            let old = map.annotations.filter { $0 is PlaceEntityAnnotation }
+            map.removeAnnotations(old)
+            let newAnns = entities.map { PlaceEntityAnnotation(entity: $0) }
+            map.addAnnotations(newAnns)
+
+            if !context.coordinator.didFrameInitial, !newAnns.isEmpty {
+                context.coordinator.didFrameInitial = true
+                frameAll(newAnns, on: map, animated: false)
+            }
+        }
+
+        // 2. Update optional background tracks overlay
+        let trackSig = "\(trackPolylines.count)"
+        if context.coordinator.lastTrackSig != trackSig {
+            context.coordinator.lastTrackSig = trackSig
+            map.removeOverlays(map.overlays)
+            if !trackPolylines.isEmpty {
+                let polys = trackPolylines.map { coords -> MKPolyline in
+                    var c = coords
+                    return MKPolyline(coordinates: &c, count: c.count)
+                }
+                map.addOverlay(MKMultiPolyline(polys), level: .aboveRoads)
+            }
+        }
+
+        // 3. Recenter all places
+        if context.coordinator.lastRecenterToken != recenterToken {
+            context.coordinator.lastRecenterToken = recenterToken
+            let anns = map.annotations.compactMap { $0 as? PlaceEntityAnnotation }
+            if !anns.isEmpty {
+                frameAll(anns, on: map, animated: true)
+            }
+        }
+
+        // 4. Center on user location
+        if context.coordinator.lastLocateToken != locateUserToken {
+            context.coordinator.lastLocateToken = locateUserToken
+            if let coord = userLocation?.onMap ?? map.userLocation.location?.coordinate {
+                let reg = MKCoordinateRegion(center: coord, latitudinalMeters: 2_500, longitudinalMeters: 2_500)
+                map.setRegion(reg, animated: true)
+            }
+        }
+
+        // 5. Focus on specific searched place
+        if context.coordinator.lastFocusToken != focusToken, let coord = focusCoordinate {
+            context.coordinator.lastFocusToken = focusToken
+            let reg = MKCoordinateRegion(center: coord, latitudinalMeters: 800, longitudinalMeters: 800)
+            map.setRegion(reg, animated: true)
+        }
+    }
+
+    private func frameAll(_ anns: [PlaceEntityAnnotation], on map: MKMapView, animated: Bool) {
+        var rect = MKMapRect.null
+        for ann in anns {
+            rect = rect.union(MKMapRect(origin: MKMapPoint(ann.coordinate), size: MKMapSize(width: 0, height: 0)))
+        }
+        guard !rect.isNull else { return }
+        map.setVisibleMapRect(rect, edgePadding: UIEdgeInsets(top: 110, left: 36, bottom: 80, right: 56), animated: animated)
+    }
+
+    private func applyStyle(_ style: PlacesBaseMapStyle, to map: MKMapView) {
+        switch style {
+        case .standard:
+            if map.overrideUserInterfaceStyle != .unspecified { map.overrideUserInterfaceStyle = .unspecified }
+            if !(map.preferredConfiguration is MKStandardMapConfiguration) {
+                let cfg = MKStandardMapConfiguration(elevationStyle: .flat)
+                map.preferredConfiguration = cfg
+            }
+        case .night:
+            if map.overrideUserInterfaceStyle != .dark { map.overrideUserInterfaceStyle = .dark }
+            if !(map.preferredConfiguration is MKStandardMapConfiguration) {
+                let cfg = MKStandardMapConfiguration(elevationStyle: .flat)
+                map.preferredConfiguration = cfg
+            }
+        case .satellite:
+            if map.overrideUserInterfaceStyle != .dark { map.overrideUserInterfaceStyle = .dark }
+            if !(map.preferredConfiguration is MKImageryMapConfiguration) {
+                map.preferredConfiguration = MKImageryMapConfiguration(elevationStyle: .flat)
+            }
+        case .hybrid:
+            if map.overrideUserInterfaceStyle != .dark { map.overrideUserInterfaceStyle = .dark }
+            if !(map.preferredConfiguration is MKHybridMapConfiguration) {
+                map.preferredConfiguration = MKHybridMapConfiguration(elevationStyle: .flat)
+            }
+        }
+    }
+
+    static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
+        map.removeOverlays(map.overlays)
+        map.removeAnnotations(map.annotations)
+        map.delegate = nil
+    }
+
+    final class Coordinator: NSObject, MKMapViewDelegate {
+        var onSelectEntity: (MapPlaceEntity) -> Void
+        var onRegionChanged: ((MKCoordinateRegion) -> Void)?
+        var lastEntitySig = ""
+        var lastTrackSig = ""
+        var lastRecenterToken = 0
+        var lastLocateToken = 0
+        var lastFocusToken = 0
+        var didFrameInitial = false
+
+        private static let clusterID = "waytrace.place.cluster"
+        private var singlePinCache: [String: UIImage] = [:]
+        private var clusterCache: [String: UIImage] = [:]
+
+        init(onSelectEntity: @escaping (MapPlaceEntity) -> Void) {
+            self.onSelectEntity = onSelectEntity
+        }
+
+        func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
+            if mapView.bounds.width > 10 && mapView.bounds.height > 10 {
+                onRegionChanged?(mapView.region)
+            }
+        }
+
+        func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            if let multi = overlay as? MKMultiPolyline {
+                let r = MKMultiPolylineRenderer(multiPolyline: multi)
+                r.strokeColor = UIColor.systemOrange.withAlphaComponent(0.45)
+                r.lineWidth = 2.2
+                r.lineCap = .round
+                r.lineJoin = .round
+                return r
+            }
+            return MKOverlayRenderer(overlay: overlay)
+        }
+
+        func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            if annotation is MKUserLocation { return nil }
+
+            if let cluster = annotation as? MKClusterAnnotation {
+                let id = "rondCluster"
+                let view = mapView.dequeueReusableAnnotationView(withIdentifier: id)
+                    ?? MKAnnotationView(annotation: cluster, reuseIdentifier: id)
+                view.annotation = cluster
+                view.canShowCallout = false
+                view.collisionMode = .circle
+                view.displayPriority = .required
+
+                let members = cluster.memberAnnotations.compactMap { $0 as? PlaceEntityAnnotation }
+                let count = members.count
+                let topEntity = members.max(by: { $0.entity.visitCount < $1.entity.visitCount })?.entity
+                let dominantColor = dominantClusterColor(members: members)
+                let subtitle = topEntity.map { "\($0.name)\n+还有\(max(1, count - 1))条" } ?? "\(count) 个地点"
+                view.image = clusterBadgeImage(count: count, tint: dominantColor, label: subtitle)
+                view.centerOffset = CGPoint(x: 0, y: 12)
+                return view
+            }
+
+            if let ann = annotation as? PlaceEntityAnnotation {
+                let id = "rondSinglePlace"
+                let view = mapView.dequeueReusableAnnotationView(withIdentifier: id)
+                    ?? MKAnnotationView(annotation: ann, reuseIdentifier: id)
+                view.annotation = ann
+                view.clusteringIdentifier = Self.clusterID
+                view.canShowCallout = false
+                view.collisionMode = .circle
+                view.displayPriority = .defaultHigh
+                view.image = singlePinImage(for: ann.entity)
+                view.centerOffset = CGPoint(x: 0, y: 12)
+                return view
+            }
+
+            return nil
+        }
+
+        func mapView(_ mapView: MKMapView, didSelect view: MKAnnotationView) {
+            if let cluster = view.annotation as? MKClusterAnnotation {
+                mapView.deselectAnnotation(cluster, animated: false)
+                Haptics.selection()
+                mapView.showAnnotations(cluster.memberAnnotations, animated: true)
+                return
+            }
+            if let ann = view.annotation as? PlaceEntityAnnotation {
+                mapView.deselectAnnotation(ann, animated: false)
+                onSelectEntity(ann.entity)
+            }
+        }
+
+        private func dominantClusterColor(members: [PlaceEntityAnnotation]) -> UIColor {
+            let marked = members.filter { $0.entity.isMarked }
+            guard !marked.isEmpty else { return UIColor.systemGray }
+            if let best = marked.max(by: { $0.entity.visitCount < $1.entity.visitCount }) {
+                return best.entity.displayTint
+            }
+            return UIColor.systemGreen
+        }
+
+        private func singlePinImage(for entity: MapPlaceEntity) -> UIImage {
+            let shortName = String(entity.name.prefix(10))
+            let sub = entity.displayCategoryTitle
+            let key = "\(entity.displaySymbol)|\(entity.isMarked)|\(shortName)|\(sub)"
+            if let cached = singlePinCache[key] { return cached }
+
+            let circleSize: CGFloat = 30
+            let maxLabelW: CGFloat = 104
+            let totalH: CGFloat = circleSize + 28
+            let img = UIGraphicsImageRenderer(size: CGSize(width: maxLabelW, height: totalH)).image { ctx in
+                let cg = ctx.cgContext
+                let circleRect = CGRect(x: (maxLabelW - circleSize) / 2, y: 2, width: circleSize, height: circleSize)
+
+                cg.saveGState()
+                cg.setShadow(offset: CGSize(width: 0, height: 2), blur: 4, color: UIColor.black.withAlphaComponent(0.28).cgColor)
+                UIColor.white.setFill()
+                UIBezierPath(ovalIn: circleRect).fill()
+                cg.restoreGState()
+
+                entity.displayTint.setFill()
+                UIBezierPath(ovalIn: circleRect.insetBy(dx: 2.2, dy: 2.2)).fill()
+
+                if let sym = UIImage(
+                    systemName: entity.displaySymbol,
+                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)
+                )?.withTintColor(.white, renderingMode: .alwaysOriginal) {
+                    let s = sym.size
+                    sym.draw(in: CGRect(
+                        x: circleRect.midX - s.width / 2,
+                        y: circleRect.midY - s.height / 2,
+                        width: s.width,
+                        height: s.height
+                    ))
+                }
+
+                let para = NSMutableParagraphStyle()
+                para.alignment = .center
+                para.lineBreakMode = .byTruncatingTail
+
+                let titleAttr: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 10.5, weight: .semibold),
+                    .foregroundColor: UIColor.label,
+                    .strokeColor: UIColor.systemBackground.withAlphaComponent(0.92),
+                    .strokeWidth: -3.5,
+                    .paragraphStyle: para
+                ]
+                let subAttr: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 9.5, weight: .medium),
+                    .foregroundColor: UIColor.secondaryLabel,
+                    .strokeColor: UIColor.systemBackground.withAlphaComponent(0.92),
+                    .strokeWidth: -3.0,
+                    .paragraphStyle: para
+                ]
+                (shortName as NSString).draw(in: CGRect(x: 2, y: circleRect.maxY + 2, width: maxLabelW - 4, height: 13), withAttributes: titleAttr)
+                (sub as NSString).draw(in: CGRect(x: 2, y: circleRect.maxY + 14, width: maxLabelW - 4, height: 12), withAttributes: subAttr)
+            }
+            if singlePinCache.count > 400 { singlePinCache.removeAll(keepingCapacity: true) }
+            singlePinCache[key] = img
+            return img
+        }
+
+        private func clusterBadgeImage(count: Int, tint: UIColor, label: String) -> UIImage {
+            let key = "\(count)|\(tint.description)|\(label)"
+            if let cached = clusterCache[key] { return cached }
+
+            let diameter: CGFloat = count >= 100 ? 38 : (count >= 10 ? 34 : 30)
+            let maxW: CGFloat = 114
+            let totalH: CGFloat = diameter + 30
+            let img = UIGraphicsImageRenderer(size: CGSize(width: maxW, height: totalH)).image { ctx in
+                let cg = ctx.cgContext
+                let circleRect = CGRect(x: (maxW - diameter) / 2, y: 2, width: diameter, height: diameter)
+
+                cg.saveGState()
+                cg.setShadow(offset: CGSize(width: 0, height: 2), blur: 5, color: UIColor.black.withAlphaComponent(0.32).cgColor)
+                UIColor.white.setFill()
+                UIBezierPath(ovalIn: circleRect).fill()
+                cg.restoreGState()
+
+                tint.setFill()
+                UIBezierPath(ovalIn: circleRect.insetBy(dx: 2.4, dy: 2.4)).fill()
+
+                let numStr = "\(count)" as NSString
+                let numAttr: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: count >= 1000 ? 10.5 : (count >= 100 ? 11.5 : 13), weight: .bold),
+                    .foregroundColor: UIColor.white
+                ]
+                let ns = numStr.size(withAttributes: numAttr)
+                numStr.draw(at: CGPoint(x: circleRect.midX - ns.width / 2, y: circleRect.midY - ns.height / 2), withAttributes: numAttr)
+
+                let para = NSMutableParagraphStyle()
+                para.alignment = .center
+                para.lineBreakMode = .byTruncatingTail
+                let labelAttr: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 10, weight: .semibold),
+                    .foregroundColor: UIColor.label,
+                    .strokeColor: UIColor.systemBackground.withAlphaComponent(0.92),
+                    .strokeWidth: -3.2,
+                    .paragraphStyle: para
+                ]
+                (label as NSString).draw(in: CGRect(x: 2, y: circleRect.maxY + 2, width: maxW - 4, height: 26), withAttributes: labelAttr)
+            }
+            if clusterCache.count > 200 { clusterCache.removeAll(keepingCapacity: true) }
+            clusterCache[key] = img
+            return img
+        }
+    }
+}
+
+// MARK: - Places Search & Filter Sheet (Quickly Find Unmarked Drift Spots)
+
+private struct MapPlacesSearchSheet: View {
+    let entities: [MapPlaceEntity]
+    let initialFilter: PlacesFilter
+    let onLocate: (MapPlaceEntity) -> Void
+    let onOpenDetail: (MapPlaceEntity) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var filter: PlacesFilter
+    @State private var query = ""
+
+    init(
+        entities: [MapPlaceEntity],
+        initialFilter: PlacesFilter,
+        onLocate: @escaping (MapPlaceEntity) -> Void,
+        onOpenDetail: @escaping (MapPlaceEntity) -> Void
+    ) {
+        self.entities = entities
+        self.initialFilter = initialFilter
+        self.onLocate = onLocate
+        self.onOpenDetail = onOpenDetail
+        _filter = State(initialValue: initialFilter)
+    }
+
+    private var filtered: [MapPlaceEntity] {
+        let base: [MapPlaceEntity]
+        switch filter {
+        case .all: base = entities
+        case .unmarked: base = entities.filter { !$0.isMarked }
+        case .frequent: base = entities.filter { $0.visitCount >= 3 }
+        }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return base }
+        return base.filter {
+            $0.name.localizedCaseInsensitiveContains(q)
+                || ($0.latestStay.city?.localizedCaseInsensitiveContains(q) ?? false)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Picker("筛选", selection: $filter) {
+                    ForEach(PlacesFilter.allCases) { item in
+                        Text(item.title).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+
+                List(filtered.prefix(300)) { entity in
+                    HStack(spacing: 12) {
+                        ZStack {
+                            Circle()
+                                .fill(Color(entity.displayTint).opacity(0.16))
+                                .frame(width: 36, height: 36)
+                            Image(systemName: entity.displaySymbol)
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(Color(entity.displayTint))
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entity.name)
+                                .font(.body.weight(.medium))
+                                .lineLimit(1)
+                            Text("\(entity.displayCategoryTitle) · \(entity.visitCount) 次 · 累计 \(Formatters.duration(entity.totalDuration))")
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer()
+
+                        Button {
+                            Haptics.selection()
+                            onLocate(entity)
+                            dismiss()
+                        } label: {
+                            Image(systemName: "scope")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(.accentColor)
+                                .frame(width: 32, height: 32)
+                                .background(Color.accentColor.opacity(0.12), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        Haptics.selection()
+                        dismiss()
+                        onOpenDetail(entity)
+                    }
+                }
+                .listStyle(.insetGrouped)
+            }
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索地点名或城市")
+            .navigationTitle("所有地点（\(filtered.count)）")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Rond-Style Place Visits List View (Grouped by Year-Month -> StayDetailSheet)
+
+struct PlaceVisitsListView: View {
+    @EnvironmentObject private var store: DataStore
+
+    let placeTitle: String
+    let centerCoordinate: CLLocationCoordinate2D
+    let radius: Double
+    let seedStayIDs: Set<UUID>
+
+    @State private var selectedStay: Stay?
+
+    private var liveVisits: [Stay] {
+        let centerLoc = CLLocation(latitude: centerCoordinate.latitude, longitude: centerCoordinate.longitude)
+        return store.stays.filter { item in
+            if seedStayIDs.contains(item.id) { return true }
+            let d = item.location.distance(from: centerLoc)
+            return d <= radius || (item.displayName == placeTitle && d <= max(radius * 1.5, 220))
+        }
+        .sorted { $0.arrival > $1.arrival }
+    }
+
+    private struct MonthGroup: Identifiable {
+        let id: String
+        let title: String
+        let stays: [Stay]
+    }
+
+    private var groupedByMonth: [MonthGroup] {
+        let cal = Calendar.current
+        var order: [String] = []
+        var map: [String: (title: String, stays: [Stay])] = [:]
+        for stay in liveVisits {
+            let comps = cal.dateComponents([.year, .month], from: stay.arrival)
+            let y = comps.year ?? 0
+            let m = comps.month ?? 0
+            let key = String(format: "%04d-%02d", y, m)
+            if map[key] == nil {
+                order.append(key)
+                map[key] = ("\(y)年\(m)月", [stay])
+            } else {
+                map[key]?.stays.append(stay)
+            }
+        }
+        return order.compactMap { key in
+            guard let entry = map[key] else { return nil }
+            return MonthGroup(id: key, title: entry.title, stays: entry.stays)
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 20) {
+                if groupedByMonth.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "mappin.slash")
+                            .font(.title2)
+                            .foregroundColor(.secondary)
+                        Text("暂无到访记录")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 60)
+                } else {
+                    ForEach(groupedByMonth) { group in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(group.title)
+                                .font(.headline.bold())
+                                .foregroundColor(.primary)
+                                .padding(.leading, 4)
+
+                            VStack(spacing: 0) {
+                                ForEach(Array(group.stays.enumerated()), id: \.element.id) { idx, visit in
+                                    Button {
+                                        Haptics.selection()
+                                        selectedStay = visit
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            let hasCat = visit.categoryRaw != nil || visit.isLandmark
+                                            ZStack {
+                                                Circle()
+                                                    .fill(hasCat ? visit.categoryDisplayTint.opacity(0.16) : Color(.tertiarySystemFill))
+                                                    .frame(width: 36, height: 36)
+                                                Image(systemName: hasCat ? visit.categoryDisplaySymbol : "questionmark")
+                                                    .font(.system(size: 15, weight: .semibold))
+                                                    .foregroundColor(hasCat ? visit.categoryDisplayTint : .secondary)
+                                            }
+
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(visit.displayName)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundColor(.primary)
+                                                    .lineLimit(1)
+                                                Text(visitRangeText(visit))
+                                                    .font(.caption.monospacedDigit())
+                                                    .foregroundColor(.secondary)
+                                            }
+
+                                            Spacer(minLength: 8)
+
+                                            Text(Formatters.duration(visit.duration))
+                                                .font(.caption.weight(.medium).monospacedDigit())
+                                                .foregroundColor(.secondary)
+                                                .padding(.horizontal, 9)
+                                                .padding(.vertical, 4)
+                                                .background(Color(.tertiarySystemFill), in: Capsule())
+                                        }
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 12)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    if idx < group.stays.count - 1 {
+                                        Divider().padding(.leading, 62)
+                                    }
+                                }
+                            }
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        }
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle(placeTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $selectedStay) { stay in
+            StayDetailSheet(stay: stay, showsDayLink: true)
+        }
+    }
+
+    private func visitRangeText(_ stay: Stay) -> String {
+        let start = Formatters.string(stay.arrival, format: "M月d日 HH:mm")
+        guard let dep = stay.departure else { return "\(start)–现在" }
+        if Calendar.current.isDate(stay.arrival, inSameDayAs: dep) {
+            return "\(start)–\(Formatters.timeHM(dep))"
+        }
+        return "\(start)–\(Formatters.string(dep, format: "M月d日 HH:mm"))"
+    }
+}
