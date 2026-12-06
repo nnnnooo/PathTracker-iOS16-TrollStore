@@ -1491,7 +1491,13 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> SCNView {
         let view = Medal3DViewPool.shared.obtainView()
+        if let existing = view.gestureRecognizers {
+            for gesture in existing {
+                view.removeGestureRecognizer(gesture)
+            }
+        }
         view.scene = prebuiltScene
+        view.isPlaying = true
         context.coordinator.medalRoot = prebuiltRoot
         context.coordinator.currentMedalID = status.id
         context.coordinator.playEntranceSpin()
@@ -1502,6 +1508,7 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         view.addGestureRecognizer(doubleTap)
+        context.coordinator.attachedGestures = [pan, doubleTap]
 
         return view
     }
@@ -1514,11 +1521,22 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
         context.coordinator.playEntranceSpin()
     }
 
+    static func dismantleUIView(_ uiView: SCNView, coordinator: Coordinator) {
+        uiView.isPlaying = false
+        uiView.scene = nil
+        for gesture in coordinator.attachedGestures {
+            uiView.removeGestureRecognizer(gesture)
+        }
+        coordinator.attachedGestures.removeAll()
+        coordinator.medalRoot = nil
+    }
+
     // MARK: - Coordinator (60fps Gesture + Inertia + Snap)
 
     final class Coordinator: NSObject {
         weak var medalRoot: SCNNode?
         var currentMedalID: String = ""
+        var attachedGestures: [UIGestureRecognizer] = []
         private var baseYaw: Float = 0
         private var basePitch: Float = 0
 

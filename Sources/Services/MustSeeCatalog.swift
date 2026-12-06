@@ -154,19 +154,8 @@ final class MustSeeUserStore: ObservableObject {
     }
 
     func saveCustomCover(_ rawData: Data, for placeID: String) {
-        guard let original = UIImage(data: rawData) else { return }
         let maxSide: CGFloat = 1200
-        let size = original.size
-        let scale = min(1.0, maxSide / max(size.width, size.height))
-        let rendered: UIImage
-        if scale < 1.0 {
-            let targetSize = CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
-            rendered = UIGraphicsImageRenderer(size: targetSize).image { _ in
-                original.draw(in: CGRect(origin: .zero, size: targetSize))
-            }
-        } else {
-            rendered = original
-        }
+        guard let rendered = ImageDecoder.downsample(data: rawData, maxPixelSize: maxSide) else { return }
         guard let jpeg = rendered.jpegData(compressionQuality: 0.85) else { return }
         try? jpeg.write(to: coverURL(for: placeID), options: .atomic)
         coverCache[placeID] = rendered

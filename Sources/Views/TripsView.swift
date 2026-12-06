@@ -3878,11 +3878,7 @@ private struct TripPostcardSheet: View {
 
     private func usePickedPhoto() async {
         guard let pickedItem, let data = try? await pickedItem.loadTransferable(type: Data.self),
-              let raw = UIImage(data: data) else { return }
-        let maxSide: CGFloat = 1800
-        let scale = min(1, maxSide / max(raw.size.width, raw.size.height))
-        let target = CGSize(width: raw.size.width * scale, height: raw.size.height * scale)
-        let scaled = raw.preparingThumbnail(of: target) ?? raw
+              let scaled = ImageDecoder.downsample(data: data, maxPixelSize: 1800) else { return }
         let url = TripPostcardPhotoChoice.customFileURL(for: trip.id)
         try? scaled.jpegData(compressionQuality: 0.88)?.write(to: url, options: .atomic)
         thumbnails[TripPostcardPhotoChoice.pickedFile.id] = scaled

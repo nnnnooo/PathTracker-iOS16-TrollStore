@@ -1880,6 +1880,10 @@ private struct NativeDocumentPicker: UIViewControllerRepresentable {
         context.coordinator.onCancel = onCancel
     }
 
+    static func dismantleUIViewController(_ uiViewController: UIDocumentPickerViewController, coordinator: Coordinator) {
+        uiViewController.delegate = nil
+    }
+
     final class Coordinator: NSObject, UIDocumentPickerDelegate {
         var onPick: ([URL]) -> Void
         var onCancel: (() -> Void)?

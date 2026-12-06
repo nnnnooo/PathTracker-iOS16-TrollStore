@@ -348,9 +348,10 @@ struct BackupExportSheet: View {
                     Button("导出 .sqlite") {
                         Haptics.medium()
                         if let url = store.exportBackupFile(scope: selectedScope, dateRange: activeDateRange) {
+                            let exportHandler = onExport
                             dismiss()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                                onExport(url)
+                            PresentationScheduler.afterDismiss {
+                                exportHandler(url)
                             }
                         } else {
                             exportError = "导出备份失败，请确认至少勾选了一项备份内容。"
@@ -511,9 +512,10 @@ struct GPXExportSheet: View {
                             filename: exportFilename,
                             excludeGapAndSubway: excludeGapAndSubway
                         ) {
+                            let exportHandler = onExport
                             dismiss()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                                onExport(url)
+                            PresentationScheduler.afterDismiss {
+                                exportHandler(url)
                             }
                         } else {
                             exportError = "导出 GPX 失败，请稍后重试。"
