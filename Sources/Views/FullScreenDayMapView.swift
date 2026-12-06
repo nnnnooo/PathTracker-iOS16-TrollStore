@@ -1416,6 +1416,14 @@ struct EditableDayTrackMapView: UIViewRepresentable {
         return map
     }
 
+    static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
+        map.delegate = nil
+        map.showsUserLocation = false
+        map.removeOverlays(map.overlays)
+        map.removeAnnotations(map.annotations)
+        coordinator.mapView = nil
+    }
+
     func updateUIView(_ map: MKMapView, context: Context) {
         let coordinator = context.coordinator
         coordinator.parent = self

@@ -589,6 +589,12 @@ private struct NearbySatellitePreview: UIViewRepresentable {
         let region = MKCoordinateRegion(center: coordinate, latitudinalMeters: 4500, longitudinalMeters: 4500)
         map.setRegion(region, animated: false)
     }
+
+    static func dismantleUIView(_ map: MKMapView, coordinator: ()) {
+        map.delegate = nil
+        map.removeOverlays(map.overlays)
+        map.removeAnnotations(map.annotations)
+    }
 }
 
 private struct BlindBoxBoardingPassCard: View {
@@ -1178,7 +1184,7 @@ struct BlindBoxView: View {
             .frame(height: 272)
             .onAppear {
                 guard !reduceMotion else { return }
-                withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) { floating = true }
+                withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) { floating = true } // audit-ignore: 独立盲盒卡片悬浮动画
             }
             .contentShape(Rectangle())
             .holdToOpen(disabled: !canOpen || phase != .choosing, progress: $holdProgress, duration: Self.holdDuration) { open() }

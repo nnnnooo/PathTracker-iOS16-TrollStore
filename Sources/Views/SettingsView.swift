@@ -62,6 +62,7 @@ struct SettingsView: View {
         case gpxPreview(GPXImporter.Preview)
         case rondPreview(RondImporter.Preview)
         case tidyPreview(TrackTidy.Plan)
+        case photoFixPreview([PhotoFootprints.ManualLocationFixCandidate])
 
         var id: String {
             switch self {
@@ -76,6 +77,7 @@ struct SettingsView: View {
             case .gpxPreview(let p): return "gpxPreview.\(p.id.uuidString)"
             case .rondPreview(let p): return "rondPreview.\(p.id.uuidString)"
             case .tidyPreview(let p): return "tidyPreview.\(p.id.uuidString)"
+            case .photoFixPreview(let items): return "photoFixPreview.\(items.count)"
             }
         }
     }
@@ -95,6 +97,8 @@ struct SettingsView: View {
     @State private var importProgressText: String?
     @State private var isTidyingTracks = false
     @State private var tidyProgressText: String?
+    @State private var isScanningPhotoFix = false
+    @State private var photoFixProgressText: String?
     @State private var isImportingWorkouts = false
     @State private var workoutProgressText: String?
     @State private var blockingTaskTitle: String?
@@ -213,6 +217,11 @@ struct SettingsView: View {
                     TrackTidyPreviewSheet(plan: plan) { selection in
                         activeSheet = nil
                         commitTrackTidy(plan: plan, selection: selection)
+                    }
+                case .photoFixPreview(let candidates):
+                    PhotoManualLocationFixPreviewSheet(candidates: candidates) { retagUnlabeled in
+                        activeSheet = nil
+                        commitPhotoManualLocationFix(candidates: candidates, retagUnlabeled: retagUnlabeled)
                     }
                 }
             }
@@ -797,6 +806,22 @@ struct SettingsView: View {
                 SettingsRowLabel(title: "重新从相册导入", symbol: "photo.stack", color: .orange, titleColor: .accentColor)
             }
 
+            Button {
+                runPhotoManualLocationFixScan()
+            } label: {
+                HStack {
+                    SettingsRowLabel(title: "修复相册手动定位偏移", symbol: "mappin.and.ellipse", color: .orange, titleColor: .accentColor)
+                    Spacer()
+                    if isScanningPhotoFix {
+                        if let text = photoFixProgressText {
+                            Text(text).font(.caption).foregroundColor(.secondary)
+                        }
+                        ProgressView()
+                    }
+                }
+            }
+            .disabled(isScanningPhotoFix || store.stays.isEmpty)
+
             if WorkoutImporter.isAvailable {
                 Button {
                     runWorkoutImport()
@@ -989,6 +1014,52 @@ struct SettingsView: View {
             }
         }
         return text
+    }
+
+    private func runPhotoManualLocationFixScan() {
+        guard !isScanningPhotoFix else { return }
+        let auth = PhotoFootprints.authorization
+        guard auth == .authorized || auth == .limited else {
+            Haptics.warning()
+            alertMessage = "需要先授予漫迹16「照片」读取权限，才能反查手动补定位的照片元数据。"
+            return
+        }
+        Haptics.selection()
+        isScanningPhotoFix = true
+        photoFixProgressText = "扫描中…"
+        Task { @MainActor in
+            let candidates = await PhotoFootprints.findManualLocationFixCandidates(in: store) { done, total in
+                Task { @MainActor in
+                    if total > 0 { photoFixProgressText = "\(done)/\(total)" }
+                }
+            }
+            isScanningPhotoFix = false
+            photoFixProgressText = nil
+            if candidates.isEmpty {
+                alertMessage = "未检测到存在火星坐标偏移的手动补定位相册记录，当前相册坐标均已正常。"
+            } else {
+                activeSheet = .photoFixPreview(candidates)
+            }
+        }
+    }
+
+    private func commitPhotoManualLocationFix(
+        candidates: [PhotoFootprints.ManualLocationFixCandidate],
+        retagUnlabeled: Bool
+    ) {
+        let res = PhotoFootprints.applyManualLocationFixes(candidates, retagUnlabeled: retagUnlabeled, in: store)
+        if res.queuedRetagCount > 0 {
+            tagger.enqueue()
+        }
+        Haptics.success()
+        var parts: [String] = ["已原地修正 \(res.fixedCount) 条手动补定位相册记录的坐标（其余相册记录未受影响）。"]
+        if res.appliedRuleCount > 0 {
+            parts.append("其中 \(res.appliedRuleCount) 条已自动匹配本地常用地点规则。")
+        }
+        if res.queuedRetagCount > 0 {
+            parts.append("已将 \(res.queuedRetagCount) 条无自定义名称的记录加入地点重识别队列。")
+        }
+        alertMessage = parts.joined(separator: "\n")
     }
 
     private func runTrackTidy() {
@@ -1831,6 +1902,81 @@ private struct NativeDocumentPicker: UIViewControllerRepresentable {
 
 
 // MARK: - Location & Battery Diagnostics Panel
+
+// MARK: - Photo Manual Location GCJ-02 -> WGS-84 Fix Preview Sheet
+
+private struct PhotoManualLocationFixPreviewSheet: View {
+    let candidates: [PhotoFootprints.ManualLocationFixCandidate]
+    let onConfirm: (Bool) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var retagUnlabeled = true
+
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("检测到 \(candidates.count) 条偏移的相册停留")
+                            .font(.headline)
+                        Text("这些记录来自系统「照片」手动补定位且仍停留在未纠偏的 GCJ-02 坐标，修正前会自动保存一份本地防丢快照，其余数万条正常相机照片记录完全不动。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 4)
+
+                    Toggle("纠偏后重新识别这些地点的名称", isOn: $retagUnlabeled)
+                } footer: {
+                    Text("开启后仅重识别本次修正的无自定义名称记录；已手动改名的记录与本地常用地点规则均会保留。")
+                }
+
+                Section("待纠偏清单（按时间倒序）") {
+                    ForEach(candidates) { item in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(item.stay.displayName)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                Spacer()
+                                Text("纠偏 \(Int(item.offsetMeters.rounded()))m")
+                                    .font(.caption.monospacedDigit().weight(.medium))
+                                    .foregroundColor(.orange)
+                            }
+                            HStack {
+                                Text(Self.dateFormatter.string(from: item.stay.arrival))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                                Text("命中 \(item.matchedPhotoCount) 张手动定位照片")
+                                    .font(.caption2)
+                                    .foregroundColor(Color(.tertiaryLabel))
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+            .navigationTitle("相册坐标纠偏预览")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("一键纠偏") {
+                        onConfirm(retagUnlabeled)
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+}
 
 // MARK: - Auto Local Snapshot Emergency Restore View
 

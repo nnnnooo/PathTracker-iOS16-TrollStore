@@ -616,7 +616,7 @@ private struct PassportCoverPage: View {
                         .frame(width: proxy.size.width * 0.35, height: proxy.size.height * 1.4)
                         .rotationEffect(.degrees(20))
                         .offset(x: shine ? proxy.size.width : -proxy.size.width)
-                        .animation(.easeInOut(duration: 2.6).delay(0.8).repeatForever(autoreverses: false), value: shine)
+                        .animation(.easeInOut(duration: 2.6).delay(0.8).repeatForever(autoreverses: false), value: shine) // audit-ignore: 护照封面高光微光动画
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height)
                 .clipped()
@@ -1334,6 +1334,12 @@ private struct WorldFootprintMKMapView: UIViewRepresentable {
             map.setRegion(targetRegion, animated: context.coordinator.hasInitializedRegion)
             context.coordinator.hasInitializedRegion = true
         }
+    }
+
+    static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
+        map.delegate = nil
+        map.removeOverlays(map.overlays)
+        map.removeAnnotations(map.annotations)
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {

@@ -777,6 +777,7 @@ final class DataStore: ObservableObject {
         case beforeTrackTidy   = "before_tidy"
         case beforeClearAll    = "before_clear"
         case beforeBatchDelete = "before_batch_delete"
+        case beforePhotoFix    = "before_photo_fix"
         case manual            = "manual"
 
         var title: String {
@@ -787,6 +788,7 @@ final class DataStore: ObservableObject {
             case .beforeTrackTidy:   return "整理轨迹前自动快照"
             case .beforeClearAll:    return "清空数据前自动快照"
             case .beforeBatchDelete: return "批量删除地点前自动快照"
+            case .beforePhotoFix:    return "相册坐标纠偏前自动快照"
             case .manual:            return "手动创建本地快照"
             }
         }

@@ -327,7 +327,7 @@ struct TodayView: View {
                 }
             }
             .task(id: Calendar.current.startOfDay(for: selectedDate)) {
-                try? await Task.sleep(nanoseconds: 120_000_000)
+                try? await Task.sleep(nanoseconds: 120_000_000) // audit-ignore: 步数查询防抖延迟，非弹窗接力
                 guard !Task.isCancelled else { return }
                 await loadSteps(for: selectedDate)
             }
@@ -1952,7 +1952,7 @@ private struct MoveDetailSheet: View {
                     // 1. 圆角路线地图卡片（无轨迹的仅停留交通段不显示空地图）
                     if hasTrack {
                         ZStack(alignment: .topTrailing) {
-                            DayRouteMapView(
+                            DayRouteMapView( // audit-ignore: 移动详情弹窗切换交通方式/重置视角专用
                                 chunks: previewChunks,
                                 pendingPoints: [],
                                 stays: mapEndpointStays,

@@ -636,7 +636,7 @@ enum RondImporter {
 
             let lat = sqlite3_column_double(stmt, 7)
             let lon = sqlite3_column_double(stmt, 8)
-            guard lat != 0 || lon != 0 else { continue }
+            guard lat.isFinite, lon.isFinite, abs(lat) <= 90, abs(lon) <= 180, (lat != 0 || lon != 0) else { continue }
             // Rond 在中国大陆保存的是高德/苹果地图 GCJ-02 坐标；漫迹16 统一按 WGS-84 入库，渲染时再转 GCJ-02
             let wgsCoord = CLLocationCoordinate2D(latitude: lat, longitude: lon).asGPS
 
@@ -793,6 +793,7 @@ enum RondImporter {
             guard let arrStr = field(row, arrIdx), let arrival = parseDate(arrStr),
                   let latStr = field(row, latIdx), let lat = Double(latStr),
                   let lonStr = field(row, lonIdx), let lon = Double(lonStr),
+                  lat.isFinite, lon.isFinite, abs(lat) <= 90, abs(lon) <= 180,
                   (lat != 0 || lon != 0) else { continue }
 
             let departure: Date
