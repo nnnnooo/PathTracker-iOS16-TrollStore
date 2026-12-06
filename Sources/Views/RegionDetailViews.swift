@@ -1113,7 +1113,7 @@ struct DayDetailPage: View {
     }
 
     private var entries: [Entry] {
-        let visibleChunks = dayChunks.filter { $0.mode == .flying || $0.distance >= 15 }
+        let visibleChunks = dayChunks.filter { $0.mode == .flying || $0.distance >= 15 || (!$0.hasTrack && $0.duration >= 60) }
         let sorted = (dayStays.map(Entry.stay) + visibleChunks.map { Entry.move([$0]) }).sorted(by: Self.isEarlier)
         var merged: [Entry] = []
         for entry in sorted {
@@ -1151,7 +1151,7 @@ struct DayDetailPage: View {
                         }
                         .buttonStyle(.plain)
 
-                        if !dayChunks.isEmpty {
+                        if dayChunks.contains(where: \.hasTrack) {
                             Button {
                                 Haptics.selection()
                                 startsFullScreenReplay = true
@@ -1224,7 +1224,7 @@ struct DayDetailPage: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-                .disabled(dayChunks.isEmpty)
+                .disabled(!dayChunks.contains(where: \.hasTrack))
                 .padding(.top, 4)
             }
             .padding(.horizontal, 16)
@@ -1418,24 +1418,39 @@ private struct DayDetailMoveRow: View {
     private var mode: MovementMode { chunks.first?.mode ?? .unknown }
     private var totalDistance: Double { chunks.reduce(0) { $0 + $1.distance } }
     private var totalDuration: TimeInterval { chunks.reduce(0) { $0 + $1.duration } }
+    private var hasTrack: Bool { chunks.contains(where: \.hasTrack) }
+    private var isDashed: Bool { mode == .subway || !hasTrack }
 
     var body: some View {
         HStack(spacing: 0) {
             Color.clear.frame(width: 62)
-            Rectangle()
-                .fill(mode.color.opacity(0.75))
-                .frame(width: 3)
-                .frame(width: 36)
+            GeometryReader { proxy in
+                Path {
+                    $0.move(to: CGPoint(x: proxy.size.width / 2, y: 0))
+                    $0.addLine(to: CGPoint(x: proxy.size.width / 2, y: proxy.size.height))
+                }
+                .stroke(
+                    mode.color.opacity(0.75),
+                    style: StrokeStyle(lineWidth: 3, lineCap: .round, dash: isDashed ? [2, 5] : [])
+                )
+            }
+            .frame(width: 36)
             HStack(spacing: 8) {
                 Image(systemName: mode.symbol)
                     .font(.caption.weight(.bold))
                     .foregroundColor(mode.color)
                     .frame(width: 24, height: 24)
                     .background(mode.color.opacity(0.14), in: Circle())
-                Text(mode.title).font(.footnote.weight(.semibold))
-                Text("\(Formatters.distance(totalDistance)) · \(Formatters.duration(totalDuration))")
-                    .font(.footnote.monospacedDigit())
-                    .foregroundColor(.secondary)
+                if hasTrack {
+                    Text(mode.title).font(.footnote.weight(.semibold))
+                    Text("\(Formatters.distance(totalDistance)) · \(Formatters.duration(totalDuration))")
+                        .font(.footnote.monospacedDigit())
+                        .foregroundColor(.secondary)
+                } else {
+                    Text(Formatters.duration(totalDuration))
+                        .font(.footnote.monospacedDigit())
+                        .foregroundColor(.secondary)
+                }
                 Spacer()
             }
             .padding(.top, prevIsMove ? 3 : 8)

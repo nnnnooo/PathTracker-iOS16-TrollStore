@@ -1,17 +1,25 @@
 import SwiftUI
 
-/// Rond 导入确认页：展示双层查重结果，并允许逐一核对或手动修改 Rond 类型到漫迹16 类型的映射。
+/// Rond 导入确认页：展示双层查重结果、支持按时间范围与内容范围筛选，并允许逐一核对或修改地点类型映射。
 struct RondImportPreviewSheet: View {
     let preview: RondImporter.Preview
-    let onConfirm: ([String: RondImporter.CategoryTarget]) -> Void
+    let onConfirm: ([String: RondImporter.CategoryTarget], RondImporter.ImportOptions) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var prefs = PlaceCategoryPreferences.shared
     @State private var mappings: [String: RondImporter.CategoryTarget]
+    @State private var preset: TransferDatePreset = .all
+    @State private var customStart: Date
+    @State private var customEnd: Date
+    @State private var importStays: Bool
+    @State private var importTrips: Bool
+
+    private let defaultStart: Date
+    private let defaultEnd: Date
 
     init(
         preview: RondImporter.Preview,
-        onConfirm: @escaping ([String: RondImporter.CategoryTarget]) -> Void
+        onConfirm: @escaping ([String: RondImporter.CategoryTarget], RondImporter.ImportOptions) -> Void
     ) {
         self.preview = preview
         self.onConfirm = onConfirm
@@ -20,10 +28,52 @@ struct RondImportPreviewSheet: View {
             initial[item.rondName] = item.defaultTarget
         }
         _mappings = State(initialValue: initial)
+        let start = preview.earliestDate ?? Date()
+        let end = preview.latestDate ?? start
+        self.defaultStart = start
+        self.defaultEnd = end
+        _customStart = State(initialValue: start)
+        _customEnd = State(initialValue: end)
+        _importStays = State(initialValue: !preview.newStays.isEmpty)
+        _importTrips = State(initialValue: !preview.newTrips.isEmpty)
+    }
+
+    private var activeDateRange: ClosedRange<Date>? {
+        preset.resolvedRange(customStart: customStart, customEnd: customEnd)
+    }
+
+    private var selectedStays: [RondImporter.ParsedStayItem] {
+        importStays ? preview.filteredStays(in: activeDateRange) : []
+    }
+
+    private var selectedTrips: [Trip] {
+        importTrips ? preview.filteredTrips(in: activeDateRange) : []
+    }
+
+    private var filteredCategorySummaries: [RondImporter.CategoryGroupSummary] {
+        guard importStays else { return [] }
+        var counts: [String: Int] = [:]
+        for item in selectedStays {
+            if let raw = item.rawRondCategory?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                counts[raw, default: 0] += 1
+            }
+        }
+        return preview.categorySummaries.compactMap { summary in
+            guard let cnt = counts[summary.rondName], cnt > 0 else { return nil }
+            return RondImporter.CategoryGroupSummary(
+                rondName: summary.rondName,
+                count: cnt,
+                defaultTarget: summary.defaultTarget
+            )
+        }
+    }
+
+    private var canImportSelected: Bool {
+        !selectedStays.isEmpty || !selectedTrips.isEmpty
     }
 
     private var autoCreateCount: Int {
-        preview.categorySummaries.filter { item in
+        filteredCategorySummaries.filter { item in
             if case .createCustom = (mappings[item.rondName] ?? item.defaultTarget) {
                 return true
             }
@@ -52,8 +102,11 @@ struct RondImportPreviewSheet: View {
                         }
                         .padding(.vertical, 4)
                     }
-                } else if !preview.categorySummaries.isEmpty {
-                    categoryMappingSection
+                } else {
+                    filterSection
+                    if !filteredCategorySummaries.isEmpty {
+                        categoryMappingSection
+                    }
                 }
             }
             .navigationTitle("确认导入 Rond 数据")
@@ -65,10 +118,15 @@ struct RondImportPreviewSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("确认导入") {
                         Haptics.medium()
-                        onConfirm(mappings)
+                        let options = RondImporter.ImportOptions(
+                            dateRange: activeDateRange,
+                            importStays: importStays,
+                            importTrips: importTrips
+                        )
+                        onConfirm(mappings, options)
                     }
                     .fontWeight(.semibold)
-                    .disabled(!preview.hasAnythingToImport)
+                    .disabled(!canImportSelected)
                 }
             }
         }
@@ -82,18 +140,27 @@ struct RondImportPreviewSheet: View {
                     .truncationMode(.middle)
                     .foregroundColor(.secondary)
             }
+            if preview.earliestDate != nil {
+                LabeledContent("识别时间跨度") {
+                    Text(TransferDatePreset.formatSpan(preview.earliestDate, preview.latestDate))
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+            }
             LabeledContent("预计新增到访") {
-                Text("\(preview.newStays.count) 条")
+                Text("\(selectedStays.count) 条")
                     .fontWeight(.semibold)
                     .monospacedDigit()
-                    .foregroundColor(preview.newStays.isEmpty ? .secondary : .accentColor)
+                    .foregroundColor(selectedStays.isEmpty ? .secondary : .accentColor)
             }
-            if preview.newTrips.count > 0 {
+            if !preview.newTrips.isEmpty {
                 LabeledContent("预计新增旅程") {
-                    Text("\(preview.newTrips.count) 段")
+                    Text("\(selectedTrips.count) 段")
                         .fontWeight(.semibold)
                         .monospacedDigit()
-                        .foregroundColor(.indigo)
+                        .foregroundColor(selectedTrips.isEmpty ? .secondary : .indigo)
                 }
             }
             LabeledContent("自动跳过重复") {
@@ -113,9 +180,50 @@ struct RondImportPreviewSheet: View {
         }
     }
 
-    private var categoryMappingSection: some View {
+    private var filterSection: some View {
         Section {
-            ForEach(preview.categorySummaries) { item in
+            if preview.earliestDate != nil {
+                TransferDateRangeRows(
+                    preset: $preset,
+                    customStart: $customStart,
+                    customEnd: $customEnd,
+                    defaultStart: defaultStart,
+                    defaultEnd: defaultEnd
+                )
+            }
+
+            if !preview.newStays.isEmpty {
+                Toggle(isOn: $importStays) {
+                    HStack {
+                        Label("导入到访记录", systemImage: "mappin.and.ellipse")
+                        Spacer()
+                        Text("\(preview.filteredStays(in: activeDateRange).count) 条")
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+
+            if !preview.newTrips.isEmpty {
+                Toggle(isOn: $importTrips) {
+                    HStack {
+                        Label("导入旅程记录", systemImage: "suitcase.rolling.fill")
+                        Spacer()
+                        Text("\(preview.filteredTrips(in: activeDateRange).count) 段")
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+        } header: {
+            Text("导入时间与内容范围")
+        }
+    }
+
+    private var categoryMappingSection: some View {
+        let summaries = filteredCategorySummaries
+        return Section {
+            ForEach(summaries) { item in
                 let current = mappings[item.rondName] ?? item.defaultTarget
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -192,7 +300,7 @@ struct RondImportPreviewSheet: View {
                 .padding(.vertical, 2)
             }
         } header: {
-            Text("地点类型映射（共 \(preview.categorySummaries.count) 类\(autoCreateCount > 0 ? " · 将新建 \(autoCreateCount) 类" : "")）")
+            Text("地点类型映射（共 \(summaries.count) 类\(autoCreateCount > 0 ? " · 将新建 \(autoCreateCount) 类" : "")）")
         } footer: {
             Text("已自动匹配漫迹16 现有类型；未匹配到的 Rond 类型默认勾选「自动新建」，点击右侧标签可随时改为任意内置/自定义类型或设为无类型。")
         }

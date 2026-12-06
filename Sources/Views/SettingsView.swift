@@ -47,18 +47,26 @@ struct SettingsView: View {
         case profileEdit
         case photoImport
         case addVisit
+        case backupExport
+        case gpxExport
         case picker(ImportKind)
         case share(ShareFileItem)
+        case gpxPreview(GPXImporter.Preview)
         case rondPreview(RondImporter.Preview)
+        case tidyPreview(TrackTidy.Plan)
 
         var id: String {
             switch self {
             case .profileEdit: return "profileEdit"
             case .photoImport: return "photoImport"
             case .addVisit: return "addVisit"
+            case .backupExport: return "backupExport"
+            case .gpxExport: return "gpxExport"
             case .picker(let kind): return "picker.\(kind.id)"
             case .share(let item): return "share.\(item.id.uuidString)"
+            case .gpxPreview(let p): return "gpxPreview.\(p.id.uuidString)"
             case .rondPreview(let p): return "rondPreview.\(p.id.uuidString)"
+            case .tidyPreview(let p): return "tidyPreview.\(p.id.uuidString)"
             }
         }
     }
@@ -150,6 +158,14 @@ struct SettingsView: View {
                     PhotoImportSheet()
                 case .addVisit:
                     AddVisitSheet()
+                case .backupExport:
+                    BackupExportSheet { url in
+                        activeSheet = .share(ShareFileItem(url: url))
+                    }
+                case .gpxExport:
+                    GPXExportSheet { url in
+                        activeSheet = .share(ShareFileItem(url: url))
+                    }
                 case .picker(let kind):
                     NativeDocumentPicker(allowMultiple: kind == .gpx) { urls in
                         guard !urls.isEmpty else { return }
@@ -185,12 +201,24 @@ struct SettingsView: View {
                     }
                 case .share(let item):
                     SystemShareSheet(items: [item.url])
-                case .rondPreview(let preview):
-                    RondImportPreviewSheet(preview: preview) { mappings in
+                case .gpxPreview(let preview):
+                    GPXImportPreviewSheet(preview: preview) { options in
                         activeSheet = nil
                         Task { @MainActor in
-                            await commitRondImport(preview: preview, mappings: mappings)
+                            await commitGPXImport(preview: preview, options: options)
                         }
+                    }
+                case .rondPreview(let preview):
+                    RondImportPreviewSheet(preview: preview) { mappings, options in
+                        activeSheet = nil
+                        Task { @MainActor in
+                            await commitRondImport(preview: preview, mappings: mappings, options: options)
+                        }
+                    }
+                case .tidyPreview(let plan):
+                    TrackTidyPreviewSheet(plan: plan) { selection in
+                        activeSheet = nil
+                        commitTrackTidy(plan: plan, selection: selection)
                     }
                 }
             }
@@ -495,7 +523,7 @@ struct SettingsView: View {
                     Haptics.selection()
                 }
 
-                if engine.precision != .stayOnly && engine.precision != .battery && engine.precision != .continuous {
+                if engine.precision != .stayOnly && engine.precision != .continuous {
                     Toggle(isOn: $engine.shortRangeWakeEnabled) {
                         SettingsRowLabel(title: "近距离地点防漏", symbol: "dot.radiowaves.left.and.right", color: .teal)
                     }
@@ -581,10 +609,10 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 6. Permissions & Local Backup
+    // MARK: - 6. Permissions
 
     private var permissionsSection: some View {
-        Section("权限与备份") {
+        Section("权限") {
             permissionRow(
                 title: "位置",
                 symbol: "location.fill",
@@ -621,29 +649,6 @@ struct SettingsView: View {
                 } else {
                     openSystemSettings(permissionName: "照片")
                 }
-            }
-
-            Button {
-                Haptics.selection()
-                if let url = store.exportBackupFile() {
-                    activeSheet = .share(ShareFileItem(url: url))
-                } else {
-                    alertMessage = "导出本地数据库失败，请稍后重试。"
-                }
-            } label: {
-                HStack {
-                    SettingsRowLabel(title: "本地数据库备份", symbol: "icloud.and.arrow.up.fill", color: .blue)
-                    Spacer()
-                    Text("导出 .sqlite")
-                        .font(.subheadline)
-                        .foregroundColor(.blue)
-                }
-            }
-
-            Button {
-                activeSheet = .picker(.backup)
-            } label: {
-                SettingsRowLabel(title: "从备份文件恢复数据库", symbol: "arrow.triangle.2.circlepath", color: .teal, titleColor: .accentColor)
             }
         }
     }
@@ -711,10 +716,14 @@ struct SettingsView: View {
                 SettingsRowLabel(title: "轨迹片段", symbol: "point.topleft.down.curvedto.point.filled.bottomright.up", color: .blue)
             }
 
-            LabeledContent {
-                Text("\(store.stays.count)").monospacedDigit().foregroundColor(.secondary)
+            NavigationLink {
+                AllVisitsView()
             } label: {
-                SettingsRowLabel(title: "到访记录", symbol: "mappin.and.ellipse", color: .pink)
+                HStack {
+                    SettingsRowLabel(title: "到访记录", symbol: "mappin.and.ellipse", color: .pink)
+                    Spacer()
+                    Text("\(store.stays.count)").monospacedDigit().foregroundColor(.secondary)
+                }
             }
 
             LabeledContent {
@@ -725,15 +734,28 @@ struct SettingsView: View {
 
             Button {
                 Haptics.selection()
-                if let url = GPXExporter.export(
-                    chunks: store.chunks,
-                    stays: store.stays,
-                    privacyZones: store.privacyZones
-                ) {
-                    activeSheet = .share(ShareFileItem(url: url))
-                }
+                activeSheet = .backupExport
             } label: {
-                SettingsRowLabel(title: "导出全部轨迹（GPX）", symbol: "square.and.arrow.up", color: .blue, titleColor: .accentColor)
+                HStack {
+                    SettingsRowLabel(title: "本地数据库备份", symbol: "icloud.and.arrow.up.fill", color: .blue)
+                    Spacer()
+                    Text("选范围/时间")
+                        .font(.subheadline)
+                        .foregroundColor(.blue)
+                }
+            }
+
+            Button {
+                activeSheet = .picker(.backup)
+            } label: {
+                SettingsRowLabel(title: "从备份文件恢复数据库", symbol: "arrow.triangle.2.circlepath", color: .teal, titleColor: .accentColor)
+            }
+
+            Button {
+                Haptics.selection()
+                activeSheet = .gpxExport
+            } label: {
+                SettingsRowLabel(title: "导出轨迹（GPX）", symbol: "square.and.arrow.up", color: .blue, titleColor: .accentColor)
             }
             .disabled(store.chunks.isEmpty && store.stays.isEmpty)
 
@@ -762,7 +784,7 @@ struct SettingsView: View {
                 Haptics.selection()
                 activeSheet = .picker(.rond)
             } label: {
-                SettingsRowLabel(title: "导入 Rond 数据（LifeEasy.sqlite / CSV）", symbol: "tray.and.arrow.down.fill", color: .orange, titleColor: .accentColor)
+                SettingsRowLabel(title: "导入 Rond 数据", symbol: "tray.and.arrow.down.fill", color: .orange, titleColor: .accentColor)
             }
             .disabled(blockingTaskTitle != nil)
 
@@ -879,7 +901,7 @@ struct SettingsView: View {
         } header: {
             Text("数据")
         } footer: {
-            Text("开启“自动获取新增照片”后，每次打开或切回 App 时会自动增量导入（仅检查新照片元数据，冷却 5 分钟，几乎不耗电）。识别区域进度按 10km 网格合并计数。")
+            Text("导入 Rond 数据支持 LifeEasy.sqlite 备份或导出的 CSV 文件。开启“自动获取新增照片”后，每次打开或切回 App 时会自动增量导入（仅检查新照片元数据，冷却 5 分钟，几乎不耗电）。识别区域进度按 10km 网格合并计数。")
         }
     }
 
@@ -974,7 +996,7 @@ struct SettingsView: View {
         }
         var text = engine.precision.subtitle
         text += "\n\n到访阈值（\(engine.precision.title)模式）：\(VisitRule.summaryLabel(forModeRaw: engine.precision.rawValue))，导入轨迹：\(VisitRule.summaryLabel(forModeRaw: "imported"))。各模式可在「多久算一次到访」中分别配置；已导入轨迹可在下方点「整理已有轨迹」按新阈值重算并清理重叠/沿途短停留。"
-        if engine.precision != .stayOnly && engine.precision != .battery && engine.precision != .continuous {
+        if engine.precision != .stayOnly && engine.precision != .continuous {
             if engine.shortRangeWakeEnabled {
                 text += "\n已开启「近距离地点防漏」：休眠期保持 100m 低功耗巡检，适合相距 100~200 米的近距离通勤。"
             } else {
@@ -988,24 +1010,34 @@ struct SettingsView: View {
         guard !isTidyingTracks else { return }
         Haptics.selection()
         isTidyingTracks = true
-        tidyProgressText = "整理中…"
+        tidyProgressText = "扫描中…"
         Task { @MainActor in
-            let res = await TrackTidy.run(in: store) { done, total in
+            let plan = await TrackTidy.analyze(in: store) { done, total in
                 if total > 0 { tidyProgressText = "\(done)/\(total)" }
             }
             isTidyingTracks = false
             tidyProgressText = nil
-            if res.places > 0 { tagger.enqueue() }
-            if res.isEmpty {
-                alertMessage = "轨迹已经很干净，没有发现需要清理的漂移点或多余连线。"
+            if plan.isEmpty {
+                alertMessage = "轨迹已经很干净，没有发现需要清理的漂移点、多余连线或冗余停留。"
             } else {
-                var lines: [String] = []
-                if res.removedPoints > 0 { lines.append("去掉了 \(res.removedPoints) 个偏移漂移点。") }
-                if res.cuts > 0 { lines.append("断开了 \(res.cuts) 处不该连上的直线。") }
-                if res.removedPlaces > 0 { lines.append("清理了 \(res.removedPlaces) 条过短或时间重叠的冗余到访记录。") }
-                if res.places > 0 { lines.append("从导入轨迹中补充识别了 \(res.places) 个停留地点，正在识别城市。") }
-                alertMessage = lines.joined(separator: "\n")
+                activeSheet = .tidyPreview(plan)
             }
+        }
+    }
+
+    private func commitTrackTidy(plan: TrackTidy.Plan, selection: TrackTidy.Selection) {
+        let res = TrackTidy.apply(plan: plan, selection: selection, in: store)
+        if res.places > 0 { tagger.enqueue() }
+        Haptics.success()
+        if res.isEmpty {
+            alertMessage = "未执行任何修改。"
+        } else {
+            var lines: [String] = []
+            if res.removedPoints > 0 { lines.append("去掉了 \(res.removedPoints) 个偏移漂移点。") }
+            if res.cuts > 0 { lines.append("断开了 \(res.cuts) 处不该连上的直线。") }
+            if res.removedPlaces > 0 { lines.append("清理了 \(res.removedPlaces) 条冗余到访记录。") }
+            if res.places > 0 { lines.append("从导入轨迹中补充识别了 \(res.places) 个停留地点，正在识别城市。") }
+            alertMessage = lines.joined(separator: "\n")
         }
     }
 
@@ -1169,11 +1201,40 @@ struct SettingsView: View {
         guard blockingTaskTitle == nil else { return }
         Haptics.selection()
         isImportingGPX = true
-        blockingTaskTitle = "正在导入 GPX / CSV"
+        blockingTaskTitle = "正在预检 GPX / CSV"
         blockingTaskProgress = 0.04
-        blockingTaskDetail = "正在准备读取文件…"
-        let s = await GPXImporter.importFiles(
-            at: urls,
+        blockingTaskDetail = "正在读取文件并识别时间范围…"
+        let preview = await GPXImporter.preparePreview(at: urls) { prog, msg in
+            blockingTaskProgress = prog
+            blockingTaskDetail = msg
+        }
+        isImportingGPX = false
+        blockingTaskTitle = nil
+        blockingTaskDetail = nil
+        blockingTaskProgress = nil
+        if let err = preview.errorMessage {
+            Haptics.warning()
+            alertMessage = "解析文件失败：\(err)"
+        } else {
+            Haptics.selection()
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            activeSheet = .gpxPreview(preview)
+        }
+    }
+
+    private func commitGPXImport(
+        preview: GPXImporter.Preview,
+        options: GPXImporter.ImportOptions
+    ) async {
+        guard blockingTaskTitle == nil else { return }
+        Haptics.selection()
+        isImportingGPX = true
+        blockingTaskTitle = "正在导入 GPX / CSV"
+        blockingTaskProgress = 0.05
+        blockingTaskDetail = "正在清洗漂移并写入数据…"
+        let s = await GPXImporter.commitImport(
+            preview: preview,
+            options: options,
             into: store,
             onProgress: { prog, msg in
                 blockingTaskProgress = prog
@@ -1225,14 +1286,15 @@ struct SettingsView: View {
 
     private func commitRondImport(
         preview: RondImporter.Preview,
-        mappings: [String: RondImporter.CategoryTarget]
+        mappings: [String: RondImporter.CategoryTarget],
+        options: RondImporter.ImportOptions
     ) async {
         guard blockingTaskTitle == nil else { return }
         Haptics.selection()
         blockingTaskTitle = "正在导入 Rond 数据"
         blockingTaskProgress = 0.05
         blockingTaskDetail = "正在应用地点类型映射…"
-        let res = await RondImporter.commitImport(preview: preview, mappings: mappings, into: store) { prog, msg in
+        let res = await RondImporter.commitImport(preview: preview, mappings: mappings, options: options, into: store) { prog, msg in
             blockingTaskProgress = prog
             blockingTaskDetail = msg
         }

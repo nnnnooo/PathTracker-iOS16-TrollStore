@@ -67,9 +67,17 @@ struct TodayView: View {
         // 「那年今日」与「久别重逢」仅在查看今天时展示，历史日期不再反复触发全量扫描
         isToday ? "today-\(todayKey)-\(store.stays.count)" : "history"
     }
+    /// 仅保留属于今天的实时缓冲点；休眠期若不足 2 点则忽略，彻底避免昨天的残留尾点在今天地图拉出蓝虚线
+    private var todayPendingPoints: [TrackPoint] {
+        guard isToday else { return [] }
+        let startOfToday = Calendar.current.startOfDay(for: Date())
+        let todayPts = engine.pendingPoints.filter { $0.timestamp >= startOfToday }
+        if engine.isSleeping && todayPts.count < 2 { return [] }
+        return todayPts
+    }
     private var dayDistance: Double {
         let saved = dayChunks.reduce(0) { $0 + $1.distance }
-        let live = isToday ? TrackPoint.distance(of: engine.pendingPoints) : 0
+        let live = TrackPoint.distance(of: todayPendingPoints)
         return saved + live
     }
     private var isDebugSimActive: Bool {
@@ -294,7 +302,7 @@ struct TodayView: View {
                     date: selectedDate,
                     chunks: dayChunks,
                     stays: dayStays,
-                    pendingPoints: isToday ? engine.pendingPoints : [],
+                    pendingPoints: todayPendingPoints,
                     currentLocation: isToday ? engine.currentLocation : nil,
                     showDebugSimulator: true,
                     isDebugSimulating: isDebugSimActive,
@@ -789,7 +797,7 @@ struct TodayView: View {
         ZStack(alignment: .bottomLeading) {
             DayRouteMapView(
                 chunks: dayChunks,
-                pendingPoints: isToday ? engine.pendingPoints : [],
+                pendingPoints: todayPendingPoints,
                 stays: dayStays,
                 currentLocation: isToday ? engine.currentLocation : nil,
                 dayKey: Calendar.current.startOfDay(for: selectedDate),
@@ -804,7 +812,7 @@ struct TodayView: View {
                 debugWalkerSpeedKmh: debugWalkerSpeed
             )
 
-            if dayChunks.isEmpty && dayStays.isEmpty && (!isToday || engine.pendingPoints.isEmpty) {
+            if dayChunks.isEmpty && dayStays.isEmpty && todayPendingPoints.isEmpty {
                 Button {
                     showFullScreenMap = true
                 } label: {
@@ -862,7 +870,7 @@ struct TodayView: View {
                 .padding(12)
             }
 
-            if isToday && (engine.currentLocation != nil || engine.openStay != nil || !engine.pendingPoints.isEmpty) {
+            if isToday && (engine.currentLocation != nil || engine.openStay != nil || !todayPendingPoints.isEmpty) {
                 VStack {
                     HStack {
                         Spacer()
@@ -1643,7 +1651,6 @@ private struct TimelineMoveRow: View {
                             }
                         }
                     }
-                    .padding(.leading, 32)
                 }
             }
             .padding(.leading, TimelineRail.beforeCard + 12)
@@ -2365,7 +2372,7 @@ private struct TodayCalendarSheet: View {
 
             Group {
                 if showingMonthYearPicker {
-                    NativeYearMonthWheelPicker(displayedMonth: $displayedMonth, minYear: 2012, maxDate: Date())
+                    NativeYearMonthWheelPicker(displayedMonth: $displayedMonth, minYear: 1970, maxDate: Date())
                         .frame(height: 216)
                         .padding(.horizontal, 12)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
