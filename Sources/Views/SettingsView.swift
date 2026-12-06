@@ -43,6 +43,13 @@ struct SettingsView: View {
         let url: URL
     }
 
+    private struct RestoreModeRequest: Identifiable {
+        let id = UUID()
+        let fileURL: URL
+        let originalName: String
+        let fileSize: Int64?
+    }
+
     private enum ActiveSheet: Identifiable {
         case profileEdit
         case photoImport
@@ -50,6 +57,7 @@ struct SettingsView: View {
         case backupExport
         case gpxExport
         case picker(ImportKind)
+        case restoreMode(RestoreModeRequest)
         case share(ShareFileItem)
         case gpxPreview(GPXImporter.Preview)
         case rondPreview(RondImporter.Preview)
@@ -63,6 +71,7 @@ struct SettingsView: View {
             case .backupExport: return "backupExport"
             case .gpxExport: return "gpxExport"
             case .picker(let kind): return "picker.\(kind.id)"
+            case .restoreMode(let req): return "restoreMode.\(req.id.uuidString)"
             case .share(let item): return "share.\(item.id.uuidString)"
             case .gpxPreview(let p): return "gpxPreview.\(p.id.uuidString)"
             case .rondPreview(let p): return "rondPreview.\(p.id.uuidString)"
@@ -72,27 +81,15 @@ struct SettingsView: View {
     }
 
     private enum ActiveDialog: Identifiable {
-        case restoreMode(URL)
         case clearConfirm
 
-        var id: String {
-            switch self {
-            case .restoreMode(let url): return "restore.\(url.lastPathComponent)"
-            case .clearConfirm: return "clearConfirm"
-            }
-        }
-
-        var title: String {
-            switch self {
-            case .restoreMode: return "选择备份恢复方式"
-            case .clearConfirm: return "删除所有数据？"
-            }
-        }
+        var id: String { "clearConfirm" }
+        var title: String { "删除所有数据？" }
     }
 
     @State private var activeSheet: ActiveSheet?
     @State private var activeDialog: ActiveDialog?
-    @State private var pendingDialog: ActiveDialog?
+    @State private var isHandlingDocumentPick = false
     @State private var retagged = false
     @State private var isImportingGPX = false
     @State private var importProgressText: String?
@@ -141,15 +138,6 @@ struct SettingsView: View {
             }
             .sheet(item: $activeSheet, onDismiss: {
                 activeSheet = nil
-                if let next = pendingDialog {
-                    pendingDialog = nil
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 80_000_000)
-                        if activeDialog == nil {
-                            activeDialog = next
-                        }
-                    }
-                }
             }) { sheet in
                 switch sheet {
                 case .profileEdit:
@@ -167,44 +155,49 @@ struct SettingsView: View {
                         activeSheet = .share(ShareFileItem(url: url))
                     }
                 case .picker(let kind):
-                    NativeDocumentPicker(allowMultiple: kind == .gpx) { urls in
-                        guard !urls.isEmpty else { return }
-                        Task { @MainActor in
-                            switch kind {
-                            case .gpx:
-                                activeSheet = nil
-                                await runGPXImport(from: urls)
-                            case .rond:
-                                if let first = urls.first {
-                                    activeSheet = nil
-                                    await runRondImport(from: first)
-                                } else {
-                                    alertMessage = "未选择任何 Rond 文件。"
-                                }
-                            case .backup:
-                                if let first = urls.first {
-                                    if !store.chunks.isEmpty || !store.stays.isEmpty {
-                                        let tempCopy = FileManager.default.temporaryDirectory.appendingPathComponent("wt16-pending-restore-\(UUID().uuidString).sqlite")
-                                        try? FileManager.default.removeItem(at: tempCopy)
-                                        let targetURL: URL = (try? FileManager.default.copyItem(at: first, to: tempCopy)) != nil ? tempCopy : first
-                                        pendingDialog = .restoreMode(targetURL)
-                                        activeSheet = nil
-                                    } else {
-                                        activeSheet = nil
-                                        await runOverwriteRestore(from: first)
-                                    }
-                                } else {
-                                    alertMessage = "未选择任何备份文件。"
-                                }
-                            }
+                    NativeDocumentPicker(
+                        allowMultiple: kind == .gpx,
+                        onPick: { urls in
+                            // 同步阶段立即锁定文件处理，彻底消除与 .sheet(onDismiss:) 的异步竞态
+                            handlePickedDocuments(kind: kind, urls: urls)
+                        },
+                        onCancel: {
+                            isHandlingDocumentPick = false
+                            activeSheet = nil
                         }
-                    }
+                    )
+                case .restoreMode(let request):
+                    BackupRestoreModeSheet(
+                        fileName: request.originalName,
+                        fileSize: request.fileSize,
+                        chunkCount: store.chunks.count,
+                        stayCount: store.stays.count,
+                        onMerge: {
+                            activeSheet = nil
+                            Task { @MainActor in
+                                await Self.waitForPresentationStackIdle()
+                                await runMergeRestore(from: request.fileURL, cleanupAfter: true)
+                            }
+                        },
+                        onOverwrite: {
+                            activeSheet = nil
+                            Task { @MainActor in
+                                await Self.waitForPresentationStackIdle()
+                                await runOverwriteRestore(from: request.fileURL, cleanupAfter: true)
+                            }
+                        },
+                        onCancel: {
+                            try? FileManager.default.removeItem(at: request.fileURL)
+                            activeSheet = nil
+                        }
+                    )
                 case .share(let item):
                     SystemShareSheet(items: [item.url])
                 case .gpxPreview(let preview):
                     GPXImportPreviewSheet(preview: preview) { options in
                         activeSheet = nil
                         Task { @MainActor in
+                            await Self.waitForPresentationStackIdle()
                             await commitGPXImport(preview: preview, options: options)
                         }
                     }
@@ -212,6 +205,7 @@ struct SettingsView: View {
                     RondImportPreviewSheet(preview: preview) { mappings, options in
                         activeSheet = nil
                         Task { @MainActor in
+                            await Self.waitForPresentationStackIdle()
                             await commitRondImport(preview: preview, mappings: mappings, options: options)
                         }
                     }
@@ -240,19 +234,6 @@ struct SettingsView: View {
                 presenting: activeDialog
             ) { dialog in
                 switch dialog {
-                case .restoreMode(let url):
-                    Button("合并恢复（保留本机今日与已有记录）") {
-                        activeDialog = nil
-                        Task { @MainActor in
-                            await runMergeRestore(from: url)
-                        }
-                    }
-                    Button("完全覆盖恢复（清空本机并替换）", role: .destructive) {
-                        activeDialog = nil
-                        Task { @MainActor in
-                            await runOverwriteRestore(from: url)
-                        }
-                    }
                 case .clearConfirm:
                     Button("删除所有数据", role: .destructive) {
                         tagger.cancelAll()
@@ -265,8 +246,6 @@ struct SettingsView: View {
                 Button("取消", role: .cancel) { activeDialog = nil }
             } message: { dialog in
                 switch dialog {
-                case .restoreMode:
-                    Text("当前设备已有轨迹或地点记录。推荐使用「合并恢复」，避免覆盖今天刚记录的轨迹。")
                 case .clearConfirm:
                     Text("所有轨迹、地点、旅程和隐私区域都会从这台设备永久删除，且无法恢复。")
                 }
@@ -1145,8 +1124,176 @@ struct SettingsView: View {
         }
     }
 
-    private func runMergeRestore(from url: URL) async {
+    /// 同步响应 UIDocumentPickerViewController 选完文件回调：
+    /// 立即锁定处理状态并启动后台拷贝（避免 picker 销毁后临时 URL 失效），
+    /// 同时等待 UIKit 呈现栈彻底空闲后再弹出下一步界面，彻底消除与 .sheet(onDismiss:) 的竞态。
+    private func handlePickedDocuments(kind: ImportKind, urls: [URL]) {
+        guard !isHandlingDocumentPick else { return }
+        guard !urls.isEmpty else {
+            activeSheet = nil
+            switch kind {
+            case .backup: alertMessage = "未选择任何备份文件。"
+            case .rond: alertMessage = "未选择任何 Rond 文件。"
+            case .gpx: alertMessage = "未选择任何轨迹文件。"
+            }
+            return
+        }
+
+        isHandlingDocumentPick = true
+        activeSheet = nil
+
+        let firstName = urls.first?.lastPathComponent ?? ""
+        switch kind {
+        case .backup:
+            blockingTaskTitle = "正在读取备份文件…"
+            blockingTaskDetail = firstName
+            blockingTaskProgress = nil
+        case .rond:
+            blockingTaskTitle = "正在读取 Rond 文件…"
+            blockingTaskDetail = firstName
+            blockingTaskProgress = nil
+        case .gpx:
+            blockingTaskTitle = "正在读取轨迹文件…"
+            blockingTaskDetail = urls.count > 1 ? "共 \(urls.count) 个文件" : firstName
+            blockingTaskProgress = nil
+        }
+
+        let stagingTask = Task.detached(priority: .userInitiated) { () -> Result<[(url: URL, originalName: String, size: Int64?)], Error> in
+            Self.stagePickedFiles(urls, prefix: "wt16-picked-\(kind.id)")
+        }
+
+        Task { @MainActor in
+            defer { isHandlingDocumentPick = false }
+            let stagedResult = await stagingTask.value
+            await Self.waitForPresentationStackIdle()
+
+            switch stagedResult {
+            case .failure(let error):
+                blockingTaskTitle = nil
+                blockingTaskDetail = nil
+                blockingTaskProgress = nil
+                Haptics.warning()
+                alertMessage = "读取所选文件失败：\(error.localizedDescription)。请重试或确认文件已下载到本机。"
+                return
+
+            case .success(let stagedFiles):
+                switch kind {
+                case .backup:
+                    guard let first = stagedFiles.first else {
+                        blockingTaskTitle = nil
+                        blockingTaskDetail = nil
+                        alertMessage = "未选择任何备份文件。"
+                        return
+                    }
+                    blockingTaskTitle = nil
+                    blockingTaskDetail = nil
+                    blockingTaskProgress = nil
+                    if !store.chunks.isEmpty || !store.stays.isEmpty {
+                        Haptics.selection()
+                        activeSheet = .restoreMode(
+                            RestoreModeRequest(
+                                fileURL: first.url,
+                                originalName: first.originalName,
+                                fileSize: first.size
+                            )
+                        )
+                    } else {
+                        await runOverwriteRestore(from: first.url, cleanupAfter: true)
+                    }
+
+                case .gpx:
+                    let stagedURLs = stagedFiles.map(\.url)
+                    blockingTaskTitle = nil
+                    blockingTaskDetail = nil
+                    blockingTaskProgress = nil
+                    await runGPXImport(from: stagedURLs)
+                    for u in stagedURLs { try? FileManager.default.removeItem(at: u) }
+
+                case .rond:
+                    guard let first = stagedFiles.first else {
+                        blockingTaskTitle = nil
+                        blockingTaskDetail = nil
+                        alertMessage = "未选择任何 Rond 文件。"
+                        return
+                    }
+                    blockingTaskTitle = nil
+                    blockingTaskDetail = nil
+                    blockingTaskProgress = nil
+                    await runRondImport(from: first.url)
+                    try? FileManager.default.removeItem(at: first.url)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func stagePickedFiles(
+        _ urls: [URL],
+        prefix: String
+    ) -> Result<[(url: URL, originalName: String, size: Int64?)], Error> {
+        let fm = FileManager.default
+        var staged: [(url: URL, originalName: String, size: Int64?)] = []
+        staged.reserveCapacity(urls.count)
+        do {
+            for src in urls {
+                let accessed = src.startAccessingSecurityScopedResource()
+                defer { if accessed { src.stopAccessingSecurityScopedResource() } }
+
+                let ext = src.pathExtension.isEmpty ? "dat" : src.pathExtension
+                let dst = fm.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString).\(ext)")
+                try? fm.removeItem(at: dst)
+                try fm.copyItem(at: src, to: dst)
+                let attrs = try? fm.attributesOfItem(atPath: dst.path)
+                let size = (attrs?[.size] as? NSNumber)?.int64Value
+                staged.append((url: dst, originalName: src.lastPathComponent, size: size))
+            }
+            return .success(staged)
+        } catch {
+            for item in staged {
+                try? fm.removeItem(at: item.url)
+            }
+            return .failure(error)
+        }
+    }
+
+    /// 等待 UIKit 呈现栈彻底完成二级 Sheet（如 UIDocumentPickerViewController）的退场过渡，
+    /// 避免 iOS 16 在过渡期内吞掉后续弹窗；带超时兜底防止死等。
+    @MainActor
+    private static func waitForPresentationStackIdle(timeout: TimeInterval = 1.5) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if isPresentationStackIdle() {
+                // 额外让出 1 帧给 SwiftUI 同步 @State 与 UIKit 视图层级
+                try? await Task.sleep(nanoseconds: 35_000_000)
+                if isPresentationStackIdle() {
+                    return
+                }
+            }
+            try? await Task.sleep(nanoseconds: 30_000_000)
+        }
+    }
+
+    @MainActor
+    private static func isPresentationStackIdle() -> Bool {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        guard let root = activeScene?.windows.first(where: \.isKeyWindow)?.rootViewController
+            ?? activeScene?.windows.first?.rootViewController else {
+            return true
+        }
+        var current: UIViewController? = root
+        while let vc = current {
+            if vc is UIDocumentPickerViewController { return false }
+            if vc.isBeingDismissed || vc.isBeingPresented || vc.transitionCoordinator != nil {
+                return false
+            }
+            current = vc.presentedViewController
+        }
+        return true
+    }
+
+    private func runMergeRestore(from url: URL, cleanupAfter: Bool = false) async {
         guard blockingTaskTitle == nil else { return }
+        defer { if cleanupAfter { try? FileManager.default.removeItem(at: url) } }
         Haptics.selection()
         blockingTaskTitle = "正在合并恢复备份"
         blockingTaskProgress = 0.05
@@ -1168,8 +1315,9 @@ struct SettingsView: View {
         alertMessage = res.summary
     }
 
-    private func runOverwriteRestore(from url: URL) async {
+    private func runOverwriteRestore(from url: URL, cleanupAfter: Bool = false) async {
         guard blockingTaskTitle == nil else { return }
+        defer { if cleanupAfter { try? FileManager.default.removeItem(at: url) } }
         Haptics.selection()
         blockingTaskTitle = "正在覆盖恢复备份"
         blockingTaskProgress = 0.08
@@ -1217,7 +1365,7 @@ struct SettingsView: View {
             alertMessage = "解析文件失败：\(err)"
         } else {
             Haptics.selection()
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            await Self.waitForPresentationStackIdle()
             activeSheet = .gpxPreview(preview)
         }
     }
@@ -1278,8 +1426,7 @@ struct SettingsView: View {
             alertMessage = "解析 Rond 数据失败：\(err)"
         } else {
             Haptics.selection()
-            // 延迟 120ms 等待文件选择器彻底退场，避免小体积 Rond 文件解析过快导致预览弹窗被 iOS 16 吞掉
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            await Self.waitForPresentationStackIdle()
             activeSheet = .rondPreview(preview)
         }
     }
@@ -1553,11 +1700,130 @@ private struct FailedStayRow: View {
     }
 }
 
+private struct BackupRestoreModeSheet: View {
+    let fileName: String
+    let fileSize: Int64?
+    let chunkCount: Int
+    let stayCount: Int
+    let onMerge: () -> Void
+    let onOverwrite: () -> Void
+    let onCancel: () -> Void
+
+    @State private var didChoose = false
+
+    private var formattedSize: String? {
+        guard let fileSize, fileSize > 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                VStack(spacing: 8) {
+                    Image(systemName: "externaldrive.badge.timemachine")
+                        .font(.system(size: 36, weight: .semibold))
+                        .foregroundColor(.teal)
+                    Text("选择备份恢复方式")
+                        .font(.title3.bold())
+                    Text(formattedSize.map { "\(fileName)（\($0)）" } ?? fileName)
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text("当前设备已有 \(chunkCount) 段轨迹与 \(stayCount) 条到访记录。推荐使用「合并恢复」，避免覆盖今天刚记录的轨迹。")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.top, 2)
+                }
+                .padding(.top, 8)
+
+                VStack(spacing: 10) {
+                    Button {
+                        didChoose = true
+                        onMerge()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "arrow.triangle.merge")
+                                .font(.title3.weight(.semibold))
+                                .foregroundColor(.white)
+                                .frame(width: 34)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("合并恢复（推荐）")
+                                    .font(.headline)
+                                    .foregroundColor(.white)
+                                Text("保留本机今日与已有记录，增量合并备份内容")
+                                    .font(.caption)
+                                    .foregroundColor(.white.opacity(0.86))
+                            }
+                            Spacer()
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 13)
+                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        didChoose = true
+                        onOverwrite()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "arrow.counterclockwise.circle.fill")
+                                .font(.title3.weight(.semibold))
+                                .foregroundColor(.red)
+                                .frame(width: 34)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("完全覆盖恢复")
+                                    .font(.headline)
+                                    .foregroundColor(.red)
+                                Text("清空本机所有数据并完全替换为备份文件")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 13)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(Color.red.opacity(0.28), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 18)
+            .padding(.bottom, 16)
+            .background(Color(.systemGroupedBackground).ignoresSafeArea())
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        didChoose = true
+                        onCancel()
+                    }
+                }
+            }
+            .onDisappear {
+                if !didChoose {
+                    onCancel()
+                }
+            }
+        }
+        .presentationDetents([.height(350)])
+        .presentationDragIndicator(.visible)
+    }
+}
+
 private struct NativeDocumentPicker: UIViewControllerRepresentable {
     let allowMultiple: Bool
     let onPick: ([URL]) -> Void
+    var onCancel: (() -> Void)? = nil
 
-    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick, onCancel: onCancel) }
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
@@ -1566,14 +1832,26 @@ private struct NativeDocumentPicker: UIViewControllerRepresentable {
         return picker
     }
 
-    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {
+        context.coordinator.onPick = onPick
+        context.coordinator.onCancel = onCancel
+    }
 
     final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onPick: ([URL]) -> Void
-        init(onPick: @escaping ([URL]) -> Void) { self.onPick = onPick }
+        var onPick: ([URL]) -> Void
+        var onCancel: (() -> Void)?
+
+        init(onPick: @escaping ([URL]) -> Void, onCancel: (() -> Void)?) {
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
 
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
             onPick(urls)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onCancel?()
         }
     }
 }
