@@ -119,17 +119,192 @@ enum PhotoFootprints {
         return result
     }
 
+    /// 判断 PHAsset.location 是否具备系统「照片」手动补定位特征（无 GPS 精度/海拔/速度元数据）。
+    static func isLikelyManuallyAssignedLocation(_ location: CLLocation) -> Bool {
+        location.horizontalAccuracy <= 0
+            || (location.verticalAccuracy < 0 && abs(location.altitude) < 0.001 && location.speed < 0 && location.course < 0)
+    }
+
     /// 将 PHAsset.location 归一化为 WGS-84 坐标：
     /// 中国大陆用户在系统「照片」App 手动为无定位照片「调整位置」时，系统写入的常是高德 GCJ-02 坐标
     /// （特征：horizontalAccuracy <= 0 或无海拔/垂直精度/速度元数据），若直接当 WGS-84 入库会被地图二次偏移约 500 米。
     static func normalizedGPSCoordinate(from location: CLLocation) -> CLLocationCoordinate2D {
         let coord = location.coordinate
-        let looksManuallyAssigned = location.horizontalAccuracy <= 0
-            || (location.verticalAccuracy < 0 && abs(location.altitude) < 0.001 && location.speed < 0 && location.course < 0)
-        if looksManuallyAssigned && ChinaCoordinates.isInMainland(coord) {
+        if isLikelyManuallyAssignedLocation(location) && ChinaCoordinates.isInMainland(coord) {
             return coord.asGPS
         }
         return coord
+    }
+
+    struct ManualLocationFixCandidate: Identifiable, Sendable {
+        let id: UUID
+        let stay: Stay
+        let correctedCoordinate: CLLocationCoordinate2D
+        let offsetMeters: Double
+        let matchedPhotoCount: Int
+    }
+
+    struct ManualLocationFixResult: Sendable {
+        let fixedCount: Int
+        let appliedRuleCount: Int
+        let queuedRetagCount: Int
+    }
+
+    /// 扫描现有相册停留记录，精准匹配“中国大陆 + 手动补定位 + 仍停留在未纠偏 GCJ-02 坐标”的偏移记录。
+    /// 双重幂等校验（紧贴 rawGCJ ≤ 150m 且远离 fixedWGS ≥ 250m），绝不误伤正常相机照片或已纠偏记录。
+    @MainActor
+    static func findManualLocationFixCandidates(
+        in store: DataStore,
+        progress: @escaping @Sendable (Int, Int) -> Void = { _, _ in }
+    ) async -> [ManualLocationFixCandidate] {
+        let auth = authorization
+        guard auth == .authorized || auth == .limited else { return [] }
+
+        let targetStays = store.stays.filter {
+            $0.isFromPhotos && ChinaCoordinates.isInMainland($0.coordinate)
+        }
+        guard !targetStays.isEmpty else { return [] }
+
+        struct ManualShot: Sendable {
+            let date: Date
+            let rawLat: Double
+            let rawLon: Double
+            let fixedLat: Double
+            let fixedLon: Double
+        }
+
+        return await Task.detached(priority: .userInitiated) { () -> [ManualLocationFixCandidate] in
+            let options = PHFetchOptions()
+            options.predicate = NSPredicate(
+                format: "mediaType == %d OR mediaType == %d",
+                PHAssetMediaType.image.rawValue,
+                PHAssetMediaType.video.rawValue
+            )
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+            let assets = PHAsset.fetchAssets(with: options)
+            let totalAssets = assets.count
+
+            var manualShots: [ManualShot] = []
+            for idx in 0..<totalAssets {
+                if idx % 500 == 0 { progress(idx, totalAssets) }
+                let asset = assets.object(at: idx)
+                guard !asset.mediaSubtypes.contains(.photoScreenshot),
+                      let loc = asset.location,
+                      let date = asset.creationDate,
+                      CLLocationCoordinate2DIsValid(loc.coordinate),
+                      loc.coordinate.latitude != 0 || loc.coordinate.longitude != 0,
+                      isLikelyManuallyAssignedLocation(loc),
+                      ChinaCoordinates.isInMainland(loc.coordinate) else {
+                    continue
+                }
+                let raw = loc.coordinate
+                let fixed = raw.asGPS
+                manualShots.append(ManualShot(
+                    date: date,
+                    rawLat: raw.latitude,
+                    rawLon: raw.longitude,
+                    fixedLat: fixed.latitude,
+                    fixedLon: fixed.longitude
+                ))
+            }
+            progress(totalAssets, totalAssets)
+            guard !manualShots.isEmpty else { return [] }
+
+            var candidates: [ManualLocationFixCandidate] = []
+            for stay in targetStays {
+                let from = stay.arrival.addingTimeInterval(-60)
+                let to = max(stay.departure ?? stay.arrival, stay.arrival).addingTimeInterval(60)
+                var low = 0
+                var high = manualShots.count
+                while low < high {
+                    let mid = (low + high) / 2
+                    if manualShots[mid].date < from { low = mid + 1 } else { high = mid }
+                }
+
+                let stayLoc = CLLocation(latitude: stay.latitude, longitude: stay.longitude)
+                var sumLat = 0.0
+                var sumLon = 0.0
+                var matchCount = 0
+                var i = low
+                while i < manualShots.count, manualShots[i].date <= to {
+                    let s = manualShots[i]
+                    let distToRaw = CLLocation(latitude: s.rawLat, longitude: s.rawLon).distance(from: stayLoc)
+                    let distToFixed = CLLocation(latitude: s.fixedLat, longitude: s.fixedLon).distance(from: stayLoc)
+                    if distToRaw <= 150 && distToFixed >= 250 {
+                        sumLat += s.fixedLat
+                        sumLon += s.fixedLon
+                        matchCount += 1
+                    }
+                    i += 1
+                }
+
+                guard matchCount > 0 else { continue }
+                let corrected = CLLocationCoordinate2D(
+                    latitude: sumLat / Double(matchCount),
+                    longitude: sumLon / Double(matchCount)
+                )
+                let offset = stayLoc.distance(from: CLLocation(latitude: corrected.latitude, longitude: corrected.longitude))
+                guard offset >= 200 && offset <= 1_200 else { continue }
+                candidates.append(ManualLocationFixCandidate(
+                    id: stay.id,
+                    stay: stay,
+                    correctedCoordinate: corrected,
+                    offsetMeters: offset,
+                    matchedPhotoCount: matchCount
+                ))
+            }
+            return candidates.sorted { $0.stay.arrival > $1.stay.arrival }
+        }.value
+    }
+
+    /// 原地修正命中的相册手动定位停留记录：先自动保存防丢快照，再仅更新经纬度（保留备注/心情/自定义名称），
+    /// 并可选将无自定义名称的记录重置为待识别，其余数万条正常照片停留完全不动。
+    @MainActor
+    static func applyManualLocationFixes(
+        _ candidates: [ManualLocationFixCandidate],
+        retagUnlabeled: Bool,
+        in store: DataStore
+    ) -> ManualLocationFixResult {
+        guard !candidates.isEmpty else {
+            return ManualLocationFixResult(fixedCount: 0, appliedRuleCount: 0, queuedRetagCount: 0)
+        }
+
+        store.createAutoBackup(reason: .beforePhotoFix, skipIfEmpty: true)
+
+        let stayByID = Dictionary(uniqueKeysWithValues: store.stays.map { ($0.id, $0) })
+        var updatedStays: [Stay] = []
+        updatedStays.reserveCapacity(candidates.count)
+        var appliedRuleCount = 0
+        var queuedRetagCount = 0
+
+        for item in candidates {
+            guard var stay = stayByID[item.id] else { continue }
+            stay.latitude = item.correctedCoordinate.latitude
+            stay.longitude = item.correctedCoordinate.longitude
+
+            let hasCustomName = stay.customName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            if !hasCustomName {
+                if let rule = store.activePlaceRule(containing: stay.location) {
+                    store.applyKnownName(to: &stay, preferredRule: rule)
+                    appliedRuleCount += 1
+                } else if retagUnlabeled {
+                    stay.placeName = nil
+                    stay.street = nil
+                    stay.tagState = .pending
+                    queuedRetagCount += 1
+                }
+            }
+            updatedStays.append(stay)
+        }
+
+        if !updatedStays.isEmpty {
+            store.updateStaysBatch(updatedStays)
+        }
+        return ManualLocationFixResult(
+            fixedCount: updatedStays.count,
+            appliedRuleCount: appliedRuleCount,
+            queuedRetagCount: queuedRetagCount
+        )
     }
 
     static func shotsInLibrary(progress: @Sendable (Int, Int) -> Void) -> (shots: [Shot], scanned: Int) {

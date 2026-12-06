@@ -490,18 +490,21 @@ enum GPXImporter {
                 guard let time = cell(.time).flatMap(parseDate),
                       let latitude = cell(.latitude).flatMap(Double.init),
                       let longitude = cell(.longitude).flatMap(Double.init),
+                      latitude.isFinite, longitude.isFinite,
                       abs(latitude) <= 90, abs(longitude) <= 180,
                       (latitude != 0 || longitude != 0) else { return true }
 
-                let accuracy = cell(.accuracy).flatMap(Double.init)
+                let accuracy = cell(.accuracy).flatMap(Double.init).flatMap { $0.isFinite ? $0 : nil }
                 if let accuracy, accuracy < 0 || accuracy > GPXImporter.worstAccuracy { return true }
+                let altitude = cell(.altitude).flatMap(Double.init).flatMap { $0.isFinite ? $0 : nil } ?? 0
+                let rawSpeed = cell(.speed).flatMap(Double.init).flatMap { $0.isFinite ? $0 : nil } ?? 0
 
                 points.append(
                     TrackPoint(
                         latitude: latitude,
                         longitude: longitude,
-                        altitude: cell(.altitude).flatMap(Double.init) ?? 0,
-                        speed: max(cell(.speed).flatMap(Double.init) ?? 0, 0),
+                        altitude: altitude,
+                        speed: max(rawSpeed, 0),
                         accuracy: accuracy.map { max($0, 1) } ?? 10,
                         timestamp: time
                     )
@@ -693,7 +696,8 @@ private final class GPXParserDelegate: NSObject, XMLParserDelegate {
         switch elementName {
         case "ele", "ELE":
             if inPoint {
-                currentEle = Double(textBuffer.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+                let parsed = Double(textBuffer.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+                currentEle = parsed.isFinite ? parsed : 0
             }
         case "time", "TIME":
             if inPoint || inWpt {
@@ -707,7 +711,9 @@ private final class GPXParserDelegate: NSObject, XMLParserDelegate {
         case "trkpt", "rtept", "TRKPT", "RTEPT":
             if inPoint {
                 inPoint = false
-                guard abs(currentLat) <= 90, abs(currentLon) <= 180, (currentLat != 0 || currentLon != 0) else { return }
+                guard currentLat.isFinite, currentLon.isFinite,
+                      abs(currentLat) <= 90, abs(currentLon) <= 180,
+                      (currentLat != 0 || currentLon != 0) else { return }
                 let ts = currentTime ?? currentSegment.last?.timestamp.addingTimeInterval(5) ?? Date()
                 totalPoints += 1
                 if totalPoints % 5000 == 0 {
@@ -730,8 +736,8 @@ private final class GPXParserDelegate: NSObject, XMLParserDelegate {
                     TrackPoint(
                         latitude: currentLat,
                         longitude: currentLon,
-                        altitude: currentEle,
-                        speed: speed,
+                        altitude: currentEle.isFinite ? currentEle : 0,
+                        speed: speed.isFinite ? max(speed, 0) : 0,
                         accuracy: 10,
                         timestamp: ts
                     )
@@ -742,7 +748,9 @@ private final class GPXParserDelegate: NSObject, XMLParserDelegate {
         case "wpt", "WPT":
             if inWpt {
                 inWpt = false
-                if abs(currentLat) <= 90, abs(currentLon) <= 180, (currentLat != 0 || currentLon != 0) {
+                if currentLat.isFinite, currentLon.isFinite,
+                   abs(currentLat) <= 90, abs(currentLon) <= 180,
+                   (currentLat != 0 || currentLon != 0) {
                     waypoints.append(
                         GPXImporter.RawWaypoint(
                             lat: currentLat,
