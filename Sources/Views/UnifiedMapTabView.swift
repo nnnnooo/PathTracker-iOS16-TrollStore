@@ -860,7 +860,8 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         // 4. Center on user location
         if context.coordinator.lastLocateToken != locateUserToken {
             context.coordinator.lastLocateToken = locateUserToken
-            if let coord = userLocation?.onMap ?? map.userLocation.location?.coordinate {
+            if let coord = userLocation?.onMap ?? map.userLocation.location?.coordinate,
+               CLLocationCoordinate2DIsValid(coord), coord.latitude.isFinite, coord.longitude.isFinite {
                 let reg = MKCoordinateRegion(center: coord, latitudinalMeters: 2_500, longitudinalMeters: 2_500)
                 map.setRegion(reg, animated: true)
             }
@@ -869,8 +870,10 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         // 5. Focus on specific searched place
         if context.coordinator.lastFocusToken != focusToken, let coord = focusCoordinate {
             context.coordinator.lastFocusToken = focusToken
-            let reg = MKCoordinateRegion(center: coord, latitudinalMeters: 800, longitudinalMeters: 800)
-            map.setRegion(reg, animated: true)
+            if CLLocationCoordinate2DIsValid(coord), coord.latitude.isFinite, coord.longitude.isFinite {
+                let reg = MKCoordinateRegion(center: coord, latitudinalMeters: 800, longitudinalMeters: 800)
+                map.setRegion(reg, animated: true)
+            }
         }
     }
 

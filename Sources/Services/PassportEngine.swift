@@ -465,7 +465,10 @@ enum CountryBorders {
             for (code, rings) in raw {
                 var mapRings: [[CLLocationCoordinate2D]] = []
                 for ring in rings {
-                    let wgs = ring.map { CLLocationCoordinate2D(latitude: $0[1], longitude: $0[0]) }
+                    let wgs = ring.compactMap { pt -> CLLocationCoordinate2D? in
+                        guard pt.count >= 2, pt[0].isFinite, pt[1].isFinite else { return nil }
+                        return CLLocationCoordinate2D(latitude: pt[1], longitude: pt[0])
+                    }
                     mapRings.append(wgs.map(\.onMap))
                     guard !wgs.isEmpty else { continue }
                     var minLat = 90.0, maxLat = -90.0, minLon = 180.0, maxLon = -180.0
