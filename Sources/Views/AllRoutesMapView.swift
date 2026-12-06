@@ -162,6 +162,7 @@ struct AllRoutesMapScreen: View {
     var sharedRegion: Binding<MKCoordinateRegion?> = .constant(nil)
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @EnvironmentObject private var store: DataStore
     @EnvironmentObject private var engine: LocationEngine
@@ -249,7 +250,20 @@ struct AllRoutesMapScreen: View {
             Color(lineColor(for: self == .flying ? .flying : (self == .train ? .train : .walking)))
         }
 
-        func lineColor(for mode: MovementMode) -> UIColor {
+        func lineColor(for mode: MovementMode, isLightMap: Bool = false) -> UIColor {
+            if isLightMap {
+                switch self {
+                case .all:
+                    return mode == .flying
+                        ? UIColor(red: 0.28, green: 0.42, blue: 0.90, alpha: 1.0)
+                        : UIColor(red: 0.90, green: 0.44, blue: 0.04, alpha: 1.0)
+                case .onFoot: return UIColor(red: 0.10, green: 0.64, blue: 0.28, alpha: 1.0)
+                case .cycling: return UIColor(red: 0.00, green: 0.58, blue: 0.68, alpha: 1.0)
+                case .driving: return UIColor(red: 0.14, green: 0.42, blue: 0.88, alpha: 1.0)
+                case .train: return UIColor(red: 0.05, green: 0.52, blue: 0.82, alpha: 1.0)
+                case .flying: return UIColor(red: 0.48, green: 0.28, blue: 0.86, alpha: 1.0)
+                }
+            }
             switch self {
             case .all:
                 return mode == .flying
@@ -321,6 +335,30 @@ struct AllRoutesMapScreen: View {
 
     private var isLandscape: Bool {
         verticalSizeClass == .compact
+    }
+
+    private var isDarkMap: Bool {
+        mapStyle != .standard || colorScheme == .dark
+    }
+
+    private var isLightMap: Bool {
+        !isDarkMap
+    }
+
+    private var ctrlPrimary: Color {
+        isDarkMap ? .white : .primary
+    }
+
+    private var ctrlSecondary: Color {
+        isDarkMap ? .white.opacity(0.68) : .secondary
+    }
+
+    private var ctrlStroke: Color {
+        isDarkMap ? Color.white.opacity(0.16) : Color.primary.opacity(0.12)
+    }
+
+    private var ctrlPillBg: Color {
+        isDarkMap ? Color.white.opacity(0.12) : Color.primary.opacity(0.08)
     }
 
     private var inScope: [AtlasLine] {
@@ -442,8 +480,9 @@ struct AllRoutesMapScreen: View {
     }
 
     var body: some View {
+        let mapSafeEdges: Edge.Set = (embeddedInUnifiedMap && !isLandscape) ? .top : .all
         ZStack {
-            Color.black.ignoresSafeArea()
+            (isDarkMap ? Color.black : Color(.systemBackground)).ignoresSafeArea(edges: mapSafeEdges)
 
             if isLoaded {
                 AllRoutesMKMapView(
@@ -453,6 +492,7 @@ struct AllRoutesMapScreen: View {
                     fitsWhole: span.fitsWhole || selectedPlace != nil,
                     everywhere: allLines,
                     mapStyle: mapStyle,
+                    isLightMap: isLightMap,
                     initialRegion: sharedRegion.wrappedValue,
                     recenterToken: recenterToken,
                     captureProxy: captureProxy,
@@ -460,21 +500,21 @@ struct AllRoutesMapScreen: View {
                         sharedRegion.wrappedValue = reg
                     }
                 )
-                .ignoresSafeArea()
+                .ignoresSafeArea(edges: mapSafeEdges)
 
                 if shown.isEmpty {
                     emptyOverlay
                 }
             } else {
                 VStack(spacing: 12) {
-                    ProgressView().tint(.white)
+                    ProgressView().tint(ctrlPrimary)
                     Text("正在整理全部路线…")
                         .font(.footnote)
-                        .foregroundColor(.white.opacity(0.7))
+                        .foregroundColor(ctrlSecondary)
                 }
             }
         }
-        .preferredColorScheme(mapStyle == .standard ? nil : .dark)
+        .environment(\.colorScheme, isDarkMap ? .dark : .light)
         .overlay(alignment: .top) {
             topHeader
         }
@@ -687,16 +727,16 @@ struct AllRoutesMapScreen: View {
                             .font(.subheadline.weight(.bold).monospacedDigit())
                         Text("\(daysCount)天")
                             .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundColor(.white.opacity(0.75))
+                            .foregroundColor(ctrlSecondary)
                         Image(systemName: "chevron.up")
                             .font(.caption2.weight(.bold))
-                            .foregroundColor(goldTint)
+                            .foregroundColor(isDarkMap ? goldTint : .orange)
                     }
-                    .foregroundColor(.white)
+                    .foregroundColor(ctrlPrimary)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.8))
+                    .overlay(Capsule().stroke(ctrlStroke, lineWidth: 0.8))
                 }
                 .buttonStyle(.plain)
                 Spacer(minLength: 0)
@@ -715,10 +755,10 @@ struct AllRoutesMapScreen: View {
                                     .font(.system(size: 9, weight: .bold))
                             }
                             .font(.caption.weight(.semibold))
-                            .foregroundColor(selectedPlace == nil ? .white : .black)
+                            .foregroundColor(selectedPlace == nil ? ctrlPrimary : .black)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
-                            .background(selectedPlace == nil ? Color.white.opacity(0.12) : goldTint, in: Capsule())
+                            .background(selectedPlace == nil ? ctrlPillBg : goldTint, in: Capsule())
                         }
                         .buttonStyle(.plain)
                     }
@@ -785,23 +825,23 @@ struct AllRoutesMapScreen: View {
                                     .font(.system(size: 9, weight: .bold))
                             }
                             .font(.caption.weight(.semibold))
-                            .foregroundColor(kind == .all ? .white : .black)
+                            .foregroundColor(kind == .all ? ctrlPrimary : .black)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
-                            .background(kind == .all ? Color.white.opacity(0.12) : kind.tint, in: Capsule())
+                            .background(kind == .all ? ctrlPillBg : kind.tint, in: Capsule())
                         }
                     }
 
-                    Divider().frame(height: 18).overlay(Color.white.opacity(0.22))
+                    Divider().frame(height: 18).overlay(ctrlStroke)
 
                     HStack(spacing: 8) {
                         Text(totalDistanceText)
                             .font(.subheadline.weight(.bold).monospacedDigit())
-                            .foregroundColor(.white)
+                            .foregroundColor(ctrlPrimary)
                             .lineLimit(1)
                         Text("\(daysCount)天")
                             .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundColor(.white.opacity(0.75))
+                            .foregroundColor(ctrlSecondary)
                             .lineLimit(1)
                     }
                     .padding(.horizontal, 4)
@@ -812,9 +852,9 @@ struct AllRoutesMapScreen: View {
                     } label: {
                         Image(systemName: "chevron.down")
                             .font(.caption2.weight(.bold))
-                            .foregroundColor(.white.opacity(0.8))
+                            .foregroundColor(ctrlPrimary)
                             .frame(width: 26, height: 26)
-                            .background(Color.white.opacity(0.12), in: Circle())
+                            .background(ctrlPillBg, in: Circle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("收起底部栏")
@@ -822,7 +862,7 @@ struct AllRoutesMapScreen: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.8))
+                .overlay(Capsule().stroke(ctrlStroke, lineWidth: 0.8))
             }
         }
         .padding(.horizontal, 16)
@@ -848,14 +888,14 @@ struct AllRoutesMapScreen: View {
                         .opacity(0.75)
                 }
                 .font(.subheadline.weight(.semibold))
-                .foregroundColor(selectedPlace == nil ? .white : .black)
+                .foregroundColor(selectedPlace == nil ? ctrlPrimary : .black)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 .background(
                     selectedPlace == nil ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(goldTint),
                     in: Capsule()
                 )
-                .overlay(Capsule().stroke(Color.white.opacity(selectedPlace == nil ? 0.16 : 0), lineWidth: 0.8))
+                .overlay(Capsule().stroke(selectedPlace == nil ? ctrlStroke : Color.clear, lineWidth: 0.8))
             }
             .buttonStyle(.plain)
 
@@ -872,11 +912,11 @@ struct AllRoutesMapScreen: View {
                             .opacity(0.7)
                     }
                     .font(.subheadline.weight(.semibold))
-                    .foregroundColor(.white)
+                    .foregroundColor(ctrlPrimary)
                     .padding(.horizontal, 13)
                     .padding(.vertical, 8)
                     .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.8))
+                    .overlay(Capsule().stroke(ctrlStroke, lineWidth: 0.8))
                 }
                 .buttonStyle(.plain)
 
@@ -888,10 +928,10 @@ struct AllRoutesMapScreen: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.bold))
-                        .foregroundColor(.white)
+                        .foregroundColor(ctrlPrimary)
                         .frame(width: 32, height: 32)
                         .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().stroke(Color.white.opacity(0.16), lineWidth: 0.8))
+                        .overlay(Circle().stroke(ctrlStroke, lineWidth: 0.8))
                 }
                 .buttonStyle(.plain)
             }
@@ -922,7 +962,7 @@ struct AllRoutesMapScreen: View {
                             } label: {
                                 Label(option.title, systemImage: option.symbol)
                                     .font(.subheadline.weight(.semibold))
-                                    .foregroundColor(selected ? .black : .white)
+                                    .foregroundColor(selected ? .black : ctrlPrimary)
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 9)
                                     .background(
@@ -930,7 +970,7 @@ struct AllRoutesMapScreen: View {
                                         in: Capsule()
                                     )
                                     .overlay(
-                                        Capsule().stroke(Color.white.opacity(selected ? 0 : 0.16), lineWidth: 0.7)
+                                        Capsule().stroke(selected ? Color.clear : ctrlStroke, lineWidth: 0.7)
                                     )
                             }
                             .buttonStyle(.plain)
@@ -949,7 +989,7 @@ struct AllRoutesMapScreen: View {
                         .minimumScaleFactor(0.75)
                     Text("走过")
                         .font(.caption)
-                        .foregroundColor(.white.opacity(0.62))
+                        .foregroundColor(ctrlSecondary)
                 }
 
                 VStack(alignment: .leading, spacing: 1) {
@@ -959,7 +999,7 @@ struct AllRoutesMapScreen: View {
                         .lineLimit(1)
                     Text("天")
                         .font(.caption)
-                        .foregroundColor(.white.opacity(0.62))
+                        .foregroundColor(ctrlSecondary)
                 }
 
                 Spacer(minLength: 4)
@@ -967,18 +1007,18 @@ struct AllRoutesMapScreen: View {
                 if let rangeText {
                     Text(rangeText)
                         .font(.footnote.weight(.medium))
-                        .foregroundColor(.white.opacity(0.70))
+                        .foregroundColor(ctrlSecondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.78)
                 }
             }
-            .foregroundColor(.white)
+            .foregroundColor(ctrlPrimary)
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 26, style: .continuous)
-                    .stroke(Color.white.opacity(0.16), lineWidth: 0.8)
+                    .stroke(ctrlStroke, lineWidth: 0.8)
             )
             .padding(.horizontal, 16)
         }
@@ -1011,7 +1051,7 @@ struct AllRoutesMapScreen: View {
                 } label: {
                     Text(option.title)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundColor(selected ? .black : .white)
+                        .foregroundColor(selected ? .black : ctrlPrimary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                         .frame(maxWidth: .infinity)
@@ -1059,7 +1099,7 @@ struct AllRoutesMapScreen: View {
                         .font(isCustomOrPast ? .caption2.weight(.bold) : .subheadline.weight(.semibold))
                 }
                 .font(.subheadline.weight(.semibold))
-                .foregroundColor(isCustomOrPast ? .black : .white)
+                .foregroundColor(isCustomOrPast ? .black : ctrlPrimary)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 11)
@@ -1073,7 +1113,7 @@ struct AllRoutesMapScreen: View {
         }
         .padding(4)
         .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.8))
+        .overlay(Capsule().stroke(ctrlStroke, lineWidth: 0.8))
         .padding(.horizontal, 16)
     }
 
@@ -1081,13 +1121,13 @@ struct AllRoutesMapScreen: View {
         VStack(spacing: 8) {
             Image(systemName: "point.topright.arrow.triangle.backward.to.point.bottomleft.scurvepath")
                 .font(.largeTitle)
-                .foregroundColor(.white.opacity(0.5))
+                .foregroundColor(ctrlSecondary)
             Text(span == .all && selectedPlace == nil ? "这里还没有路线" : "当前筛选条件下没有路线")
                 .font(.headline)
-                .foregroundColor(.white)
+                .foregroundColor(ctrlPrimary)
             Text("切换地点或时间范围试试。")
                 .font(.subheadline)
-                .foregroundColor(.white.opacity(0.6))
+                .foregroundColor(ctrlSecondary)
         }
         .multilineTextAlignment(.center)
         .padding(28)
@@ -1332,6 +1372,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
     let fitsWhole: Bool
     let everywhere: [AllRoutesMapScreen.AtlasLine]
     let mapStyle: RoutesBaseMapStyle
+    let isLightMap: Bool
     let initialRegion: MKCoordinateRegion?
     let recenterToken: Int
     let captureProxy: RoutesMapCaptureProxy
@@ -1360,7 +1401,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         captureProxy.mapView = map
         applyMapStyle(mapStyle, to: map)
         context.coordinator.onRegionChanged = onRegionChanged
-        context.coordinator.update(map, lines: lines, kind: kind, focus: focus, fitsWhole: fitsWhole, everywhere: everywhere, recenterToken: recenterToken)
+        context.coordinator.update(map, lines: lines, kind: kind, isLightMap: isLightMap, focus: focus, fitsWhole: fitsWhole, everywhere: everywhere, recenterToken: recenterToken)
     }
 
     private func applyMapStyle(_ style: RoutesBaseMapStyle, to map: MKMapView) {
@@ -1400,6 +1441,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
     final class Coordinator: NSObject, MKMapViewDelegate {
         private var lines: [AllRoutesMapScreen.AtlasLine] = []
         private var kind: AllRoutesMapScreen.RouteKind = .all
+        private var isLightMap = false
         private var focus = ""
         private var framed = false
         private var atHome = false
@@ -1421,11 +1463,12 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         }
 
         func update(_ map: MKMapView, lines: [AllRoutesMapScreen.AtlasLine], kind: AllRoutesMapScreen.RouteKind,
-                    focus: String, fitsWhole: Bool, everywhere: [AllRoutesMapScreen.AtlasLine], recenterToken: Int) {
+                    isLightMap: Bool, focus: String, fitsWhole: Bool, everywhere: [AllRoutesMapScreen.AtlasLine], recenterToken: Int) {
             let changed = lines.count != self.lines.count
                 || lines.first?.id != self.lines.first?.id
                 || lines.last?.id != self.lines.last?.id
                 || kind != self.kind
+                || isLightMap != self.isLightMap
                 || lines.last?.distance != self.lines.last?.distance
 
             let forceRecenter = recenterToken != lastRecenterToken
@@ -1433,6 +1476,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
             let refilter = (framed && (kind != self.kind || focus != self.focus) && !lines.isEmpty) || (forceRecenter && !lines.isEmpty)
             self.lines = lines
             self.kind = kind
+            self.isLightMap = isLightMap
             self.focus = focus
             if changed {
                 countryCache = [:]
@@ -1470,7 +1514,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         private func redraw(_ map: MKMapView) {
             let det = detail(for: map)
             var box: (minLat: Double, maxLat: Double, minLon: Double, maxLon: Double)?
-            var key = "\(det.rawValue)"
+            var key = "\(det.rawValue)|\(isLightMap)"
             if det != .country {
                 let region = map.region
                 let step = max(0.005, region.span.latitudeDelta)
@@ -1494,7 +1538,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
                     visible = lines
                 }
                 let level: AllRoutesMapScreen.AtlasLine.Detail = (det == .street && visible.count > 3_000) ? .city : det
-                overlays = Self.buildOverlays(visible, detail: level, kind: kind)
+                overlays = Self.buildOverlays(visible, detail: level, kind: kind, isLightMap: isLightMap)
                 if det == .country { countryCache[key] = overlays }
             }
 
@@ -1510,7 +1554,8 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
 
         private static func buildOverlays(_ lines: [AllRoutesMapScreen.AtlasLine],
                                           detail: AllRoutesMapScreen.AtlasLine.Detail,
-                                          kind: AllRoutesMapScreen.RouteKind) -> [MKOverlay] {
+                                          kind: AllRoutesMapScreen.RouteKind,
+                                          isLightMap: Bool) -> [MKOverlay] {
             var groups: [String: (color: UIColor, flying: Bool, lines: [MKPolyline])] = [:]
             for (index, line) in lines.enumerated() {
                 var coords = line.coordinates(for: detail)
@@ -1519,7 +1564,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
                 let poly = flying
                     ? MKGeodesicPolyline(coordinates: &coords, count: coords.count)
                     : MKPolyline(coordinates: &coords, count: coords.count)
-                let color = kind.lineColor(for: line.mode)
+                let color = kind.lineColor(for: line.mode, isLightMap: isLightMap)
                 let key = "\(flying)|\(index % layers)"
                 groups[key, default: (color, flying, [])].lines.append(poly)
             }

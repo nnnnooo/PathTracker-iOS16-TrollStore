@@ -90,7 +90,8 @@ struct UnifiedMapTabView: View {
                 topFloatingSwitcher
             }
             .toolbar(.hidden, for: .navigationBar)
-            .toolbar(isLandscape ? .hidden : .automatic, for: .tabBar)
+            .toolbar(isLandscape ? .hidden : .visible, for: .tabBar)
+            .toolbarBackground(isLandscape ? .hidden : .visible, for: .tabBar)
             .allowLandscapeOrientation(true)
         }
     }
@@ -200,6 +201,12 @@ private final class PlacesMapCaptureProxy {
     weak var mapView: MKMapView?
 }
 
+@MainActor
+private enum PlacesEntityCache {
+    static var signature: String = ""
+    static var entities: [MapPlaceEntity] = []
+}
+
 private struct RondPlacesMapContent: View {
     @Binding var sharedRegion: MKCoordinateRegion?
 
@@ -208,12 +215,12 @@ private struct RondPlacesMapContent: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @AppStorage("wt16.placesMap.style") private var mapStyleRaw: String = PlacesBaseMapStyle.standard.rawValue
 
-    @State private var entities: [MapPlaceEntity] = []
+    @State private var entities: [MapPlaceEntity] = PlacesEntityCache.entities
     @State private var filter: PlacesFilter = .all
     @State private var showTracksOverlay = false
     @State private var recenterToken = 0
     @State private var locateUserToken = 0
-    @State private var isLoading = true
+    @State private var isLoading = PlacesEntityCache.entities.isEmpty
     @State private var captureProxy = PlacesMapCaptureProxy()
 
     private enum ActiveSheet: Identifiable {
@@ -287,7 +294,7 @@ private struct RondPlacesMapContent: View {
                     activeSheet = .placeRule(entity)
                 }
             )
-            .ignoresSafeArea()
+            .ignoresSafeArea(edges: isLandscape ? .all : .top)
 
             if isLoading && entities.isEmpty {
                 ProgressView("整理地点中…")
@@ -528,12 +535,20 @@ private struct RondPlacesMapContent: View {
     }
 
     private func rebuildEntities() async {
+        let sig = "\(store.stays.count)|\(store.placeRules.count)|\(store.stays.first?.id.uuidString ?? "")|\(store.stays.first?.displayName ?? "")|\(store.stays.first?.categoryRaw ?? "")"
+        if PlacesEntityCache.signature == sig && !PlacesEntityCache.entities.isEmpty {
+            entities = PlacesEntityCache.entities
+            isLoading = false
+            return
+        }
         let staysSnap = store.stays
         let rulesSnap = store.placeRules
         let built = await Task.detached(priority: .userInitiated) { () -> [MapPlaceEntity] in
             Self.clusterStays(stays: staysSnap, rules: rulesSnap)
         }.value
         guard !Task.isCancelled else { return }
+        PlacesEntityCache.signature = sig
+        PlacesEntityCache.entities = built
         entities = built
         isLoading = false
     }
@@ -667,7 +682,13 @@ private struct RondPlacesMapContent: View {
     }
 }
 
-// MARK: - Native MKMapView with Rond-Style Clustering Bubbles & Optional Track Overlay
+// MARK: - Native MKMapView with 60fps Viewport-Culled Grid Clustering (Rond-Style)
+
+private struct ProjectedEntity {
+    let entity: MapPlaceEntity
+    let coordinate: CLLocationCoordinate2D
+    let mapPoint: MKMapPoint
+}
 
 private final class PlaceEntityAnnotation: NSObject, MKAnnotation {
     let entity: MapPlaceEntity
@@ -675,9 +696,33 @@ private final class PlaceEntityAnnotation: NSObject, MKAnnotation {
     var title: String? { entity.name }
     var subtitle: String? { entity.displayCategoryTitle }
 
-    init(entity: MapPlaceEntity) {
+    init(entity: MapPlaceEntity, coordinate: CLLocationCoordinate2D) {
         self.entity = entity
-        self.coordinate = entity.coordinate.onMap
+        self.coordinate = coordinate
+    }
+}
+
+private final class GridClusterAnnotation: NSObject, MKAnnotation {
+    let coordinate: CLLocationCoordinate2D
+    let count: Int
+    let topEntity: MapPlaceEntity
+    let dominantTint: UIColor
+    let boundingRect: MKMapRect
+    var title: String? { topEntity.name }
+    var subtitle: String? { "+还有\(max(1, count - 1))条" }
+
+    init(
+        coordinate: CLLocationCoordinate2D,
+        count: Int,
+        topEntity: MapPlaceEntity,
+        dominantTint: UIColor,
+        boundingRect: MKMapRect
+    ) {
+        self.coordinate = coordinate
+        self.count = count
+        self.topEntity = topEntity
+        self.dominantTint = dominantTint
+        self.boundingRect = boundingRect
     }
 }
 
@@ -720,19 +765,21 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         context.coordinator.onRegionChanged = onRegionChanged
         context.coordinator.onSelectEntity = onSelectEntity
 
-        // 1. Update place annotations only when data signature changes
+        // 1. Pre-project entities once per data signature and cluster only visible viewport (O(N), ~30-55 pins on screen)
         let sig = "\(entities.count)|\(entities.first?.id ?? "")|\(entities.last?.id ?? "")|\(entities.reduce(0) { $0 &+ $1.visitCount })"
         if context.coordinator.lastEntitySig != sig {
             context.coordinator.lastEntitySig = sig
-            let old = map.annotations.filter { $0 is PlaceEntityAnnotation }
-            map.removeAnnotations(old)
-            let newAnns = entities.map { PlaceEntityAnnotation(entity: $0) }
-            map.addAnnotations(newAnns)
+            context.coordinator.setEntities(entities)
 
-            if !context.coordinator.didFrameInitial, !newAnns.isEmpty {
+            if !context.coordinator.didFrameInitial, !context.coordinator.allBoundingRect.isNull {
                 context.coordinator.didFrameInitial = true
-                frameAll(newAnns, on: map, animated: false)
+                map.setVisibleMapRect(
+                    context.coordinator.allBoundingRect,
+                    edgePadding: UIEdgeInsets(top: 110, left: 36, bottom: 80, right: 56),
+                    animated: false
+                )
             }
+            context.coordinator.reclusterVisible(on: map, force: true)
         }
 
         // 2. Update optional background tracks overlay
@@ -752,9 +799,12 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         // 3. Recenter all places
         if context.coordinator.lastRecenterToken != recenterToken {
             context.coordinator.lastRecenterToken = recenterToken
-            let anns = map.annotations.compactMap { $0 as? PlaceEntityAnnotation }
-            if !anns.isEmpty {
-                frameAll(anns, on: map, animated: true)
+            if !context.coordinator.allBoundingRect.isNull {
+                map.setVisibleMapRect(
+                    context.coordinator.allBoundingRect,
+                    edgePadding: UIEdgeInsets(top: 110, left: 36, bottom: 80, right: 56),
+                    animated: true
+                )
             }
         }
 
@@ -773,15 +823,6 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             let reg = MKCoordinateRegion(center: coord, latitudinalMeters: 800, longitudinalMeters: 800)
             map.setRegion(reg, animated: true)
         }
-    }
-
-    private func frameAll(_ anns: [PlaceEntityAnnotation], on map: MKMapView, animated: Bool) {
-        var rect = MKMapRect.null
-        for ann in anns {
-            rect = rect.union(MKMapRect(origin: MKMapPoint(ann.coordinate), size: MKMapSize(width: 0, height: 0)))
-        }
-        guard !rect.isNull else { return }
-        map.setVisibleMapRect(rect, edgePadding: UIEdgeInsets(top: 110, left: 36, bottom: 80, right: 56), animated: animated)
     }
 
     private func applyStyle(_ style: PlacesBaseMapStyle, to map: MKMapView) {
@@ -827,7 +868,9 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         var lastFocusToken = 0
         var didFrameInitial = false
 
-        private static let clusterID = "waytrace.place.cluster"
+        private(set) var projectedEntities: [ProjectedEntity] = []
+        private(set) var allBoundingRect: MKMapRect = .null
+        private var lastClusterKey = ""
         private var singlePinCache: [String: UIImage] = [:]
         private var clusterCache: [String: UIImage] = [:]
 
@@ -835,8 +878,169 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             self.onSelectEntity = onSelectEntity
         }
 
+        func setEntities(_ entities: [MapPlaceEntity]) {
+            var projected: [ProjectedEntity] = []
+            projected.reserveCapacity(entities.count)
+            var minX = Double.greatestFiniteMagnitude
+            var maxX = -Double.greatestFiniteMagnitude
+            var minY = Double.greatestFiniteMagnitude
+            var maxY = -Double.greatestFiniteMagnitude
+            for entity in entities {
+                let coord = entity.coordinate.onMap
+                guard CLLocationCoordinate2DIsValid(coord) else { continue }
+                let mp = MKMapPoint(coord)
+                if !mp.x.isFinite || !mp.y.isFinite { continue }
+                projected.append(ProjectedEntity(entity: entity, coordinate: coord, mapPoint: mp))
+                if mp.x < minX { minX = mp.x }
+                if mp.x > maxX { maxX = mp.x }
+                if mp.y < minY { minY = mp.y }
+                if mp.y > maxY { maxY = mp.y }
+            }
+            projectedEntities = projected
+            if projected.isEmpty {
+                allBoundingRect = .null
+            } else {
+                allBoundingRect = MKMapRect(
+                    x: minX,
+                    y: minY,
+                    width: max(1_000, maxX - minX),
+                    height: max(1_000, maxY - minY)
+                )
+            }
+        }
+
+        /// O(N) 视口裁剪 + 屏幕空间 68pt 网格聚合（屏幕内始终仅保留 ~20-55 个气泡，彻底消除 iOS 16 MKMapView 原生聚合主线程卡顿）
+        func reclusterVisible(on mapView: MKMapView, force: Bool = false) {
+            guard mapView.bounds.width > 10, mapView.bounds.height > 10 else { return }
+
+            let vis = mapView.visibleMapRect
+            guard vis.width > 0, vis.height > 0 else { return }
+
+            let cellPt: Double = 68.0
+            let cellMapSize = max(120.0, (vis.width / Double(mapView.bounds.width)) * cellPt)
+            let key = "\(Int64(vis.minX / (cellMapSize * 0.5)))|\(Int64(vis.minY / (cellMapSize * 0.5)))|\(Int64(log2(max(1.0, vis.width)) * 4.0))"
+            if !force && key == lastClusterKey { return }
+            lastClusterKey = key
+
+            let padX = vis.width * 0.14
+            let padY = vis.height * 0.14
+            let minX = vis.minX - padX
+            let maxX = vis.maxX + padX
+            let minY = vis.minY - padY
+            let maxY = vis.maxY + padY
+
+            var visible: [ProjectedEntity] = []
+            visible.reserveCapacity(128)
+            for item in projectedEntities {
+                let p = item.mapPoint
+                if p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY {
+                    visible.append(item)
+                }
+            }
+
+            var newAnnotations: [MKAnnotation] = []
+            // 街道级放大（可视宽度 < ~1.4km 且点数 ≤ 120）直接全部散开，方便精准点击家附近的漂移点
+            if vis.width < 14_000 && visible.count <= 120 {
+                newAnnotations.reserveCapacity(visible.count)
+                for item in visible {
+                    newAnnotations.append(PlaceEntityAnnotation(entity: item.entity, coordinate: item.coordinate))
+                }
+            } else {
+                struct CellBucket {
+                    var count = 0
+                    var sumX = 0.0
+                    var sumY = 0.0
+                    var minX = Double.greatestFiniteMagnitude
+                    var maxX = -Double.greatestFiniteMagnitude
+                    var minY = Double.greatestFiniteMagnitude
+                    var maxY = -Double.greatestFiniteMagnitude
+                    var firstItem: ProjectedEntity
+                    var topEntity: MapPlaceEntity
+                    var bestMarkedEntity: MapPlaceEntity?
+                }
+
+                var buckets: [Int64: CellBucket] = [:]
+                buckets.reserveCapacity(64)
+
+                for item in visible {
+                    let gx = Int64(floor(item.mapPoint.x / cellMapSize))
+                    let gy = Int64(floor(item.mapPoint.y / cellMapSize))
+                    let cellKey = (gx &* 73856093) ^ (gy &* 19349663)
+                    if var b = buckets[cellKey] {
+                        b.count += 1
+                        b.sumX += item.mapPoint.x
+                        b.sumY += item.mapPoint.y
+                        if item.mapPoint.x < b.minX { b.minX = item.mapPoint.x }
+                        if item.mapPoint.x > b.maxX { b.maxX = item.mapPoint.x }
+                        if item.mapPoint.y < b.minY { b.minY = item.mapPoint.y }
+                        if item.mapPoint.y > b.maxY { b.maxY = item.mapPoint.y }
+                        if item.entity.visitCount > b.topEntity.visitCount {
+                            b.topEntity = item.entity
+                        }
+                        if item.entity.isMarked {
+                            if let cur = b.bestMarkedEntity {
+                                if item.entity.visitCount > cur.visitCount {
+                                    b.bestMarkedEntity = item.entity
+                                }
+                            } else {
+                                b.bestMarkedEntity = item.entity
+                            }
+                        }
+                        buckets[cellKey] = b
+                    } else {
+                        buckets[cellKey] = CellBucket(
+                            count: 1,
+                            sumX: item.mapPoint.x,
+                            sumY: item.mapPoint.y,
+                            minX: item.mapPoint.x,
+                            maxX: item.mapPoint.x,
+                            minY: item.mapPoint.y,
+                            maxY: item.mapPoint.y,
+                            firstItem: item,
+                            topEntity: item.entity,
+                            bestMarkedEntity: item.entity.isMarked ? item.entity : nil
+                        )
+                    }
+                }
+
+                newAnnotations.reserveCapacity(buckets.count)
+                for b in buckets.values {
+                    if b.count == 1 {
+                        newAnnotations.append(PlaceEntityAnnotation(entity: b.firstItem.entity, coordinate: b.firstItem.coordinate))
+                    } else {
+                        let centerMP = MKMapPoint(x: b.sumX / Double(b.count), y: b.sumY / Double(b.count))
+                        let tint = b.bestMarkedEntity?.displayTint ?? UIColor.systemGray
+                        let rect = MKMapRect(
+                            x: b.minX,
+                            y: b.minY,
+                            width: max(500, b.maxX - b.minX),
+                            height: max(500, b.maxY - b.minY)
+                        )
+                        newAnnotations.append(
+                            GridClusterAnnotation(
+                                coordinate: centerMP.coordinate,
+                                count: b.count,
+                                topEntity: b.topEntity,
+                                dominantTint: tint,
+                                boundingRect: rect
+                            )
+                        )
+                    }
+                }
+            }
+
+            let old = mapView.annotations.filter { !($0 is MKUserLocation) }
+            if !old.isEmpty {
+                mapView.removeAnnotations(old)
+            }
+            if !newAnnotations.isEmpty {
+                mapView.addAnnotations(newAnnotations)
+            }
+        }
+
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
             if mapView.bounds.width > 10 && mapView.bounds.height > 10 {
+                reclusterVisible(on: mapView)
                 onRegionChanged?(mapView.region)
             }
         }
@@ -856,21 +1060,16 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
             if annotation is MKUserLocation { return nil }
 
-            if let cluster = annotation as? MKClusterAnnotation {
-                let id = "rondCluster"
+            if let cluster = annotation as? GridClusterAnnotation {
+                let id = "rondGridCluster"
                 let view = mapView.dequeueReusableAnnotationView(withIdentifier: id)
                     ?? MKAnnotationView(annotation: cluster, reuseIdentifier: id)
                 view.annotation = cluster
                 view.canShowCallout = false
-                view.collisionMode = .circle
                 view.displayPriority = .required
 
-                let members = cluster.memberAnnotations.compactMap { $0 as? PlaceEntityAnnotation }
-                let count = members.count
-                let topEntity = members.max(by: { $0.entity.visitCount < $1.entity.visitCount })?.entity
-                let dominantColor = dominantClusterColor(members: members)
-                let subtitle = topEntity.map { "\($0.name)\n+还有\(max(1, count - 1))条" } ?? "\(count) 个地点"
-                view.image = clusterBadgeImage(count: count, tint: dominantColor, label: subtitle)
+                let subtitle = "\(cluster.topEntity.name)\n+还有\(max(1, cluster.count - 1))条"
+                view.image = clusterBadgeImage(count: cluster.count, tint: cluster.dominantTint, label: subtitle)
                 view.centerOffset = CGPoint(x: 0, y: 12)
                 return view
             }
@@ -880,10 +1079,8 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 let view = mapView.dequeueReusableAnnotationView(withIdentifier: id)
                     ?? MKAnnotationView(annotation: ann, reuseIdentifier: id)
                 view.annotation = ann
-                view.clusteringIdentifier = Self.clusterID
                 view.canShowCallout = false
-                view.collisionMode = .circle
-                view.displayPriority = .defaultHigh
+                view.displayPriority = .required
                 view.image = singlePinImage(for: ann.entity)
                 view.centerOffset = CGPoint(x: 0, y: 12)
                 return view
@@ -893,25 +1090,30 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, didSelect view: MKAnnotationView) {
-            if let cluster = view.annotation as? MKClusterAnnotation {
+            if let cluster = view.annotation as? GridClusterAnnotation {
                 mapView.deselectAnnotation(cluster, animated: false)
                 Haptics.selection()
-                mapView.showAnnotations(cluster.memberAnnotations, animated: true)
+                let curVis = mapView.visibleMapRect
+                // 如果聚合包络盒过小，直接按当前视野缩放到 28% 以便快速散开
+                if cluster.boundingRect.width < curVis.width * 0.08 && cluster.boundingRect.height < curVis.height * 0.08 {
+                    let targetW = max(3_500, curVis.width * 0.28)
+                    let targetH = max(3_500, curVis.height * 0.28)
+                    let centerMP = MKMapPoint(cluster.coordinate)
+                    let rect = MKMapRect(x: centerMP.x - targetW / 2, y: centerMP.y - targetH / 2, width: targetW, height: targetH)
+                    mapView.setVisibleMapRect(rect, animated: true)
+                } else {
+                    mapView.setVisibleMapRect(
+                        cluster.boundingRect,
+                        edgePadding: UIEdgeInsets(top: 120, left: 56, bottom: 90, right: 64),
+                        animated: true
+                    )
+                }
                 return
             }
             if let ann = view.annotation as? PlaceEntityAnnotation {
                 mapView.deselectAnnotation(ann, animated: false)
                 onSelectEntity(ann.entity)
             }
-        }
-
-        private func dominantClusterColor(members: [PlaceEntityAnnotation]) -> UIColor {
-            let marked = members.filter { $0.entity.isMarked }
-            guard !marked.isEmpty else { return UIColor.systemGray }
-            if let best = marked.max(by: { $0.entity.visitCount < $1.entity.visitCount }) {
-                return best.entity.displayTint
-            }
-            return UIColor.systemGreen
         }
 
         private func singlePinImage(for entity: MapPlaceEntity) -> UIImage {
