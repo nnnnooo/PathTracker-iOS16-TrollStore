@@ -631,6 +631,11 @@ struct YearMapBackdrop {
         lines: [[CLLocationCoordinate2D]] = [],
         pins: [CLLocationCoordinate2D] = []
     ) async -> YearMapBackdrop? {
+        guard size.width > 0, size.height > 0, size.width.isFinite, size.height.isFinite,
+              CLLocationCoordinate2DIsValid(region.center),
+              region.center.latitude.isFinite, region.center.longitude.isFinite,
+              region.span.latitudeDelta.isFinite, region.span.longitudeDelta.isFinite,
+              region.span.latitudeDelta > 0, region.span.longitudeDelta > 0 else { return nil }
         let options = MKMapSnapshotter.Options()
         options.region = region
         options.size = size
@@ -658,15 +663,18 @@ struct YearMapBackdrop {
         minimumSpan: Double,
         lift: Double = 0.18
     ) -> MKCoordinateRegion? {
-        let lats = coordinates.map(\.latitude), lons = coordinates.map(\.longitude)
+        let valid = coordinates.filter { CLLocationCoordinate2DIsValid($0) && $0.latitude.isFinite && $0.longitude.isFinite }
+        let lats = valid.map(\.latitude), lons = valid.map(\.longitude)
         guard let minLat = lats.min(), let maxLat = lats.max(),
               let minLon = lons.min(), let maxLon = lons.max() else { return nil }
-        let aspect = size.height / max(size.width, 1)
-        let lonSpan = max((maxLon - minLon) * 1.5, minimumSpan)
-        let latSpan = max((maxLat - minLat) * 2.2, lonSpan * aspect * 0.8, minimumSpan)
+        let aspect = (size.height.isFinite && size.height > 0 ? size.height : 1) / max(size.width.isFinite ? size.width : 1, 1)
+        let lonSpan = min(max((maxLon - minLon) * 1.5, minimumSpan), 340)
+        let latSpan = min(max((maxLat - minLat) * 2.2, lonSpan * aspect * 0.8, minimumSpan), 150)
+        let centerLat = max(-85, min(85, (minLat + maxLat) / 2 - latSpan * lift))
+        let centerLon = max(-180, min(180, (minLon + maxLon) / 2))
         return MKCoordinateRegion(
-            center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2 - latSpan * lift, longitude: (minLon + maxLon) / 2),
-            span: MKCoordinateSpan(latitudeDelta: min(latSpan, 150), longitudeDelta: min(lonSpan, 340))
+            center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
+            span: MKCoordinateSpan(latitudeDelta: latSpan, longitudeDelta: lonSpan)
         )
     }
 }
@@ -674,31 +682,40 @@ struct YearMapBackdrop {
 enum YearCoverRenderer {
     @MainActor
     static func render(cities: [YearCityGlow], routes: [YearReportView.RouteLine], size: CGSize) async -> UIImage? {
-        guard !cities.isEmpty, size.width > 0 else { return nil }
-        let best = cities.max { a, b in
+        let validCities = cities.filter {
+            CLLocationCoordinate2DIsValid($0.center) && $0.center.latitude.isFinite && $0.center.longitude.isFinite
+        }
+        guard !validCities.isEmpty,
+              size.width > 0, size.height > 0,
+              size.width.isFinite, size.height.isFinite else { return nil }
+        guard let best = validCities.max(by: { a, b in
             func weight(_ c: YearCityGlow) -> Int {
                 let here = CLLocation(latitude: c.center.latitude, longitude: c.center.longitude)
-                return cities.filter {
+                return validCities.filter {
                     CLLocation(latitude: $0.center.latitude, longitude: $0.center.longitude).distance(from: here) < 2_500_000
                 }.reduce(0) { $0 + $1.days }
             }
             return weight(a) < weight(b)
-        }!
+        }) else { return nil }
 
         let anchor = CLLocation(latitude: best.center.latitude, longitude: best.center.longitude)
-        let framed = cities.filter {
+        let framed = validCities.filter {
             CLLocation(latitude: $0.center.latitude, longitude: $0.center.longitude).distance(from: anchor) < 2_500_000
         }
-        let lats = framed.map(\.center.latitude), lons = framed.map(\.center.longitude)
-        let minLat = lats.min()!, maxLat = lats.max()!, minLon = lons.min()!, maxLon = lons.max()!
-        let latSpan = max((maxLat - minLat) * 1.6, 0.6)
-        let lonSpan = max((maxLon - minLon) * 1.5, latSpan * size.width / size.height)
-        let center = CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2 - latSpan * 0.18, longitude: (minLon + maxLon) / 2)
+        let targetCities = framed.isEmpty ? [best] : framed
+        let lats = targetCities.map(\.center.latitude), lons = targetCities.map(\.center.longitude)
+        guard let minLat = lats.min(), let maxLat = lats.max(),
+              let minLon = lons.min(), let maxLon = lons.max() else { return nil }
+        let latSpan = min(max((maxLat - minLat) * 1.6, 0.6), 110)
+        let lonSpan = min(max((maxLon - minLon) * 1.5, latSpan * size.width / size.height), 340)
+        let centerLat = max(-85, min(85, (minLat + maxLat) / 2 - latSpan * 0.18))
+        let centerLon = max(-180, min(180, (minLon + maxLon) / 2))
+        let center = CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon)
 
         let options = MKMapSnapshotter.Options()
         options.region = MKCoordinateRegion(
             center: center,
-            span: MKCoordinateSpan(latitudeDelta: min(latSpan * 1.5, 170), longitudeDelta: min(lonSpan, 360))
+            span: MKCoordinateSpan(latitudeDelta: min(latSpan * 1.5, 165), longitudeDelta: lonSpan)
         )
         options.size = size
         options.traitCollection = UITraitCollection(userInterfaceStyle: .dark)
@@ -712,7 +729,7 @@ enum YearCoverRenderer {
         }
         guard let snapshot = try? await MKMapSnapshotter(options: options).start() else { return nil }
 
-        let maxDays = Double(cities.map(\.days).max() ?? 1)
+        let maxDays = Double(validCities.map(\.days).max() ?? 1)
         return UIGraphicsImageRenderer(size: size).image { renderer in
             snapshot.image.draw(at: .zero)
             let context = renderer.cgContext

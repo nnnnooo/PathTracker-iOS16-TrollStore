@@ -253,13 +253,36 @@ private struct ZoomablePhotoPage: View {
     private final class OnceResumeBox: @unchecked Sendable {
         private let lock = NSLock()
         private var resumed = false
-        var requestID: PHImageRequestID = PHInvalidImageRequestID
+        private var cancelled = false
+        private var requestID: PHImageRequestID = PHInvalidImageRequestID
 
         func claim() -> Bool {
             lock.lock(); defer { lock.unlock() }
             if resumed { return false }
             resumed = true
             return true
+        }
+
+        func setRequestID(_ id: PHImageRequestID) {
+            let shouldCancel: Bool
+            lock.lock()
+            requestID = id
+            shouldCancel = cancelled && id != PHInvalidImageRequestID
+            lock.unlock()
+            if shouldCancel {
+                PHImageManager.default().cancelImageRequest(id)
+            }
+        }
+
+        func cancelRequest() {
+            let id: PHImageRequestID
+            lock.lock()
+            cancelled = true
+            id = requestID
+            lock.unlock()
+            if id != PHInvalidImageRequestID {
+                PHImageManager.default().cancelImageRequest(id)
+            }
         }
     }
 
@@ -276,7 +299,7 @@ private struct ZoomablePhotoPage: View {
                 let maxSide = min(2400, max(UIScreen.main.bounds.width, UIScreen.main.bounds.height) * UIScreen.main.scale)
                 let target = CGSize(width: maxSide, height: maxSide)
                 // [第二轮修复] 兼顾取消与报错分支，确保任何情况下 Continuation 必定释放且支持滑动取消底层 PHImageRequest
-                box.requestID = PHImageManager.default().requestImage(for: asset, targetSize: target, contentMode: .aspectFit, options: req) { img, info in
+                let id = PHImageManager.default().requestImage(for: asset, targetSize: target, contentMode: .aspectFit, options: req) { img, info in
                     let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
                     let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
                     let hasError = info?[PHImageErrorKey] != nil
@@ -284,11 +307,10 @@ private struct ZoomablePhotoPage: View {
                         cont.resume(returning: img)
                     }
                 }
+                box.setRequestID(id)
             }
         } onCancel: {
-            if box.requestID != PHInvalidImageRequestID {
-                PHImageManager.default().cancelImageRequest(box.requestID)
-            }
+            box.cancelRequest()
         }
     }
 }

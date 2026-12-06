@@ -748,32 +748,37 @@ struct WorldFootprintMapView: UIViewRepresentable {
     }
 
     nonisolated private static func computeRegion(for coords: [CLLocationCoordinate2D]) -> MKCoordinateRegion? {
-        guard !coords.isEmpty else { return nil }
-        let lats = coords.map(\.latitude).sorted()
-        let lons = coords.map(\.longitude).sorted()
+        let valid = coords.filter { CLLocationCoordinate2DIsValid($0) && $0.latitude.isFinite && $0.longitude.isFinite }
+        guard !valid.isEmpty else { return nil }
+        let lats = valid.map(\.latitude).sorted()
+        let lons = valid.map(\.longitude).sorted()
         guard let firstLat = lats.first, let lastLat = lats.last,
               let firstLon = lons.first, let lastLon = lons.last else { return nil }
         let rawLonSpan = lastLon - firstLon
         if rawLonSpan > 150 {
             let medLat = lats[lats.count / 2]
             let medLon = lons[lons.count / 2]
-            let localCoords = coords.filter { abs($0.longitude - medLon) < 60 }
+            let localCoords = valid.filter { abs($0.longitude - medLon) < 60 }
             let localLats = localCoords.map(\.latitude)
             let localLons = localCoords.map(\.longitude)
             let minLat = localLats.min() ?? medLat - 15
             let maxLat = localLats.max() ?? medLat + 15
             let minLon = localLons.min() ?? medLon - 20
             let maxLon = localLons.max() ?? medLon + 20
+            let centerLat = max(-85, min(85, (minLat + maxLat) / 2))
+            let centerLon = max(-180, min(180, (minLon + maxLon) / 2))
             return MKCoordinateRegion(
-                center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2),
+                center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
                 span: MKCoordinateSpan(
                     latitudeDelta: min(75, max(24, (maxLat - minLat) * 1.4)),
                     longitudeDelta: min(95, max(30, (maxLon - minLon) * 1.4))
                 )
             )
         } else {
+            let centerLat = max(-85, min(85, (firstLat + lastLat) / 2))
+            let centerLon = max(-180, min(180, (firstLon + lastLon) / 2))
             return MKCoordinateRegion(
-                center: CLLocationCoordinate2D(latitude: (firstLat + lastLat) / 2, longitude: (firstLon + lastLon) / 2),
+                center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
                 span: MKCoordinateSpan(
                     latitudeDelta: min(120, max(12, (lastLat - firstLat) * 1.4)),
                     longitudeDelta: min(175, max(16, rawLonSpan * 1.4))

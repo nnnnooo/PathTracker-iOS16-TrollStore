@@ -920,29 +920,37 @@ private struct OriginalTripCardView: View {
     }
 
     private static func region(around coordinates: [CLLocationCoordinate2D]) -> MKCoordinateRegion? {
-        guard !coordinates.isEmpty else { return nil }
-        let lats = coordinates.map(\.latitude)
+        let valid = coordinates.filter { CLLocationCoordinate2DIsValid($0) && $0.latitude.isFinite && $0.longitude.isFinite }
+        guard !valid.isEmpty else { return nil }
+        let lats = valid.map(\.latitude)
         guard let minLat = lats.min(), let maxLat = lats.max() else { return nil }
-        let lons = coordinates.map(\.longitude).sorted()
+        let lons = valid.map(\.longitude).sorted()
         var widest = lons[0] + 360 - lons[lons.count - 1]
         var west = lons[0]
         for (a, b) in zip(lons, lons.dropFirst()) where b - a > widest {
             widest = b - a
             west = b
         }
-        let covered = 360 - widest
-        let lonSpan = max(covered * (covered > 60 ? 1.6 : 2.0), 0.35)
-        let latSpan = max((maxLat - minLat) * 2.4, lonSpan * 0.45)
+        let covered = max(0, 360 - widest)
+        let lonSpan = min(max(covered * (covered > 60 ? 1.6 : 2.0), 0.35), 300)
+        let latSpan = min(max((maxLat - minLat) * 2.4, lonSpan * 0.45), 120)
         var centerLon = west + covered / 2 - lonSpan * 0.1
-        if centerLon > 180 { centerLon -= 360 }
+        while centerLon > 180 { centerLon -= 360 }
+        while centerLon < -180 { centerLon += 360 }
+        let centerLat = max(-85, min(85, (minLat + maxLat) / 2 + latSpan * 0.06))
         return MKCoordinateRegion(
-            center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2 + latSpan * 0.06, longitude: centerLon),
-            span: MKCoordinateSpan(latitudeDelta: min(latSpan, 120), longitudeDelta: min(lonSpan, 300))
+            center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
+            span: MKCoordinateSpan(latitudeDelta: latSpan, longitudeDelta: lonSpan)
         )
     }
 
     @MainActor
     private static func renderMap(region: MKCoordinateRegion, size: CGSize, cities: [TripsView.TripCityPin], dark: Bool) async -> TripCardMapResult? {
+        guard size.width > 0, size.height > 0, size.width.isFinite, size.height.isFinite,
+              CLLocationCoordinate2DIsValid(region.center),
+              region.center.latitude.isFinite, region.center.longitude.isFinite,
+              region.span.latitudeDelta.isFinite, region.span.longitudeDelta.isFinite,
+              region.span.latitudeDelta > 0, region.span.longitudeDelta > 0 else { return nil }
         let options = MKMapSnapshotter.Options()
         options.region = region
         options.size = size
@@ -1474,11 +1482,16 @@ private struct TripSnapshotMapView: View {
     }
 
     private func renderSnapshot(size: CGSize) async -> UIImage? {
-        let allCoords = coordinates + routePoints
+        guard size.width > 0, size.height > 0, size.width.isFinite, size.height.isFinite else { return nil }
+        let allCoords = (coordinates + routePoints).filter {
+            CLLocationCoordinate2DIsValid($0) && $0.latitude.isFinite && $0.longitude.isFinite
+        }
         guard !allCoords.isEmpty else { return nil }
         let lats = allCoords.map(\.latitude), lons = allCoords.map(\.longitude)
         guard let minLat = lats.min(), let maxLat = lats.max(),
               let minLon = lons.min(), let maxLon = lons.max() else { return nil }
+        let centerLat = max(-85, min(85, (minLat + maxLat) / 2))
+        let centerLon = max(-180, min(180, (minLon + maxLon) / 2))
 
         let options = MKMapSnapshotter.Options()
         options.size = size
@@ -1487,7 +1500,7 @@ private struct TripSnapshotMapView: View {
         options.pointOfInterestFilter = .excludingAll
         options.traitCollection = UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
         options.region = MKCoordinateRegion(
-            center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2),
+            center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
             span: MKCoordinateSpan(
                 latitudeDelta: min(max((maxLat - minLat) * 2.1, dark ? 2.4 : 0.35), 110),
                 longitudeDelta: min(max((maxLon - minLon) * 2.1, dark ? 3.0 : 0.35), 160)
@@ -3895,13 +3908,18 @@ private struct TripPostcardSheet: View {
     }
 
     private func renderRouteBackdrop(size: CGSize) async -> UIImage? {
+        guard size.width > 0, size.height > 0, size.width.isFinite, size.height.isFinite else { return nil }
         let coords = stays.prefix(20).map { $0.coordinate.onMap }
         let routePts = chunks.filter { $0.mode != .flying }.prefix(6).flatMap { $0.points.simplified(tolerance: 40).map { $0.coordinate.onMap } }
-        let all = coords + routePts
+        let all = (coords + routePts).filter {
+            CLLocationCoordinate2DIsValid($0) && $0.latitude.isFinite && $0.longitude.isFinite
+        }
         guard !all.isEmpty else { return nil }
         let lats = all.map(\.latitude), lons = all.map(\.longitude)
         guard let minLat = lats.min(), let maxLat = lats.max(),
               let minLon = lons.min(), let maxLon = lons.max() else { return nil }
+        let centerLat = max(-85, min(85, (minLat + maxLat) / 2))
+        let centerLon = max(-180, min(180, (minLon + maxLon) / 2))
 
         let options = MKMapSnapshotter.Options()
         options.size = size
@@ -3910,7 +3928,7 @@ private struct TripPostcardSheet: View {
         options.pointOfInterestFilter = .excludingAll
         options.traitCollection = UITraitCollection(userInterfaceStyle: .light)
         options.region = MKCoordinateRegion(
-            center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2),
+            center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
             span: MKCoordinateSpan(
                 latitudeDelta: min(max((maxLat - minLat) * 2.0, 0.25), 110),
                 longitudeDelta: min(max((maxLon - minLon) * 2.0, 0.25), 160)
