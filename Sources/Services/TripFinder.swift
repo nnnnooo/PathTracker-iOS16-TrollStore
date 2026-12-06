@@ -23,6 +23,12 @@ enum TripFinder {
         guard let home = estimateHomeCoordinate(from: stays) else { return [] }
 
         let homeLoc = CLLocation(latitude: home.latitude, longitude: home.longitude)
+        let cal = Calendar.current
+        let homeDays = Set(
+            stays
+                .filter { $0.location.distance(from: homeLoc) < 80_000 }
+                .map { cal.startOfDay(for: $0.arrival) }
+        )
         let awayStays = stays
             .filter { $0.location.distance(from: homeLoc) >= 80_000 }
             .sorted { $0.arrival < $1.arrival }
@@ -37,8 +43,15 @@ enum TripFinder {
             let prevEnd = prev.departure ?? prev.arrival
             let gap = stay.arrival.timeIntervalSince(prevEnd)
             let dist = stay.location.distance(from: prev.location)
-            // Break if gap > 36 hours or single-day jump > 5000 km
-            if gap <= 36 * 3600 && dist < 5_000_000 {
+            let prevDay = cal.startOfDay(for: prevEnd)
+            let stayDay = cal.startOfDay(for: stay.arrival)
+            let dayGap = max(0, cal.dateComponents([.day], from: prevDay, to: stayDay).day ?? 0)
+            let wentHome = dayGap > 1 && (1..<dayGap).contains { offset in
+                cal.date(byAdding: .day, value: offset, to: prevDay).map(homeDays.contains) ?? false
+            }
+            // 同城或周边 100 km 内隔几天未拍照（最多 5 天）且中间未回家，视为同一段旅程
+            let quietStay = dayGap <= 5 && dist < 100_000
+            if !wentHome && dist < 5_000_000 && (gap <= 36 * 3600 || quietStay) {
                 current.append(stay)
             } else {
                 groups.append(current)
@@ -46,8 +59,6 @@ enum TripFinder {
             }
         }
         groups.append(current)
-
-        let cal = Calendar.current
         var results: [DiscoveredTrip] = []
 
         for group in groups {

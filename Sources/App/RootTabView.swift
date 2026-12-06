@@ -24,6 +24,7 @@ final class RootModalRouter: ObservableObject {
     }
 
     @Published var presented: PresentedModal?
+    @Published var wantsYearReport = false
     var pendingModalAfterDismiss: ModalKind?
 
     func presentSettings() {
@@ -157,8 +158,15 @@ struct RootTabView: View {
 
     private func handleDeepLink(_ url: URL) {
         let scheme = url.scheme?.lowercased() ?? ""
-        guard (scheme == "waytrace16" || scheme == "waytrace16test"),
-              url.host?.lowercased() == "stay",
+        let host = url.host?.lowercased() ?? ""
+        guard scheme == "waytrace16" || scheme == "waytrace16test" || scheme == "waytrace" else { return }
+        if host == "year" {
+            modalRouter.presented = nil
+            selectedTab = .stats
+            modalRouter.wantsYearReport = true
+            return
+        }
+        guard host == "stay",
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let idString = components.queryItems?.first(where: { $0.name == "id" })?.value,
               let stayID = UUID(uuidString: idString),
