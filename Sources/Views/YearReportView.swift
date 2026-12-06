@@ -448,10 +448,13 @@ struct YearReportView: View {
                 AnyView(YearPhotosPage(assets: story.libraryPhotos, total: story.libraryCount, isActive: $0))
             })
         }
-        pages.append(StoryPageItem { _ in
-            AnyView(YearSharePage(data: story, stampCount: yearStamps.count) {
-                sharePoster(story)
-            })
+        pages.append(StoryPageItem { isActive in
+            AnyView(YearSharePage(
+                data: story,
+                yearStamps: yearStamps,
+                privacyNote: store.privacyZones.isEmpty ? nil : "隐私区域内的轨迹和地点已隐藏",
+                isActive: isActive
+            ))
         })
         return pages
     }
@@ -1801,12 +1804,20 @@ private struct YearPolaroidTile: View {
     }
 }
 
-// MARK: - Page 8: Share Poster (Screenshot 9)
+// MARK: - Page 8: Multi-Card Share Picker (Poster / Passport / Routes / Places)
 
 private struct YearSharePage: View {
     let data: YearReportView.StoryData
-    let stampCount: Int
-    let onShare: () -> Void
+    let yearStamps: [PassportStamp]
+    var privacyNote: String? = nil
+    let isActive: Bool
+
+    @State private var cards: [ShareImage] = []
+    @State private var renderedKey: String = ""
+
+    private var renderSignature: String {
+        "\(data.report.year)|\(data.cover != nil)|\(data.placesMap != nil)|\(data.dayMap != nil)|\(yearStamps.count)"
+    }
 
     var body: some View {
         ZStack {
@@ -1821,28 +1832,300 @@ private struct YearSharePage: View {
                     .ignoresSafeArea()
             }
 
-            VStack(spacing: 22) {
-                Spacer(minLength: 80)
+            VStack(spacing: 12) {
+                Spacer(minLength: 74)
 
-                YearPoster(data: data, stampCount: stampCount)
-                    .frame(width: 390, height: 640)
-                    .clipShape(RoundedRectangle(cornerRadius: 38, style: .continuous))
-                    .scaleEffect(300.0 / 390.0)
-                    .frame(width: 300, height: 492)
-                    .shadow(color: .black.opacity(0.4), radius: 30, y: 14)
-
-                Button(action: onShare) {
-                    Label("分享年度足迹", systemImage: "square.and.arrow.up")
-                        .font(.headline)
-                        .foregroundColor(.black)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 52)
-                        .background(Color.white, in: Capsule())
+                if !cards.isEmpty {
+                    ShareCardsPicker(cards: cards, height: 470, note: privacyNote)
+                } else {
+                    VStack(spacing: 12) {
+                        ProgressView().tint(.white)
+                        Text("正在生成年度分享卡片…")
+                            .font(.subheadline)
+                            .foregroundColor(.white.opacity(0.65))
+                    }
+                    .frame(height: 470)
                 }
-                .padding(.horizontal, 40)
 
-                Spacer(minLength: 40)
+                Spacer(minLength: 24)
             }
+        }
+        .onAppear {
+            renderAllCardsIfNeeded()
+        }
+        .onChange(of: renderSignature) { _ in
+            renderAllCardsIfNeeded()
+        }
+        .onChange(of: isActive) { active in
+            if active { renderAllCardsIfNeeded() }
+        }
+    }
+
+    @MainActor
+    private func renderAllCardsIfNeeded() {
+        let sig = renderSignature
+        guard renderedKey != sig || cards.isEmpty else { return }
+        renderedKey = sig
+
+        var result: [ShareImage] = []
+
+        if let posterImg = renderView(YearPoster(data: data, stampCount: yearStamps.count), size: CGSize(width: 390, height: 640)) {
+            result.append(ShareImage(id: "poster", title: "年度海报", image: posterImg))
+        }
+
+        if !yearStamps.isEmpty,
+           let passportImg = renderView(YearPassportShareCard(year: data.report.year, stamps: yearStamps), size: CGSize(width: 390, height: 640)) {
+            result.append(ShareImage(id: "passport", title: "今年护照", image: passportImg))
+        }
+
+        if data.cover != nil || data.dayMap != nil,
+           let routesImg = renderView(YearRoutesShareCard(data: data), size: CGSize(width: 390, height: 640)) {
+            result.append(ShareImage(id: "routes", title: "走过的路", image: routesImg))
+        }
+
+        if data.placesMap != nil || !data.report.countries.isEmpty,
+           let placesImg = renderView(YearPlacesShareCard(data: data), size: CGSize(width: 390, height: 640)) {
+            result.append(ShareImage(id: "places", title: "去过的地点", image: placesImg))
+        }
+
+        cards = result
+    }
+
+    @MainActor
+    private func renderView<V: View>(_ view: V, size: CGSize) -> UIImage? {
+        let renderer = ImageRenderer(content: view.frame(width: size.width, height: size.height))
+        renderer.scale = 3
+        return renderer.uiImage
+    }
+}
+
+private struct YearPassportShareCard: View {
+    let year: Int
+    let stamps: [PassportStamp]
+
+    private static let slots: [CGPoint] = [
+        CGPoint(x: 0.22, y: 0.20), CGPoint(x: 0.54, y: 0.17), CGPoint(x: 0.80, y: 0.26),
+        CGPoint(x: 0.26, y: 0.48), CGPoint(x: 0.58, y: 0.48), CGPoint(x: 0.82, y: 0.60),
+        CGPoint(x: 0.22, y: 0.78), CGPoint(x: 0.52, y: 0.80), CGPoint(x: 0.78, y: 0.85)
+    ]
+
+    private var summaryText: String {
+        let counts: [(PassportStamp.Kind, String)] = [
+            (.entry, "入境章"),
+            (.province, "省份印"),
+            (.city, "城市章")
+        ]
+        var parts = counts.compactMap { kind, name -> String? in
+            let n = stamps.filter { $0.kind == kind }.count
+            return n > 0 ? "\(n) \(name)" : nil
+        }
+        let keepsakes = stamps.filter { $0.kind == .special || $0.kind == .set }.count
+        if keepsakes > 0 { parts.append("\(keepsakes) 纪念章") }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        let shown = Array(stamps.prefix(Self.slots.count))
+        ZStack {
+            LinearGradient(
+                colors: [Color(red: 0.26, green: 0.06, blue: 0.09), Color(red: 0.08, green: 0.02, blue: 0.03)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("\(String(year)) · 今年的护照")
+                        .font(.footnote.weight(.bold))
+                        .tracking(1.6)
+                        .foregroundColor(Color(red: 0.95, green: 0.8, blue: 0.5))
+                    Spacer()
+                    Text("漫迹")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundColor(.white.opacity(0.85))
+                }
+
+                GeometryReader { _ in
+                    let width: CGFloat = 330
+                    let height: CGFloat = 380
+                    ZStack {
+                        StampPaperView(style: .passport)
+                        ForEach(Array(shown.enumerated()), id: \.element.id) { index, stamp in
+                            StampArtView(stamp: stamp)
+                                .frame(width: width * 0.34, height: width * 0.34)
+                                .rotationEffect(.degrees(stamp.tilt))
+                                .position(x: Self.slots[index].x * width, y: Self.slots[index].y * height)
+                        }
+                    }
+                    .frame(width: width, height: height)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .shadow(color: .black.opacity(0.45), radius: 18, y: 10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .frame(height: 392)
+
+                Spacer(minLength: 0)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("\(stamps.count)")
+                            .font(.system(size: 52, weight: .black, design: .rounded))
+                        Text("枚印章")
+                            .font(.title3.weight(.bold))
+                            .opacity(0.85)
+                    }
+                    if !summaryText.isEmpty {
+                        Text(summaryText)
+                            .font(.subheadline.weight(.semibold))
+                            .opacity(0.82)
+                    }
+                }
+                .foregroundColor(.white)
+            }
+            .padding(26)
+        }
+    }
+}
+
+private struct YearRoutesShareCard: View {
+    let data: YearReportView.StoryData
+
+    private func formatKm(_ meters: Double) -> String {
+        let km = meters / 1000.0
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        f.maximumFractionDigits = km >= 10 ? 0 : 1
+        return (f.string(from: NSNumber(value: km)) ?? "\(Int(km))") + " km"
+    }
+
+    var body: some View {
+        let r = data.report
+        ZStack(alignment: .topLeading) {
+            if let img = data.cover ?? data.dayMap?.image {
+                Color.clear.overlay { Image(uiImage: img).resizable().scaledToFill() }.clipped()
+                LinearGradient(
+                    stops: [
+                        .init(color: .black.opacity(0.55), location: 0),
+                        .init(color: .clear, location: 0.32),
+                        .init(color: .black.opacity(0.86), location: 0.78)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            } else {
+                StoryNightGradient()
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("\(String(r.year)) · 走过的路")
+                        .font(.footnote.weight(.bold))
+                        .tracking(1.6)
+                        .foregroundColor(Color(red: 0.55, green: 0.85, blue: 1.0))
+                    Spacer()
+                    Text("漫迹")
+                        .font(.subheadline.weight(.bold))
+                        .opacity(0.85)
+                }
+
+                Spacer()
+
+                Text(formatKm(r.groundDistance))
+                    .font(.system(size: 52, weight: .black, design: .rounded))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                Text("地面路程相当于绕赤道 \(String(format: "%.1f%%", r.shareOfEquator * 100.0))")
+                    .font(.subheadline.weight(.semibold))
+                    .opacity(0.85)
+                if r.flightDistance > 0 {
+                    Label("另外飞行 \(formatKm(r.flightDistance))", systemImage: "airplane")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.16), in: Capsule())
+                        .padding(.top, 4)
+                }
+            }
+            .foregroundColor(.white)
+            .padding(26)
+        }
+    }
+}
+
+private struct YearPlacesShareCard: View {
+    let data: YearReportView.StoryData
+
+    var body: some View {
+        let r = data.report
+        ZStack(alignment: .topLeading) {
+            if let img = data.placesMap?.image ?? data.cover {
+                Color.clear.overlay { Image(uiImage: img).resizable().scaledToFill() }.clipped()
+                LinearGradient(
+                    stops: [
+                        .init(color: .black.opacity(0.52), location: 0),
+                        .init(color: .clear, location: 0.30),
+                        .init(color: .black.opacity(0.88), location: 0.74)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            } else {
+                StoryNightGradient()
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("\(String(r.year)) · 去过的地点")
+                        .font(.footnote.weight(.bold))
+                        .tracking(1.6)
+                        .foregroundColor(Color(red: 1, green: 0.72, blue: 0.45))
+                    Spacer()
+                    Text("漫迹")
+                        .font(.subheadline.weight(.bold))
+                        .opacity(0.85)
+                }
+
+                Spacer()
+
+                HStack(spacing: 18) {
+                    placeStat("\(r.countries.count)", "国家和地区")
+                    placeStat("\(r.cities.count)", "座城市")
+                    if !r.provinces.isEmpty {
+                        placeStat("\(r.provinces.count)", "个省份")
+                    }
+                }
+
+                if !r.newCities.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("今年第一次去")
+                            .font(.caption.weight(.semibold))
+                            .opacity(0.72)
+                        Text(r.newCities.prefix(10).joined(separator: " · "))
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(2)
+                    }
+                }
+
+                if !r.countries.isEmpty {
+                    Text(r.countries.prefix(12).map { CountryText.flag(for: $0) }.joined(separator: " "))
+                        .font(.title2)
+                        .padding(.top, 2)
+                }
+            }
+            .foregroundColor(.white)
+            .padding(26)
+        }
+    }
+
+    private func placeStat(_ value: String, _ label: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value)
+                .font(.system(size: 38, weight: .black, design: .rounded))
+                .monospacedDigit()
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .opacity(0.78)
         }
     }
 }

@@ -6,6 +6,7 @@ import UIKit
 struct StatsView: View {
     @Binding var showingSettings: Bool
     @EnvironmentObject private var store: DataStore
+    @ObservedObject private var modalRouter = RootModalRouter.shared
 
     enum Period: String, CaseIterable, Identifiable {
         case week = "周"
@@ -232,6 +233,21 @@ struct StatsView: View {
                     YearReportView()
                 }
             }
+            .onAppear {
+                consumeYearReportDeepLinkIfNeeded()
+            }
+            .onChange(of: modalRouter.wantsYearReport) { wants in
+                if wants { consumeYearReportDeepLinkIfNeeded() }
+            }
+        }
+    }
+
+    private func consumeYearReportDeepLinkIfNeeded() {
+        guard modalRouter.wantsYearReport else { return }
+        modalRouter.wantsYearReport = false
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            activeFullScreen = .yearReport
         }
     }
 
