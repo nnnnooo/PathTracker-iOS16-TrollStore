@@ -730,6 +730,12 @@ struct SettingsView: View {
                 SettingsRowLabel(title: "从备份文件恢复数据库", symbol: "arrow.triangle.2.circlepath", color: .teal, titleColor: .accentColor)
             }
 
+            NavigationLink {
+                AutoBackupRestoreView()
+            } label: {
+                SettingsRowLabel(title: "从自动快照恢复", symbol: "clock.arrow.circlepath", color: .mint)
+            }
+
             Button {
                 Haptics.selection()
                 activeSheet = .gpxExport
@@ -1826,12 +1832,186 @@ private struct NativeDocumentPicker: UIViewControllerRepresentable {
 
 // MARK: - Location & Battery Diagnostics Panel
 
+// MARK: - Auto Local Snapshot Emergency Restore View
+
+private struct AutoBackupRestoreView: View {
+    @EnvironmentObject private var store: DataStore
+    @EnvironmentObject private var engine: LocationEngine
+    @EnvironmentObject private var tagger: PlaceTagger
+
+    @State private var snapshots: [DataStore.AutoBackupSnapshot] = []
+    @State private var pendingRestore: DataStore.AutoBackupSnapshot?
+    @State private var isRestoring = false
+    @State private var restoreProgress: Double = 0
+    @State private var restoreDetail: String = ""
+    @State private var alertMessage: String?
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
+    var body: some View {
+        List {
+            if snapshots.isEmpty {
+                Section {
+                    VStack(spacing: 10) {
+                        Image(systemName: "externaldrive.badge.timemachine")
+                            .font(.system(size: 36))
+                            .foregroundColor(.secondary)
+                        Text("暂无本地自动快照")
+                            .font(.headline)
+                        Text("在每日首次启动、恢复/合并备份、整理轨迹、批量删除或清空数据前，漫迹16 会自动在本地保存一份快照（滚动保留最近 5 份）。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 20)
+                }
+            } else {
+                Section {
+                    ForEach(snapshots) { item in
+                        Button {
+                            Haptics.selection()
+                            pendingRestore = item
+                        } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text(item.reasonTitle)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(.primary)
+                                    Spacer()
+                                    Text(ByteCountFormatter.string(fromByteCount: item.fileSize, countStyle: .file))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundColor(.secondary)
+                                }
+                                Text(Self.timeFormatter.string(from: item.createdAt))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundColor(.secondary)
+                                Text("\(item.chunkCount) 段轨迹 · \(item.stayCount) 条到访 · \(item.tripCount) 段旅程")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundColor(Color(.tertiaryLabel))
+                            }
+                            .padding(.vertical, 3)
+                        }
+                        .buttonStyle(.plain)
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) {
+                                store.deleteAutoBackup(item)
+                                reloadSnapshots()
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                        }
+                    }
+                } header: {
+                    Text("最近自动快照（\(snapshots.count)/\(DataStore.maxAutoBackupCount)）")
+                } footer: {
+                    Text("点击任意快照即可应急回滚到当时的数据库状态；回滚前会先校验 SQLite 完整性并自动保留当前快照，确保可逆。")
+                }
+            }
+
+            Section {
+                Button {
+                    Haptics.selection()
+                    if store.createAutoBackup(reason: .manual, skipIfEmpty: false) != nil {
+                        Haptics.success()
+                        reloadSnapshots()
+                    } else {
+                        Haptics.warning()
+                        alertMessage = "创建本地快照失败，请检查设备剩余存储空间。"
+                    }
+                } label: {
+                    Label("立即创建一份本地快照", systemImage: "plus.circle.fill")
+                }
+                .disabled(isRestoring)
+            }
+        }
+        .navigationTitle("从自动快照恢复")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { reloadSnapshots() }
+        .confirmationDialog(
+            "恢复此本地快照？",
+            isPresented: Binding(get: { pendingRestore != nil }, set: { if !$0 { pendingRestore = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingRestore
+        ) { snap in
+            Button("确认回滚到此快照", role: .destructive) {
+                pendingRestore = nil
+                Task { @MainActor in
+                    await performRestore(snap)
+                }
+            }
+            Button("取消", role: .cancel) { pendingRestore = nil }
+        } message: { snap in
+            Text("将当前数据库原子替换为 \(Self.timeFormatter.string(from: snap.createdAt)) 的快照（\(snap.reasonTitle)，\(snap.chunkCount) 段轨迹 / \(snap.stayCount) 条到访）。替换前会先为当前状态留存一份快照。")
+        }
+        .overlay {
+            if isRestoring {
+                ZStack {
+                    Color.black.opacity(0.32).ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .controlSize(.large)
+                        Text("正在从快照恢复")
+                            .font(.headline)
+                        ProgressView(value: restoreProgress, total: 1.0)
+                        if !restoreDetail.isEmpty {
+                            Text(restoreDetail)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(22)
+                    .frame(maxWidth: 270)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                }
+            }
+        }
+        .alert("提示", isPresented: Binding(get: { alertMessage != nil }, set: { if !$0 { alertMessage = nil } })) {
+            Button("好的", role: .cancel) {}
+        } message: {
+            Text(alertMessage ?? "")
+        }
+    }
+
+    private func reloadSnapshots() {
+        snapshots = store.listAutoBackups()
+    }
+
+    private func performRestore(_ snap: DataStore.AutoBackupSnapshot) async {
+        guard !isRestoring else { return }
+        isRestoring = true
+        restoreProgress = 0.1
+        restoreDetail = "正在校验快照完整性…"
+        let res = await store.restoreBackupAsync(from: snap.url) { prog, msg in
+            restoreProgress = prog
+            restoreDetail = msg
+        }
+        isRestoring = false
+        reloadSnapshots()
+        if res.success {
+            engine.reloadAfterRestore()
+            tagger.enqueue()
+            Haptics.success()
+            alertMessage = "已回滚到该快照：共载入 \(store.chunks.count) 段轨迹、\(store.stays.count) 个地点、\(store.trips.count) 段旅程。"
+        } else {
+            Haptics.warning()
+            alertMessage = res.errorMessage ?? "快照恢复失败，原本地数据完好无损。"
+        }
+    }
+}
+
 struct LocationDiagnosticsView: View {
     @EnvironmentObject private var engine: LocationEngine
     @EnvironmentObject private var tagger: PlaceTagger
+    @ObservedObject private var blackbox = CrashBlackbox.shared
     @State private var snapshot: LocationDiagnostics = LocationDiagnostics.empty()
     @State private var showResetConfirm = false
     @State private var copiedLogs = false
+    @State private var copiedCrashLog = false
 
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -1847,6 +2027,9 @@ struct LocationDiagnosticsView: View {
 
     var body: some View {
         Form {
+            if blackbox.hasUnacknowledgedCrash {
+                crashBannerSection
+            }
             liveStatusSection
             #if DEBUG
             debugSimulatorSection
@@ -1887,6 +2070,64 @@ struct LocationDiagnosticsView: View {
             Button("取消", role: .cancel) {}
         }
         .onAppear { refresh() }
+    }
+
+    private var crashBannerSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.octagon.fill")
+                        .font(.title3)
+                        .foregroundColor(.red)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("检测到上次运行发生异常崩溃")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundColor(.red)
+                        if let ts = blackbox.latestCrashTimestamp {
+                            Text("记录时间：\(Self.fullDateFormatter.string(from: ts))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    Spacer()
+                }
+                if let headline = blackbox.latestCrashHeadline {
+                    Text(headline)
+                        .font(.caption.monospaced())
+                        .foregroundColor(.primary.opacity(0.85))
+                        .lineLimit(3)
+                }
+                HStack(spacing: 10) {
+                    Button {
+                        if let report = blackbox.latestCrashReport() {
+                            UIPasteboard.general.string = report
+                            Haptics.success()
+                            copiedCrashLog = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                copiedCrashLog = false
+                            }
+                        }
+                    } label: {
+                        Label(copiedCrashLog ? "已复制崩溃日志" : "复制崩溃现场日志", systemImage: copiedCrashLog ? "checkmark" : "doc.on.doc")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(copiedCrashLog ? .green : .red)
+                    .controlSize(.small)
+
+                    Button("知道了") {
+                        Haptics.selection()
+                        blackbox.acknowledgeCrash()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            .padding(.vertical, 4)
+        } header: {
+            Text("黑匣子告警")
+        }
     }
 
     private var liveStatusSection: some View {
@@ -2166,6 +2407,8 @@ struct LocationDiagnosticsView: View {
                 lines.append("[\(ts)] [\(pct)] [\(event.kind)] \(event.detail)")
             }
         }
+        lines.append("")
+        lines.append(CrashBlackbox.shared.diagnosticSummarySection())
         UIPasteboard.general.string = lines.joined(separator: "\n")
         Haptics.success()
         withAnimation(.easeInOut(duration: 0.2)) { copiedLogs = true }
