@@ -307,7 +307,7 @@ struct ChinaLightUpSection: View {
             ) { tapped in
                 handleRegionTap(tapped)
             }
-            .ignoresSafeArea(edges: (hideChrome || embeddedInUnifiedMap) ? .all : [])
+            .ignoresSafeArea(edges: (hideChrome || isLandscapeFullScreen) ? .all : (embeddedInUnifiedMap ? .top : []))
 
             if isLoadingLevel {
                 ProgressView("加载\(level.fullTitle)…")
