@@ -27,6 +27,12 @@ enum RondImporter {
         var visitUserAdded: Bool
     }
 
+    struct ImportOptions: Sendable, Equatable {
+        var dateRange: ClosedRange<Date>? = nil
+        var importStays: Bool = true
+        var importTrips: Bool = true
+    }
+
     struct Preview: Identifiable, Sendable {
         let id = UUID()
         let fileName: String
@@ -40,6 +46,44 @@ enum RondImporter {
 
         var totalSkipped: Int { skippedByUUID + skippedByOverlap }
         var hasAnythingToImport: Bool { !newStays.isEmpty || !newTrips.isEmpty }
+
+        var earliestDate: Date? {
+            let stayMin = newStays.map(\.stay.arrival).min()
+            let tripMin = newTrips.map(\.startDate).min()
+            switch (stayMin, tripMin) {
+            case (let a?, let b?): return min(a, b)
+            case (let a?, nil): return a
+            case (nil, let b?): return b
+            case (nil, nil): return nil
+            }
+        }
+
+        var latestDate: Date? {
+            let stayMax = newStays.map { $0.stay.departure ?? $0.stay.arrival }.max()
+            let tripMax = newTrips.map { $0.endDate ?? $0.startDate }.max()
+            switch (stayMax, tripMax) {
+            case (let a?, let b?): return max(a, b)
+            case (let a?, nil): return a
+            case (nil, let b?): return b
+            case (nil, nil): return nil
+            }
+        }
+
+        func filteredStays(in dateRange: ClosedRange<Date>?) -> [ParsedStayItem] {
+            guard let range = dateRange else { return newStays }
+            return newStays.filter { item in
+                let dep = item.stay.departure ?? item.stay.arrival
+                return dep >= range.lowerBound && item.stay.arrival <= range.upperBound
+            }
+        }
+
+        func filteredTrips(in dateRange: ClosedRange<Date>?) -> [Trip] {
+            guard let range = dateRange else { return newTrips }
+            return newTrips.filter { trip in
+                let end = trip.endDate ?? trip.startDate
+                return end >= range.lowerBound && trip.startDate <= range.upperBound
+            }
+        }
     }
 
     struct ImportResult: Sendable {
@@ -357,18 +401,23 @@ enum RondImporter {
     static func commitImport(
         preview: Preview,
         mappings: [String: CategoryTarget],
+        options: ImportOptions = ImportOptions(),
         into store: DataStore,
         onProgress: @escaping @MainActor (Double, String) -> Void
     ) async -> ImportResult {
         onProgress(0.05, "正在处理地点类型映射…")
         await Task.yield()
 
+        let selectedStays = options.importStays ? preview.filteredStays(in: options.dateRange) : []
+        let selectedTrips = options.importTrips ? preview.filteredTrips(in: options.dateRange) : []
+        let activeCategories = Set(selectedStays.compactMap { $0.rawRondCategory?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty })
+
         let prefs = PlaceCategoryPreferences.shared
         var resolvedCategoryMap: [String: (raw: String?, isLandmark: Bool)] = [:]
         var createdCount = 0
         let palette = PlaceCategoryColor.selectableCases
 
-        for summary in preview.categorySummaries {
+        for summary in preview.categorySummaries where activeCategories.contains(summary.rondName) {
             let target = mappings[summary.rondName] ?? summary.defaultTarget
             switch target {
             case .existing(let rawValue, let isLandmark):
@@ -394,10 +443,10 @@ enum RondImporter {
             }
         }
 
-        // Apply confirmed category mappings to all new stays
+        // Apply confirmed category mappings to selected stays
         var toInsert: [Stay] = []
-        toInsert.reserveCapacity(preview.newStays.count)
-        for item in preview.newStays {
+        toInsert.reserveCapacity(selectedStays.count)
+        for item in selectedStays {
             var stay = item.stay
             if let rawCat = item.rawRondCategory?.trimmingCharacters(in: .whitespacesAndNewlines), !rawCat.isEmpty,
                let mapped = resolvedCategoryMap[rawCat] {
@@ -428,7 +477,7 @@ enum RondImporter {
         }
 
         var addedTrips = 0
-        for trip in preview.newTrips {
+        for trip in selectedTrips {
             store.upsertTrip(trip)
             addedTrips += 1
         }
