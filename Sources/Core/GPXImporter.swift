@@ -6,6 +6,7 @@ enum GPXImporter {
         var addedChunks = 0
         var addedStays = 0
         var skippedDuplicates = 0
+        var removedDrift = 0
         var totalPoints = 0
         var errorMessage: String?
     }
@@ -24,7 +25,26 @@ enum GPXImporter {
         var time: Date
     }
 
-    /// Streams and parses a GPX file (even 30MB+ multi-year backups) off the main thread.
+    /// A fix its own recorder rated worse than this accuracy (metres) is dropped from CSV imports.
+    static let worstAccuracy: Double = 100
+
+    /// Returns true if more than half of `span` is already covered by any recorded interval.
+    static func isAlreadyRecorded(_ span: DateInterval, in recorded: [DateInterval]) -> Bool {
+        let length = max(span.duration, 1)
+        return recorded.contains { existing in
+            let start = max(existing.start, span.start)
+            let end = min(existing.end, span.end)
+            return end > start && end.timeIntervalSince(start) / length > 0.5
+        }
+    }
+
+    /// GPX is XML (`<...`); anything else is tried as a CSV table (e.g. 灵敢足迹).
+    static func looksLikeXML(_ data: Data) -> Bool {
+        let blank: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D, 0xEF, 0xBB, 0xBF]
+        return data.first { !blank.contains($0) } == UInt8(ascii: "<")
+    }
+
+    /// Streams and parses a GPX or CSV file (even 30MB+ multi-year backups) off the main thread.
     nonisolated static func parseFile(
         at url: URL,
         onProgress: (@Sendable (Int) -> Void)? = nil
@@ -36,7 +56,27 @@ enum GPXImporter {
             return ParsedFile(segments: [], waypoints: [], totalPoints: 0, errorMessage: "找不到所选文件")
         }
 
-        // Stream directly from disk via XMLParser(contentsOf:) to avoid loading 33MB+ into RAM at once
+        // Peek first 64 bytes to distinguish XML (GPX) vs CSV without loading huge files twice.
+        let isXML: Bool = {
+            guard let handle = try? FileHandle(forReadingFrom: url) else { return true }
+            defer { try? handle.close() }
+            let prefix = (try? handle.read(upToCount: 64)) ?? Data()
+            return looksLikeXML(prefix)
+        }()
+
+        if !isXML {
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                  let points = CSVTable.points(in: data, onProgress: onProgress) else {
+                return ParsedFile(segments: [], waypoints: [], totalPoints: 0, errorMessage: "无法读取这个文件，它可能不是有效的 GPX 或 CSV 格式。")
+            }
+            return ParsedFile(
+                segments: points.isEmpty ? [] : [points],
+                waypoints: [],
+                totalPoints: points.count,
+                errorMessage: nil
+            )
+        }
+
         guard let parser = XMLParser(contentsOf: url) else {
             return ParsedFile(segments: [], waypoints: [], totalPoints: 0, errorMessage: "无法打开 GPX 文件流")
         }
@@ -64,16 +104,28 @@ enum GPXImporter {
     static func importFiles(
         at urls: [URL],
         into store: DataStore,
-        onStatus: (@MainActor @Sendable (String) -> Void)? = nil
+        onStatus: (@MainActor @Sendable (String) -> Void)? = nil,
+        onProgress: (@MainActor @Sendable (Double, String) -> Void)? = nil
     ) async -> Summary {
-        onStatus?("正在解析 GPX 文件…")
+        let report: @Sendable (Double, String) -> Void = { prog, msg in
+            Task { @MainActor in
+                onStatus?(msg)
+                onProgress?(prog, msg)
+            }
+        }
+        onStatus?("正在准备解析轨迹文件…")
+        onProgress?(0.04, "正在准备解析轨迹文件…")
+        await Task.yield()
 
-        let existingRanges: [(start: TimeInterval, end: TimeInterval)] = store.chunks.map {
-            ($0.startDate.timeIntervalSince1970, $0.endDate.timeIntervalSince1970)
+        let existingRanges: [DateInterval] = store.chunks.map {
+            DateInterval(start: $0.startDate, end: max($0.endDate, $0.startDate))
         }
-        let existingStays: [(start: TimeInterval, end: TimeInterval, lat: Double, lon: Double)] = store.stays.map {
-            ($0.arrival.timeIntervalSince1970, ($0.departure ?? $0.arrival.addingTimeInterval(300)).timeIntervalSince1970, $0.latitude, $0.longitude)
-        }
+        let existingStays: [(start: TimeInterval, end: TimeInterval, lat: Double, lon: Double)] = store.stays
+            .filter { !$0.isRecalled }
+            .map {
+                ($0.arrival.timeIntervalSince1970, ($0.departure ?? $0.arrival.addingTimeInterval(300)).timeIntervalSince1970, $0.latitude, $0.longitude)
+            }
+        let minimumDwell = VisitRule.imported
 
         let work = await Task.detached(priority: .userInitiated) { () -> (chunks: [TrackChunk], stays: [Stay], summary: Summary) in
             var summary = Summary()
@@ -85,51 +137,84 @@ enum GPXImporter {
 
             func isDuplicateStay(start: TimeInterval, end: TimeInterval, lat: Double, lon: Double) -> Bool {
                 knownStays.contains { existing in
+                    let overlapStart = max(existing.start, start)
+                    let overlapEnd = min(existing.end, end)
+                    let overlap = max(0, overlapEnd - overlapStart)
+                    let shorter = max(1, min(existing.end - existing.start, end - start))
+                    let dist = fastDistanceMeters(lat1: existing.lat, lon1: existing.lon, lat2: lat, lon2: lon)
+                    // 时间大幅重叠（>=50%）且在 800m 同景区/商圈范围内直接视为重复停留，避免与定位/相册停留重叠出双份
+                    if overlap / shorter >= 0.5 && dist < 800 {
+                        return true
+                    }
                     let timeNearOrOverlap = (existing.start - 300 <= end) && (existing.end + 300 >= start)
-                    guard timeNearOrOverlap else { return false }
-                    return fastDistanceMeters(lat1: existing.lat, lon1: existing.lon, lat2: lat, lon2: lon) < 150
+                    return timeNearOrOverlap && dist < 150
                 }
             }
 
-            for url in urls {
+            let totalFiles = max(1, urls.count)
+            for (fileIdx, url) in urls.enumerated() {
+                let baseFrac = 0.05 + 0.55 * (Double(fileIdx) / Double(totalFiles))
+                let fileSpan = 0.55 / Double(totalFiles)
+                let filePrefix = totalFiles > 1 ? "（第 \(fileIdx + 1)/\(totalFiles) 个）" : ""
+                report(baseFrac, "正在读取轨迹文件\(filePrefix)…")
                 let parsed = parseFile(at: url) { count in
-                    if let onStatus {
-                        let text = count >= 10_000
-                            ? String(format: "正在解析 GPX (已读 %.1f 万点)…", Double(count) / 10_000.0)
-                            : "正在解析 GPX (已读 \(count) 点)…"
-                        Task { @MainActor in onStatus(text) }
-                    }
+                    let subFrac = min(0.65, Double(count) / 120_000.0) * fileSpan
+                    let text = count >= 10_000
+                        ? String(format: "正在解析文件%@（已读 %.1f 万点）…", filePrefix, Double(count) / 10_000.0)
+                        : "正在解析文件\(filePrefix)（已读 \(count) 点）…"
+                    report(baseFrac + subFrac, text)
                 }
                 summary.totalPoints += parsed.totalPoints
                 if let err = parsed.errorMessage, firstError == nil {
                     firstError = err
                 }
 
-                if let onStatus, !parsed.segments.isEmpty {
-                    let segCount = parsed.segments.count
-                    Task { @MainActor in onStatus("正在整理 \(segCount) 段轨迹…") }
+                if !parsed.segments.isEmpty {
+                    report(baseFrac + fileSpan * 0.72, "正在清理漂移并切分轨迹\(filePrefix)…")
                 }
 
-                for segment in parsed.segments where segment.count >= 2 {
-                    let start = segment.first!.timestamp.timeIntervalSince1970
-                    let end = segment.last!.timestamp.timeIntervalSince1970
-                    let dur = max(1.0, end - start)
+                var dwellFinder = DwellFinder(minimum: minimumDwell)
 
-                    let isDuplicate = knownRanges.contains { existing in
-                        let overlapStart = max(existing.start, start)
-                        let overlapEnd = min(existing.end, end)
-                        return (overlapEnd - overlapStart) / dur > 0.8
-                    }
-                    if isDuplicate {
-                        summary.skippedDuplicates += 1
-                        continue
-                    }
+                for rawSegment in parsed.segments where !rawSegment.isEmpty {
+                    let cleaned = TrackCleaner.clean(rawSegment)
+                    summary.removedDrift += cleaned.removed
+                    dwellFinder.add(cleaned.kept)
 
-                    let mode = MotionClassifier.mode(forSpeeds: segment.map(\.speed))
-                    let chunk = TrackChunk(points: segment, mode: mode)
-                    newChunks.append(chunk)
-                    knownRanges.append((start, end))
-                    summary.addedChunks += 1
+                    for segment in cleaned.segments where segment.count >= 2 {
+                        let segStart = segment.first!.timestamp
+                        let segEnd = max(segment.last!.timestamp, segStart)
+                        let span = DateInterval(start: segStart, end: segEnd)
+
+                        if isAlreadyRecorded(span, in: knownRanges) {
+                            summary.skippedDuplicates += 1
+                            continue
+                        }
+
+                        // Split long segments into 400-point chunks with 1-point overlap
+                        for idx in stride(from: 0, to: segment.count, by: 400) {
+                            let slice = Array(segment[max(0, idx - 1)..<min(idx + 400, segment.count)])
+                            guard slice.count >= 2 else { continue }
+                            let dist = TrackPoint.distance(of: slice)
+                            guard dist >= 15 else { continue }
+                            let dur = max(1, slice.last!.timestamp.timeIntervalSince(slice.first!.timestamp))
+                            let avgSpeed = dist / dur
+                            let sortedSpeeds = slice.map(\.speed).filter { $0 > 0.3 }.sorted()
+                            let p85Speed = sortedSpeeds.isEmpty
+                                ? avgSpeed
+                                : sortedSpeeds[min(sortedSpeeds.count - 1, Int(Double(sortedSpeeds.count) * 0.85))]
+                            let mode: MovementMode
+                            if (dist > 200_000 && avgSpeed > 105) || (dist > 300_000 && avgSpeed > 85) || p85Speed >= 105 {
+                                mode = .flying
+                            } else if (dist > 15_000 && (p85Speed >= 44.5 || avgSpeed >= 42)) || p85Speed >= 46 {
+                                mode = .train
+                            } else {
+                                mode = MotionClassifier.mode(forSpeeds: slice.map(\.speed))
+                            }
+                            newChunks.append(TrackChunk(points: slice, mode: mode))
+                            summary.addedChunks += 1
+                        }
+                        knownRanges.append(span)
+                    }
                 }
 
                 for wpt in parsed.waypoints {
@@ -142,7 +227,8 @@ enum GPXImporter {
                     var stay = Stay(
                         arrival: wpt.time,
                         departure: wpt.time.addingTimeInterval(300),
-                        coordinate: CLLocationCoordinate2D(latitude: wpt.lat, longitude: wpt.lon)
+                        coordinate: CLLocationCoordinate2D(latitude: wpt.lat, longitude: wpt.lon),
+                        sourceRaw: ImportedPlaces.source
                     )
                     stay.customName = wpt.name
                     newStays.append(stay)
@@ -150,130 +236,184 @@ enum GPXImporter {
                     summary.addedStays += 1
                 }
 
-                // 自动从纯 <trkpt> 轨迹中聚簇识别停留点（支持同段原地停留与段间静止休眠间隙）
-                if !parsed.segments.isEmpty {
-                    if let onStatus {
-                        Task { @MainActor in onStatus("正在从轨迹识别停留地点…") }
-                    }
-                    let extracted = extractStays(from: parsed.segments)
-                    for stay in extracted {
-                        let startTs = stay.arrival.timeIntervalSince1970
-                        let endTs = (stay.departure ?? stay.arrival.addingTimeInterval(300)).timeIntervalSince1970
-                        if isDuplicateStay(start: startTs, end: endTs, lat: stay.latitude, lon: stay.longitude) {
+                let dwells = dwellFinder.finish()
+                if !dwells.isEmpty {
+                    report(baseFrac + fileSpan * 0.90, "正在从轨迹识别停留地点\(filePrefix)…")
+                    for dwell in dwells {
+                        let startTs = dwell.start.timeIntervalSince1970
+                        let endTs = dwell.end.timeIntervalSince1970
+                        if isDuplicateStay(start: startTs, end: endTs, lat: dwell.latitude, lon: dwell.longitude) {
                             continue
                         }
+                        let stay = Stay(
+                            arrival: dwell.start,
+                            departure: dwell.end,
+                            coordinate: CLLocationCoordinate2D(latitude: dwell.latitude, longitude: dwell.longitude),
+                            sampleCount: dwell.samples,
+                            sourceRaw: ImportedPlaces.source
+                        )
                         newStays.append(stay)
-                        knownStays.append((startTs, endTs, stay.latitude, stay.longitude))
+                        knownStays.append((startTs, endTs, dwell.latitude, dwell.longitude))
                         summary.addedStays += 1
                     }
                 }
             }
 
             if summary.addedChunks == 0 && summary.addedStays == 0 && summary.skippedDuplicates == 0 {
-                summary.errorMessage = firstError ?? "未在文件中找到有效的轨迹点（<trkpt>/<rtept>）或路点（<wpt>）。"
+                summary.errorMessage = firstError ?? "未在文件中找到有效的轨迹点或路点。"
             }
             return (newChunks, newStays, summary)
         }.value
 
         if !work.chunks.isEmpty {
-            onStatus?("正在写入 \(work.chunks.count) 段轨迹到数据库…")
-            store.insertChunksBatch(work.chunks)
+            let totalChunks = work.chunks.count
+            let batchSize = 200
+            var offset = 0
+            while offset < totalChunks {
+                let end = min(offset + batchSize, totalChunks)
+                store.insertChunksBatch(Array(work.chunks[offset..<end]))
+                offset = end
+                let frac = 0.65 + 0.18 * (Double(offset) / Double(totalChunks))
+                let msg = "正在写入轨迹切片（\(offset)/\(totalChunks)）…"
+                onStatus?(msg)
+                onProgress?(frac, msg)
+                await Task.yield()
+            }
         }
         if !work.stays.isEmpty {
-            onStatus?("正在写入 \(work.stays.count) 个识别到的地点…")
             var namedStays = work.stays
             for idx in namedStays.indices where namedStays[idx].customName == nil {
                 store.applyKnownName(to: &namedStays[idx])
             }
-            store.insertStaysBatch(namedStays)
+            let totalStays = namedStays.count
+            let batchSize = 400
+            var offset = 0
+            while offset < totalStays {
+                let end = min(offset + batchSize, totalStays)
+                store.insertStaysBatch(Array(namedStays[offset..<end]))
+                offset = end
+                let frac = 0.83 + 0.12 * (Double(offset) / Double(totalStays))
+                let msg = "正在写入停留地点（\(offset)/\(totalStays)）…"
+                onStatus?(msg)
+                onProgress?(frac, msg)
+                await Task.yield()
+            }
+            onProgress?(0.96, "正在清理重叠停留与同步省市县…")
+            await Task.yield()
+            store.sanitizeOverlappingStays()
+            await StintPhotoFetcher.shared.invalidateCaches()
+            Task {
+                _ = await ChinaRegionsStore.shared.autoMatch(stays: namedStays, includeDistricts: true)
+            }
         }
 
+        onProgress?(1.0, "导入完成")
         return work.summary
     }
 
-    /// Extracts stationary stays from pure `<trkpt>` segments:
-    /// 1) Within-segment stationary clusters (`<= 100m`, dwell `>= 5 min`), and
-    /// 2) Inter-segment stationary gaps where recording paused and resumed at the same place (`<= 120m`, `5 min .. 24h`).
-    private nonisolated static func extractStays(from segments: [[TrackPoint]]) -> [Stay] {
-        let clusterRadius: Double = 100.0
-        let gapStayRadius: Double = 120.0
-        let minStayDuration: TimeInterval = 5 * 60
-        let maxGapStayDuration: TimeInterval = 24 * 3600
-        let mergeGap: TimeInterval = 15 * 60
-        let mergeRadius: Double = 100.0
+    // MARK: - Footprint Recorder CSV Table Parser (e.g. 灵敢足迹)
 
-        let sortedSegments = segments
-            .filter { !$0.isEmpty }
-            .sorted { $0[0].timestamp < $1[0].timestamp }
-        guard !sortedSegments.isEmpty else { return [] }
+    enum CSVTable {
+        private enum Field { case time, latitude, longitude, altitude, accuracy, speed }
 
-        struct Candidate {
-            var arrival: Date
-            var departure: Date
-            var latSum: Double
-            var lonSum: Double
-            var count: Int
+        private static let names: [(field: Field, names: [String])] = [
+            (.time, ["geotime", "datatime", "timestamp", "datetime", "time", "date"]),
+            (.latitude, ["wgslatitude", "latitude", "lat"]),
+            (.longitude, ["wgslongitude", "longitude", "lon", "lng"]),
+            (.altitude, ["altitude", "elevation", "ele", "alt"]),
+            (.accuracy, ["horizontalaccuracy", "accuracy", "hacc"]),
+            (.speed, ["speed"]),
+        ]
 
-            var lat: Double { latSum / Double(max(1, count)) }
-            var lon: Double { lonSum / Double(max(1, count)) }
-        }
+        static func points(in data: Data, onProgress: (@Sendable (Int) -> Void)? = nil) -> [TrackPoint]? {
+            var columns: [Field: Int] = [:]
+            var points: [TrackPoint] = []
+            var header = true
+            var readable = true
+            var count = 0
 
-        var rawCandidates: [Candidate] = []
-        var active: Candidate?
-
-        func flushActive() {
-            guard let c = active else { return }
-            if c.departure.timeIntervalSince(c.arrival) >= minStayDuration {
-                rawCandidates.append(c)
-            }
-            active = nil
-        }
-
-        for segment in sortedSegments {
-            for pt in segment {
-                if var c = active {
-                    let dt = pt.timestamp.timeIntervalSince(c.departure)
-                    let dist = fastDistanceMeters(lat1: c.lat, lon1: c.lon, lat2: pt.latitude, lon2: pt.longitude)
-                    if dt >= 0 && dt <= maxGapStayDuration && (dist <= clusterRadius || (dt >= minStayDuration && dist <= gapStayRadius)) {
-                        c.departure = pt.timestamp
-                        c.latSum += pt.latitude
-                        c.lonSum += pt.longitude
-                        c.count += 1
-                        active = c
-                    } else {
-                        flushActive()
-                        active = Candidate(arrival: pt.timestamp, departure: pt.timestamp, latSum: pt.latitude, lonSum: pt.longitude, count: 1)
+            eachLine(of: data) { line in
+                let cells = line.split(separator: ",", omittingEmptySubsequences: false)
+                    .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " \"\t\u{FEFF}")) }
+                if header {
+                    header = false
+                    let titles = cells.map { $0.lowercased().filter { $0.isLetter } }
+                    for (field, wanted) in names {
+                        if let matched = wanted.first(where: titles.contains) {
+                            columns[field] = titles.firstIndex(of: matched)
+                        }
                     }
-                } else {
-                    active = Candidate(arrival: pt.timestamp, departure: pt.timestamp, latSum: pt.latitude, lonSum: pt.longitude, count: 1)
+                    readable = columns[.time] != nil && columns[.latitude] != nil && columns[.longitude] != nil
+                    return readable
+                }
+
+                func cell(_ field: Field) -> String? {
+                    columns[field].flatMap { $0 < cells.count ? cells[$0] : nil }
+                }
+
+                guard let time = cell(.time).flatMap(parseDate),
+                      let latitude = cell(.latitude).flatMap(Double.init),
+                      let longitude = cell(.longitude).flatMap(Double.init),
+                      abs(latitude) <= 90, abs(longitude) <= 180,
+                      (latitude != 0 || longitude != 0) else { return true }
+
+                let accuracy = cell(.accuracy).flatMap(Double.init)
+                if let accuracy, accuracy < 0 || accuracy > GPXImporter.worstAccuracy { return true }
+
+                points.append(
+                    TrackPoint(
+                        latitude: latitude,
+                        longitude: longitude,
+                        altitude: cell(.altitude).flatMap(Double.init) ?? 0,
+                        speed: max(cell(.speed).flatMap(Double.init) ?? 0, 0),
+                        accuracy: accuracy.map { max($0, 1) } ?? 10,
+                        timestamp: time
+                    )
+                )
+                count += 1
+                if count % 5000 == 0 {
+                    onProgress?(count)
+                }
+                return true
+            }
+            return readable && !header ? points : nil
+        }
+
+        private static func parseDate(_ text: String) -> Date? {
+            if let number = Double(text) {
+                guard number > 0 else { return nil }
+                return Date(timeIntervalSince1970: number > 100_000_000_000 ? number / 1_000 : number)
+            }
+            if let iso = fastParseISO8601(text) { return iso }
+            return written.date(from: text)
+        }
+
+        private static let written: DateFormatter = {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            return f
+        }()
+
+        private static func eachLine(of data: Data, _ body: (String) -> Bool) {
+            data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                var start = 0
+                while start < bytes.count {
+                    var end = start
+                    while end < bytes.count, bytes[end] != 0x0A, bytes[end] != 0x0D {
+                        end += 1
+                    }
+                    if end > start {
+                        let slice = UnsafeRawBufferPointer(rebasing: bytes[start..<end])
+                        let line = String(decoding: slice, as: UTF8.self)
+                        if !body(line) { return }
+                    }
+                    while end < bytes.count, bytes[end] == 0x0A || bytes[end] == 0x0D {
+                        end += 1
+                    }
+                    start = end
                 }
             }
-        }
-        flushActive()
-
-        // Merge consecutive candidates at the same spot separated by < 15 minutes
-        var merged: [Candidate] = []
-        for cand in rawCandidates {
-            if var last = merged.last,
-               cand.arrival.timeIntervalSince(last.departure) <= mergeGap,
-               fastDistanceMeters(lat1: last.lat, lon1: last.lon, lat2: cand.lat, lon2: cand.lon) <= mergeRadius {
-                last.departure = max(last.departure, cand.departure)
-                last.latSum += cand.latSum
-                last.lonSum += cand.lonSum
-                last.count += cand.count
-                merged[merged.count - 1] = last
-            } else {
-                merged.append(cand)
-            }
-        }
-
-        return merged.map { c in
-            Stay(
-                arrival: c.arrival,
-                departure: c.departure,
-                coordinate: CLLocationCoordinate2D(latitude: c.lat, longitude: c.lon),
-                sampleCount: c.count
-            )
         }
     }
 }
@@ -325,7 +465,6 @@ private func fastParseISO8601(_ s: String) -> Date? {
 
     var epoch = Double(timegm(&tmVal))
 
-    // Parse optional fractional seconds and timezone offset
     var idx = 19
     if idx < bytes.count && bytes[idx] == 46 { // '.'
         idx += 1
@@ -375,15 +514,12 @@ private final class GPXParserDelegate: NSObject, XMLParserDelegate {
     private var currentName: String?
     private var textBuffer = ""
 
-    private static let maxGapSeconds: TimeInterval = 20 * 60
-    private static let maxPointsPerChunk = 600
-
     init(onProgress: (@Sendable (Int) -> Void)?) {
         self.onProgress = onProgress
     }
 
     func flushTrailing() {
-        if currentSegment.count >= 2 {
+        if !currentSegment.isEmpty {
             trackSegments.append(currentSegment)
         }
         currentSegment = []
@@ -446,14 +582,10 @@ private final class GPXParserDelegate: NSObject, XMLParserDelegate {
                 if let prev = currentSegment.last {
                     let dt = ts.timeIntervalSince(prev.timestamp)
                     let dist = fastDistanceMeters(lat1: prev.latitude, lon1: prev.longitude, lat2: currentLat, lon2: currentLon)
-
-                    // Split into a new chunk on >20 min gap, >10 km jump, backwards time, or >=600 points
-                    if dt < 0 || dt > Self.maxGapSeconds || dist > 10_000 || currentSegment.count >= Self.maxPointsPerChunk {
-                        flushTrailing()
-                    } else if dt < 2 && dist < 4 {
-                        // Light deduplication for dense 1Hz GPS logs
+                    if dt >= 0 && dt < 2 && dist < 4 {
                         return
-                    } else if dt > 0 {
+                    }
+                    if dt > 0 {
                         speed = dist / dt
                     }
                 }

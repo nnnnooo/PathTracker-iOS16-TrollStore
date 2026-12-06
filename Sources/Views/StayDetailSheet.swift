@@ -16,24 +16,55 @@ struct StayDetailSheet: View {
     let stay: Stay
     var showsDayLink: Bool = false
 
-    private enum ActiveSheet: Identifiable {
+    private enum SheetKind {
         case noteComposer
         case renamePlace
         case adjustTime
         case placeRule
+        #if DEBUG
+        case debugRawAppleData
+        #endif
+    }
 
-        var id: Int {
+    private struct ActiveSheet: Identifiable {
+        let id = UUID()
+        let kind: SheetKind
+    }
+
+    private struct PendingPlaceUpdate: Identifiable {
+        let id = UUID()
+        let stay: Stay
+        let nearbyCount: Int
+        let name: String?
+        let categoryRaw: String?
+        let updateCategory: Bool
+        let coordinate: CLLocationCoordinate2D?
+        let street: String?
+        let placeName: String?
+    }
+
+    private enum ActiveDialog: Identifiable {
+        case deleteStay
+        case confirmScope(PendingPlaceUpdate)
+
+        var id: String {
             switch self {
-            case .noteComposer: return 0
-            case .renamePlace: return 1
-            case .adjustTime: return 2
-            case .placeRule: return 3
+            case .deleteStay: return "deleteStay"
+            case .confirmScope(let p): return "scope.\(p.id.uuidString)"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .deleteStay: return "删除这条停留记录？"
+            case .confirmScope: return "是否同步更新附近历史记录？"
             }
         }
     }
 
     @State private var activeSheet: ActiveSheet?
-    @State private var confirmingDelete = false
+    @State private var activeDialog: ActiveDialog?
+    @State private var pendingRenameCandidate: (stay: Stay, candidate: PlaceCandidate)?
     @State private var photos: [PhotoPreviewItem] = []
     @State private var calendarExportMessage: String?
     @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
@@ -89,12 +120,13 @@ struct StayDetailSheet: View {
         let rule = store.placeRule(for: current)
         let activeRadius = rule?.radius ?? 150
         let ruleIsActive = rule?.isActive ?? true
+        let mapCenter = rule?.coordinate ?? current.coordinate
         let isPrivate = store.isCoordinatePrivate(current.coordinate)
 
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    rondMapHeader(current, radius: activeRadius, isActive: ruleIsActive)
+                    rondMapHeader(current, centerCoordinate: mapCenter, radius: activeRadius, isActive: ruleIsActive)
 
                     rondCoreEditableCard(current)
                         .padding(.horizontal, 16)
@@ -124,6 +156,9 @@ struct StayDetailSheet: View {
             }
             .background(Color(.systemGroupedBackground))
             .navigationTitle(Self.headerDateTitle(current.arrival))
+            #if DEBUG
+            .debugPerfTrackPage("停留详情")
+            #endif
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -138,7 +173,7 @@ struct StayDetailSheet: View {
                     Menu {
                         Button {
                             Haptics.selection()
-                            activeSheet = .placeRule
+                            activeSheet = ActiveSheet(kind: .placeRule)
                         } label: {
                             Label("调整地点选项", systemImage: "scope")
                         }
@@ -151,17 +186,24 @@ struct StayDetailSheet: View {
                             Label("在“地图”中打开", systemImage: "map")
                         }
 
-                        if current.tagState != .tagged {
-                            Button {
-                                var copy = current
-                                copy.tagState = .pending
-                                store.upsertStay(copy)
-                                tagger.enqueue()
-                                Haptics.selection()
-                            } label: {
-                                Label("重新识别地点", systemImage: "arrow.clockwise")
+                        Button {
+                            Haptics.selection()
+                            Task {
+                                _ = await tagger.retagWithPOI(stayID: current.id)
                             }
+                        } label: {
+                            Label("重新识别此地点（查商户）", systemImage: "arrow.clockwise")
                         }
+                        .disabled(tagger.isTagging)
+
+                        #if DEBUG
+                        Button {
+                            Haptics.selection()
+                            activeSheet = ActiveSheet(kind: .debugRawAppleData)
+                        } label: {
+                            Label("查看苹果原始返回数据", systemImage: "ladybug")
+                        }
+                        #endif
 
                         if CalendarExportService.shared.showActionInStayDetail, current.departure != nil {
                             Button {
@@ -190,7 +232,7 @@ struct StayDetailSheet: View {
                         Divider()
 
                         Button(role: .destructive) {
-                            confirmingDelete = true
+                            activeDialog = .deleteStay
                         } label: {
                             Label("删除", systemImage: "trash")
                         }
@@ -200,8 +242,25 @@ struct StayDetailSheet: View {
                     }
                 }
             }
-            .sheet(item: $activeSheet, onDismiss: { activeSheet = nil }) { sheet in
-                switch sheet {
+            .sheet(item: $activeSheet, onDismiss: {
+                activeSheet = nil
+                if let pending = pendingRenameCandidate {
+                    pendingRenameCandidate = nil
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 80_000_000)
+                        requestPlaceUpdate(
+                            for: pending.stay,
+                            name: pending.candidate.name,
+                            categoryRaw: pending.candidate.replacesLocation ? pending.candidate.categoryRaw : pending.stay.categoryRaw,
+                            updateCategory: pending.candidate.replacesLocation,
+                            coordinate: pending.candidate.replacesLocation ? pending.candidate.coordinate : nil,
+                            street: pending.candidate.replacesLocation ? pending.candidate.street : nil,
+                            placeName: pending.candidate.replacesLocation ? pending.candidate.name : nil
+                        )
+                    }
+                }
+            }) { sheet in
+                switch sheet.kind {
                 case .noteComposer:
                     StayNoteComposerSheet(stay: current) { savedNote, savedMood in
                         var updated = current
@@ -212,23 +271,7 @@ struct StayDetailSheet: View {
                     }
                 case .renamePlace:
                     StayChangePlaceSheet(stay: current) { candidate in
-                        var updated = current
-                        updated.customName = candidate.name
-                        if candidate.replacesLocation {
-                            updated.latitude = candidate.coordinate.latitude
-                            updated.longitude = candidate.coordinate.longitude
-                            if let street = candidate.street, !street.isEmpty {
-                                updated.street = street
-                            }
-                            updated.placeName = candidate.name
-                            // 换到新地点后必须整体替换类型：即使新地点没有类型也要清掉旧值，
-                            // 否则上一个地点的「餐厅」会残留在新选的理发店上
-                            updated.categoryRaw = candidate.categoryRaw
-                            updated.isLandmark = (candidate.categoryRaw == "sight"
-                                                  || candidate.categoryRaw == "MKPOICategoryLandmark")
-                        }
-                        store.upsertStay(updated)
-                        Haptics.success()
+                        pendingRenameCandidate = (current, candidate)
                     }
                 case .adjustTime:
                     StayTimeAdjustSheet(stay: current) { newArrival, newDeparture in
@@ -240,17 +283,65 @@ struct StayDetailSheet: View {
                     }
                 case .placeRule:
                     PlaceRuleEditorSheet(stay: current)
+                #if DEBUG
+                case .debugRawAppleData:
+                    DebugAppleRawDataSheet(stay: current)
+                #endif
                 }
             }
-            .confirmationDialog("删除这条停留记录？", isPresented: $confirmingDelete, titleVisibility: .visible) {
-                Button("删除", role: .destructive) {
-                    store.deleteStay(id: current.id)
-                    Haptics.success()
-                    dismiss()
+            .confirmationDialog(
+                activeDialog?.title ?? "",
+                isPresented: Binding(get: { activeDialog != nil }, set: { if !$0 { activeDialog = nil } }),
+                titleVisibility: .visible,
+                presenting: activeDialog
+            ) { dialog in
+                switch dialog {
+                case .deleteStay:
+                    Button("删除", role: .destructive) {
+                        store.deleteStay(id: current.id)
+                        engine.handleDeletedStay(id: current.id)
+                        activeDialog = nil
+                        Haptics.success()
+                        dismiss()
+                    }
+                case .confirmScope(let pending):
+                    Button("仅修改这一次") {
+                        store.updateSingleStay(
+                            pending.stay,
+                            to: pending.name,
+                            categoryRaw: pending.categoryRaw,
+                            updateCategory: pending.updateCategory,
+                            note: pending.stay.note,
+                            coordinate: pending.coordinate,
+                            street: pending.street,
+                            placeName: pending.placeName
+                        )
+                        activeDialog = nil
+                        Haptics.success()
+                    }
+                    Button("同时更新附近 \(pending.nearbyCount) 条历史记录") {
+                        store.renameNearby(
+                            pending.stay,
+                            to: pending.name,
+                            categoryRaw: pending.categoryRaw,
+                            updateCategory: pending.updateCategory,
+                            note: pending.stay.note,
+                            coordinate: pending.coordinate,
+                            street: pending.street,
+                            placeName: pending.placeName
+                        )
+                        activeDialog = nil
+                        Haptics.success()
+                    }
                 }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("轨迹会保留，只删除这个地点的停留记录。")
+                Button("取消", role: .cancel) { activeDialog = nil }
+            } message: { dialog in
+                switch dialog {
+                case .deleteStay:
+                    Text("轨迹会保留，只删除这个地点的停留记录。")
+                case .confirmScope(let pending):
+                    Text("附近已有 \(pending.nearbyCount) 条历史到访记录。若只是本次识别到了相邻地点，请选择「仅修改这一次」，避免改动历史记录。")
+                }
             }
             .alert("导出至日历", isPresented: Binding(
                 get: { calendarExportMessage != nil },
@@ -260,20 +351,20 @@ struct StayDetailSheet: View {
             } message: {
                 Text(calendarExportMessage ?? "")
             }
-            .task(id: current.id) {
-                photos = await StintPhotoFetcher.shared.stayPhotoItems(for: current)
+            .task(id: "\(current.id.uuidString)|\(store.stays.count)") {
+                let dayStays = store.stays(on: current.arrival)
+                photos = await StintPhotoFetcher.shared.stayPhotoItems(for: current, among: dayStays)
             }
         }
-        .presentationDetents([.large])
     }
 
     // MARK: - Rond Top Map Header + Floating Category Badge
 
-    private func rondMapHeader(_ current: Stay, radius: Double, isActive: Bool) -> some View {
+    private func rondMapHeader(_ current: Stay, centerCoordinate: CLLocationCoordinate2D, radius: Double, isActive: Bool) -> some View {
         ZStack(alignment: .bottomTrailing) {
             ZStack(alignment: .topTrailing) {
                 RondStayRadiusMapView(
-                    coordinate: current.coordinate,
+                    coordinate: centerCoordinate,
                     title: current.displayName,
                     subtitle: Self.regionSubtitle(current),
                     radius: radius,
@@ -285,7 +376,7 @@ struct StayDetailSheet: View {
                 .contentShape(Rectangle())
                 .onTapGesture {
                     Haptics.selection()
-                    activeSheet = .placeRule
+                    activeSheet = ActiveSheet(kind: .placeRule)
                 }
 
                 // Subtle hint pill indicating map opens PlaceRule adjustment
@@ -388,7 +479,7 @@ struct StayDetailSheet: View {
             // Row 2: Place Name (Tap to rename directly)
             Button {
                 Haptics.selection()
-                activeSheet = .renamePlace
+                activeSheet = ActiveSheet(kind: .renamePlace)
             } label: {
                 HStack(spacing: 14) {
                     rondRowIcon("location.fill")
@@ -421,7 +512,7 @@ struct StayDetailSheet: View {
             // Row 3: Arrival & Departure Time (Tap to open Rond-style Adjust Date & Time sheet)
             Button {
                 Haptics.selection()
-                activeSheet = .adjustTime
+                activeSheet = ActiveSheet(kind: .adjustTime)
             } label: {
                 HStack(spacing: 14) {
                     rondRowIcon("calendar")
@@ -462,7 +553,7 @@ struct StayDetailSheet: View {
     private func ruleStatusPill(_ rule: PlaceRule) -> some View {
         Button {
             Haptics.selection()
-            activeSheet = .placeRule
+            activeSheet = ActiveSheet(kind: .placeRule)
         } label: {
             HStack(spacing: 10) {
                 Circle()
@@ -511,7 +602,7 @@ struct StayDetailSheet: View {
         return VStack(alignment: .leading, spacing: 8) {
             Button {
                 Haptics.selection()
-                activeSheet = .noteComposer
+                activeSheet = ActiveSheet(kind: .noteComposer)
             } label: {
                 if mood != nil || noteText != nil {
                     HStack(alignment: .center, spacing: 12) {
@@ -649,6 +740,42 @@ struct StayDetailSheet: View {
         return stay.isLandmark ? .sight : .none
     }
 
+    private func requestPlaceUpdate(
+        for current: Stay,
+        name: String?,
+        categoryRaw: String?,
+        updateCategory: Bool,
+        coordinate: CLLocationCoordinate2D? = nil,
+        street: String? = nil,
+        placeName: String? = nil
+    ) {
+        let nearbyCount = store.nearbyOtherStaysCount(for: current)
+        if nearbyCount > 0 {
+            activeDialog = .confirmScope(PendingPlaceUpdate(
+                stay: current,
+                nearbyCount: nearbyCount,
+                name: name,
+                categoryRaw: categoryRaw,
+                updateCategory: updateCategory,
+                coordinate: coordinate,
+                street: street,
+                placeName: placeName
+            ))
+        } else {
+            store.updateSingleStay(
+                current,
+                to: name,
+                categoryRaw: categoryRaw,
+                updateCategory: updateCategory,
+                note: current.note,
+                coordinate: coordinate,
+                street: street,
+                placeName: placeName
+            )
+            Haptics.success()
+        }
+    }
+
     private func applyCategoryChange(_ newKind: PlaceKind, for current: Stay) {
         let prevKind = Self.resolveKind(of: current)
         var cleanedName = (current.customName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -657,14 +784,12 @@ struct StayDetailSheet: View {
         }
         let finalName = cleanedName.isEmpty ? (newKind.defaultName.nilIfEmpty ?? nil) : cleanedName
         let catRaw: String? = newKind == .none ? nil : newKind.rawValue
-        store.renameNearby(current, to: finalName, categoryRaw: catRaw, updateCategory: true, note: current.note)
-        Haptics.selection()
+        requestPlaceUpdate(for: current, name: finalName, categoryRaw: catRaw, updateCategory: true)
     }
 
     /// 应用「更多类型」里选择的苹果原生类型（只改类型，不改名称）
     private func applyCategoryRawChange(_ rawValue: String, for current: Stay) {
-        store.renameNearby(current, to: current.customName, categoryRaw: rawValue, updateCategory: true, note: current.note)
-        Haptics.selection()
+        requestPlaceUpdate(for: current, name: current.customName, categoryRaw: rawValue, updateCategory: true)
     }
 
     /// 应用第一层菜单里的常用类型（内置类型走改名逻辑，原生类型只改类型）
@@ -693,14 +818,19 @@ struct StayDetailSheet: View {
     // MARK: - Formatters
 
     private static func headerDateTitle(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M月d日 EEE"
-        return f.string(from: date)
+        Formatters.string(date, format: "M月d日 EEE")
     }
 
     private static func regionSubtitle(_ stay: Stay) -> String {
-        let parts = [stay.city, stay.street ?? stay.region ?? stay.country]
+        let cityPart = stay.cityDistrictText ?? stay.city
+        let tailPart: String? = {
+            if let street = stay.street?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+               street != stay.displayName {
+                return street
+            }
+            return stay.district == nil ? (stay.region ?? stay.country) : nil
+        }()
+        let parts = [cityPart, tailPart]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
             .removingDuplicates()
         if parts.isEmpty { return stay.subtitle ?? "" }
@@ -708,17 +838,14 @@ struct StayDetailSheet: View {
     }
 
     private static func rondTimeRangeText(_ stay: Stay) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M月d日 HH:mm"
-        let startStr = f.string(from: stay.arrival)
+        let startStr = Formatters.string(stay.arrival, format: "M月d日 HH:mm")
         guard let dep = stay.departure else {
             return "\(startStr) – 现在"
         }
         if Calendar.current.isDate(stay.arrival, inSameDayAs: dep) {
             return "\(startStr) – \(Formatters.timeHM(dep))"
         }
-        return "\(startStr) – \(f.string(from: dep))"
+        return "\(startStr) – \(Formatters.string(dep, format: "M月d日 HH:mm"))"
     }
 }
 
@@ -745,6 +872,7 @@ private struct PlaceCandidate: Identifiable, Equatable {
 
 private struct StayChangePlaceSheet: View {
     @EnvironmentObject private var store: DataStore
+    @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
     @Environment(\.dismiss) private var dismiss
 
     let stay: Stay
@@ -754,6 +882,8 @@ private struct StayChangePlaceSheet: View {
     @State private var selected: PlaceCandidate
     @State private var showAllPlaces = false
     @State private var expandedNearby = false
+    @State private var visibleAllLimit = 40
+    @State private var isInlineMapLookingUp = false
     @State private var searchResults: [PlaceCandidate] = []
     @State private var isSearching = false
     @State private var searchTask: Task<Void, Never>?
@@ -949,10 +1079,9 @@ private struct StayChangePlaceSheet: View {
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("完成") {
-                            let candidate = selected
+                            // 先同步暂存候选地点再关闭弹窗，由父级 sheet 的 onDismiss 在退场完成后统一落库或弹确认框
+                            onCommit(selected)
                             dismiss()
-                            // 先关掉弹窗，下一帧再写库，避免 dismiss 与 upsertStay 同帧竞争导致状态锁死
-                            DispatchQueue.main.async { onCommit(candidate) }
                         }
                         .fontWeight(.semibold)
                     }
@@ -984,7 +1113,6 @@ private struct StayChangePlaceSheet: View {
                 isLoadingPlaces = false
             }
         }
-        .presentationDetents([.large])
     }
 
     // MARK: - Default Mode (Selected Place + Pick on Map + Nearby Places)
@@ -992,7 +1120,13 @@ private struct StayChangePlaceSheet: View {
     private var defaultContentView: some View {
         let info = selectedRuleInfo
         let list = nearbyPlaces
-        let visibleList = expandedNearby ? list : Array(list.prefix(5))
+        let currentLimit: Int = showAllPlaces ? visibleAllLimit : (expandedNearby ? list.count : 5)
+        let visibleList = Array(list.prefix(currentLimit))
+        let remainingCount = max(0, list.count - visibleList.count)
+        let originSub = [stay.cityDistrictText ?? stay.city, stay.district == nil ? stay.region : nil]
+            .compactMap { $0?.nilIfEmpty }
+            .removingDuplicates()
+            .joined(separator: " ")
 
         return Group {
             VStack(alignment: .leading, spacing: 8) {
@@ -1003,55 +1137,93 @@ private struct StayChangePlaceSheet: View {
 
                 VStack(spacing: 0) {
                     HStack(spacing: 12) {
-                        placeBadgeIcon(category: selected.category, hasCategory: selected.categoryRaw != nil)
+                        placeBadgeIcon(categoryRaw: selected.categoryRaw)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(selected.name)
                                 .font(.headline)
                                 .foregroundColor(.primary)
                                 .lineLimit(1)
-                            Text(info.isActive ? "活跃地点 · \(info.visits) 次到访" : "\(info.visits) 次到访")
-                                .font(.caption.monospacedDigit())
-                                .foregroundColor(.secondary)
+                            if isInlineMapLookingUp {
+                                Text("正在获取所选位置地址…")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            } else {
+                                Text(info.isActive ? "活跃地点 · \(info.visits) 次到访" : "\(info.visits) 次到访")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundColor(.secondary)
+                            }
                         }
                         Spacer()
-                        Image(systemName: "checkmark")
-                            .font(.body.weight(.semibold))
-                            .foregroundColor(.accentColor)
+                        if isInlineMapLookingUp {
+                            ProgressView().scaleEffect(0.8)
+                        } else {
+                            Image(systemName: "checkmark")
+                                .font(.body.weight(.semibold))
+                                .foregroundColor(.accentColor)
+                        }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 13)
+                    .padding(.vertical, 12)
 
-                    Divider().padding(.leading, 64)
+                    Divider()
 
-                    // 用 NavigationLink push，避免「sheet 里再套 sheet」三层嵌套导致的按钮卡死
-                    NavigationLink {
-                        MapPOIPickerSheet(
-                            stay: stay,
-                            currentRadius: store.placeRule(for: stay)?.radius ?? 150,
-                            isPushed: true
-                        ) { picked in
-                            selected = picked
-                            Haptics.selection()
+                    // 内嵌可缩放、可直接点选商户或长按落点的交互小地图 + 右上角一键全屏按钮
+                    ZStack(alignment: .topTrailing) {
+                        RondPOIPickerMKMapView(
+                            originCoordinate: stay.coordinate,
+                            originTitle: stay.displayName,
+                            originSubtitle: originSub,
+                            originRadius: store.placeRule(for: stay)?.radius ?? 150,
+                            onLookupStart: {
+                                isInlineMapLookingUp = true
+                            },
+                            onSelect: { picked in
+                                isInlineMapLookingUp = false
+                                selected = picked
+                            }
+                        )
+                        .frame(height: 230)
+
+                        NavigationLink {
+                            MapPOIPickerSheet(
+                                stay: stay,
+                                currentRadius: store.placeRule(for: stay)?.radius ?? 150,
+                                isPushed: true
+                            ) { picked in
+                                selected = picked
+                                Haptics.selection()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.caption2.weight(.bold))
+                                Text("全屏")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundColor(.primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .shadow(color: .black.opacity(0.14), radius: 4, y: 2)
                         }
-                    } label: {
-                        HStack {
-                            Text("在地图上选择")
-                                .font(.body)
-                                .foregroundColor(.accentColor)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(Color(.tertiaryLabel))
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 13)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .padding(10)
                     }
-                    .buttonStyle(.plain)
+                    .overlay(alignment: .bottomLeading) {
+                        Text("轻点地图商户 · 长按任意位置落点")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(.primary.opacity(0.85))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(10)
+                            .allowsHitTesting(false)
+                    }
                 }
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
-                Text("更改将仅应用于此到访记录。")
+                Text("若附近存在历史到访记录，保存时可选择仅修改这一次或同步更新。")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .padding(.leading, 12)
@@ -1059,14 +1231,15 @@ private struct StayChangePlaceSheet: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text(showAllPlaces ? "所有地点" : "附近的地点")
+                    Text(showAllPlaces ? "所有地点（\(list.count)）" : "附近的地点")
                         .font(.footnote.weight(.medium))
                         .foregroundColor(.secondary)
                     Spacer()
                     Button(showAllPlaces ? "仅显示附近" : "显示所有地点") {
                         Haptics.selection()
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            showAllPlaces.toggle()
+                        showAllPlaces.toggle()
+                        if showAllPlaces {
+                            visibleAllLimit = 40
                         }
                     }
                     .font(.footnote.weight(.medium))
@@ -1074,21 +1247,21 @@ private struct StayChangePlaceSheet: View {
                 .padding(.horizontal, 12)
 
                 if visibleList.isEmpty {
-                    Text("附近暂无其他历史地点，可直接在上方搜索或在地图上选择。")
+                    Text("附近暂无其他历史地点，可直接在上方地图点选或搜索。")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(16)
                         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 } else {
-                    VStack(spacing: 0) {
+                    LazyVStack(spacing: 0) {
                         ForEach(Array(visibleList.enumerated()), id: \.element.id) { idx, item in
                             Button {
                                 Haptics.selection()
                                 selected = item
                             } label: {
                                 HStack(spacing: 12) {
-                                    placeBadgeIcon(category: item.category, hasCategory: item.categoryRaw != nil)
+                                    placeBadgeIcon(categoryRaw: item.categoryRaw)
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(item.name)
                                             .font(.body.weight(.medium))
@@ -1107,20 +1280,22 @@ private struct StayChangePlaceSheet: View {
                             }
                             .buttonStyle(.plain)
 
-                            if idx < visibleList.count - 1 || (!expandedNearby && list.count > 5) {
+                            if idx < visibleList.count - 1 || remainingCount > 0 {
                                 Divider().padding(.leading, 64)
                             }
                         }
 
-                        if !expandedNearby && list.count > 5 {
+                        if remainingCount > 0 {
                             Button {
                                 Haptics.selection()
-                                withAnimation(.easeInOut(duration: 0.2)) {
+                                if showAllPlaces {
+                                    visibleAllLimit += 40
+                                } else {
                                     expandedNearby = true
                                 }
                             } label: {
                                 HStack {
-                                    Text("查看更多（共 \(list.count) 个）")
+                                    Text(showAllPlaces ? "加载更多（剩余 \(remainingCount) 个）" : "查看更多（共 \(list.count) 个）")
                                         .font(.body)
                                         .foregroundColor(.accentColor)
                                     Spacer()
@@ -1161,8 +1336,8 @@ private struct StayChangePlaceSheet: View {
                         isActiveRule: false,
                         replacesLocation: false
                     )
+                    onCommit(renamed)
                     dismiss()
-                    DispatchQueue.main.async { onCommit(renamed) }
                 } label: {
                     HStack(spacing: 12) {
                         Image(systemName: "pencil")
@@ -1204,11 +1379,11 @@ private struct StayChangePlaceSheet: View {
                     VStack(spacing: 0) {
                         ForEach(Array(searchResults.enumerated()), id: \.element.id) { idx, item in
                             Button {
+                                onCommit(item)
                                 dismiss()
-                                DispatchQueue.main.async { onCommit(item) }
                             } label: {
                                 HStack(spacing: 12) {
-                                    placeBadgeIcon(category: item.category, hasCategory: item.categoryRaw != nil)
+                                    placeBadgeIcon(categoryRaw: item.categoryRaw)
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(item.name)
                                             .font(.body.weight(.medium))
@@ -1238,9 +1413,10 @@ private struct StayChangePlaceSheet: View {
         }
     }
 
-    private func placeBadgeIcon(category: PlaceCategory, hasCategory: Bool) -> some View {
-        let tint: Color = hasCategory ? category.tint : .gray
-        let symbol = hasCategory ? category.symbol : "mappin"
+    private func placeBadgeIcon(categoryRaw: String?) -> some View {
+        let hasCategory = (categoryRaw?.isEmpty == false)
+        let tint: Color = hasCategory ? PlaceCategory.displayTint(forRawValue: categoryRaw) : .gray
+        let symbol = hasCategory ? PlaceCategory.displaySymbol(forRawValue: categoryRaw) : "mappin"
         return ZStack {
             Circle()
                 .fill(tint.opacity(0.16))
@@ -1310,6 +1486,7 @@ private struct StayChangePlaceSheet: View {
 
 private struct MapPOIPickerSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
     let stay: Stay
     let currentRadius: Double
     /// true 表示由 NavigationLink push 展示（不再自带 NavigationStack）
@@ -1326,7 +1503,6 @@ private struct MapPOIPickerSheet: View {
                 pickerContent
             } else {
                 NavigationStack { pickerContent }
-                    .presentationDetents([.large])
             }
         }
     }
@@ -1336,7 +1512,7 @@ private struct MapPOIPickerSheet: View {
             RondPOIPickerMKMapView(
                     originCoordinate: stay.coordinate,
                     originTitle: stay.displayName,
-                    originSubtitle: [stay.city, stay.region].compactMap { $0?.nilIfEmpty }.removingDuplicates().joined(separator: " "),
+                    originSubtitle: [stay.cityDistrictText ?? stay.city, stay.district == nil ? stay.region : nil].compactMap { $0?.nilIfEmpty }.removingDuplicates().joined(separator: " "),
                     originRadius: currentRadius,
                     onLookupStart: {
                         isLookingUp = true
@@ -1357,13 +1533,16 @@ private struct MapPOIPickerSheet: View {
                                 .foregroundColor(.secondary)
                             Spacer()
                         } else if let picked {
+                            let hasCategory = (picked.categoryRaw?.isEmpty == false)
+                            let pickedTint: Color = hasCategory ? PlaceCategory.displayTint(forRawValue: picked.categoryRaw) : .gray
+                            let pickedSymbol = hasCategory ? PlaceCategory.displaySymbol(forRawValue: picked.categoryRaw) : "mappin"
                             ZStack {
                                 Circle()
-                                    .fill(picked.category.tint.opacity(0.18))
+                                    .fill(pickedTint.opacity(0.18))
                                     .frame(width: 40, height: 40)
-                                Image(systemName: picked.category.symbol)
+                                Image(systemName: pickedSymbol)
                                     .font(.system(size: 17, weight: .semibold))
-                                    .foregroundColor(picked.category.tint)
+                                    .foregroundColor(pickedTint)
                             }
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(picked.name)
@@ -1661,12 +1840,9 @@ private struct StayTimeAdjustSheet: View {
     }
 
     private var previewRangeText: String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M月d日 HH:mm"
-        let s = f.string(from: arrival)
+        let s = Formatters.string(arrival, format: "M月d日 HH:mm")
         if isStillHere { return "\(s) – 现在" }
-        return "\(s) – \(f.string(from: departure))"
+        return "\(s) – \(Formatters.string(departure, format: "M月d日 HH:mm"))"
     }
 
     var body: some View {
@@ -1747,7 +1923,6 @@ private struct StayTimeAdjustSheet: View {
                 }
             }
         }
-        .presentationDetents([.large])
     }
 }
 
@@ -1854,12 +2029,36 @@ struct PlaceRuleEditorSheet: View {
     @State private var driftPoints: [CLLocationCoordinate2D] = []
     @State private var hasLoaded = false
 
+    private enum RuleDialog: Identifiable {
+        case ignorePlace
+        case confirmSaveScope(nearbyCount: Int)
+
+        var id: String {
+            switch self {
+            case .ignorePlace: return "ignorePlace"
+            case .confirmSaveScope(let count): return "saveScope.\(count)"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .ignorePlace: return "忽略这个地点？"
+            case .confirmSaveScope: return "是否同步更新附近历史记录？"
+            }
+        }
+    }
+
+    private enum RuleSheet: Identifiable {
+        case mapAdjust
+        case mergePlace
+        var id: Int { self == .mapAdjust ? 0 : 1 }
+    }
+
     @State private var isEditingRadius = false
     @State private var showRenameAlert = false
     @State private var renameDraft = ""
-    @State private var showMapAdjust = false
-    @State private var showMergeSheet = false
-    @State private var showIgnoreConfirm = false
+    @State private var activeSheet: RuleSheet?
+    @State private var activeDialog: RuleDialog?
 
     private let quickDwellOptions = [5, 10, 15, 20, 30]
 
@@ -1874,7 +2073,7 @@ struct PlaceRuleEditorSheet: View {
     var body: some View {
         let coord = effectiveCoord
         let visits = store.visitCount(near: coord, radius: radius)
-        let regionText = [stay.city, stay.region].compactMap { $0?.nilIfEmpty }.removingDuplicates().joined(separator: " ")
+        let regionText = [stay.cityDistrictText ?? stay.city, stay.district == nil ? stay.region : nil].compactMap { $0?.nilIfEmpty }.removingDuplicates().joined(separator: " ")
 
         NavigationStack {
             ScrollView {
@@ -1983,7 +2182,7 @@ struct PlaceRuleEditorSheet: View {
                             showRenameAlert = true
                         }
                         rondActionTile(title: "调整位置", symbol: "mappin.and.ellipse") {
-                            showMapAdjust = true
+                            activeSheet = .mapAdjust
                         }
                         rondActionTile(title: "在地图打开", symbol: "arrow.up.forward.app") {
                             let item = MKMapItem(placemark: MKPlacemark(coordinate: coord.onMap))
@@ -1998,18 +2197,18 @@ struct PlaceRuleEditorSheet: View {
                                 Label("重命名", systemImage: "character.cursor.ibeam")
                             }
                             Button {
-                                showMapAdjust = true
+                                activeSheet = .mapAdjust
                             } label: {
                                 Label("调整位置", systemImage: "mappin.and.ellipse")
                             }
                             Button {
-                                showMergeSheet = true
+                                activeSheet = .mergePlace
                             } label: {
                                 Label("合并到其他地点", systemImage: "arrow.triangle.merge")
                             }
                             Divider()
                             Button(role: .destructive) {
-                                showIgnoreConfirm = true
+                                activeDialog = .ignorePlace
                             } label: {
                                 Label("忽略地点", systemImage: "eye.slash")
                             }
@@ -2143,46 +2342,70 @@ struct PlaceRuleEditorSheet: View {
                     let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { return }
                     placeName = trimmed
-                    store.renameNearby(stay, to: trimmed, categoryRaw: stay.categoryRaw, updateCategory: false, note: stay.note)
-                    Haptics.success()
-                }
-            } message: {
-                Text("会同步更新该地点范围内的历史到访名称。")
-            }
-            .confirmationDialog("忽略这个地点？", isPresented: $showIgnoreConfirm, titleVisibility: .visible) {
-                Button("忽略并恢复初始数据", role: .destructive) {
-                    store.resetPlaceToOriginal(stay, ruleID: ruleID)
-                    engine.refreshPlaceRuleFences()
-                    Haptics.success()
-                    dismiss()
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("忽略后，将移除此前修改的名称、地点类型和自定义规则，恢复为当初自动识别的初始数据。")
-            }
-            .sheet(isPresented: $showMapAdjust) {
-                MapPOIPickerSheet(stay: stay, currentRadius: radius) { picked in
-                    centerCoord = picked.coordinate
-                    if !picked.name.isEmpty && picked.name != "所选位置" {
-                        placeName = picked.name
-                    }
-                    driftPoints = showDriftPoints
-                        ? store.historicalDriftPoints(around: picked.coordinate, searchRadius: 600)
-                        : []
                     Haptics.selection()
                 }
+            } message: {
+                Text("点击右上角「保存」后生效，届时可选择是否同步更新附近历史记录。")
             }
-            .sheet(isPresented: $showMergeSheet) {
-                MergePlacePickerSheet(
-                    sourceStay: stay,
-                    sourceRuleID: ruleID,
-                    sourceName: activeTitle,
-                    sourceCoord: effectiveCoord
-                ) { target in
-                    store.mergePlace(from: stay, sourceRuleID: ruleID, into: target)
-                    engine.refreshPlaceRuleFences()
-                    Haptics.success()
-                    dismiss()
+            .confirmationDialog(
+                activeDialog?.title ?? "",
+                isPresented: Binding(get: { activeDialog != nil }, set: { if !$0 { activeDialog = nil } }),
+                titleVisibility: .visible,
+                presenting: activeDialog
+            ) { dialog in
+                switch dialog {
+                case .ignorePlace:
+                    Button("忽略并恢复初始数据", role: .destructive) {
+                        store.resetPlaceToOriginal(stay, ruleID: ruleID)
+                        engine.refreshPlaceRuleFences()
+                        activeDialog = nil
+                        Haptics.success()
+                        dismiss()
+                    }
+                case .confirmSaveScope(let nearbyCount):
+                    Button("仅修改这一次与地点规则") {
+                        activeDialog = nil
+                        commitRuleSave(updateNearbyHistory: false)
+                    }
+                    Button("同时更新附近 \(nearbyCount) 条历史记录") {
+                        activeDialog = nil
+                        commitRuleSave(updateNearbyHistory: true)
+                    }
+                }
+                Button("取消", role: .cancel) { activeDialog = nil }
+            } message: { dialog in
+                switch dialog {
+                case .ignorePlace:
+                    Text("忽略后，将移除此前修改的名称、地点类型和自定义规则，恢复为当初自动识别的初始数据。")
+                case .confirmSaveScope(let nearbyCount):
+                    Text("当前范围内已有 \(nearbyCount) 条历史到访记录。若只是本次相邻地点识别有误，可选择「仅修改这一次与地点规则」。")
+                }
+            }
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .mapAdjust:
+                    MapPOIPickerSheet(stay: stay, currentRadius: radius) { picked in
+                        centerCoord = picked.coordinate
+                        if !picked.name.isEmpty && picked.name != "所选位置" {
+                            placeName = picked.name
+                        }
+                        driftPoints = showDriftPoints
+                            ? store.historicalDriftPoints(around: picked.coordinate, searchRadius: 600)
+                            : []
+                        Haptics.selection()
+                    }
+                case .mergePlace:
+                    MergePlacePickerSheet(
+                        sourceStay: stay,
+                        sourceRuleID: ruleID,
+                        sourceName: activeTitle,
+                        sourceCoord: effectiveCoord
+                    ) { target in
+                        store.mergePlace(from: stay, sourceRuleID: ruleID, into: target)
+                        engine.refreshPlaceRuleFences()
+                        Haptics.success()
+                        dismiss()
+                    }
                 }
             }
             .onAppear {
@@ -2214,7 +2437,6 @@ struct PlaceRuleEditorSheet: View {
                 }
             }
         }
-        .presentationDetents([.large])
     }
 
     private var currentCategoryRaw: String? {
@@ -2343,6 +2565,25 @@ struct PlaceRuleEditorSheet: View {
         let finalCatRaw = currentCategoryRaw
         let newLoc = CLLocation(latitude: effectiveCoord.latitude, longitude: effectiveCoord.longitude)
         let coordMoved = newLoc.distance(from: stay.location) > 1
+        let stayMissingRuleCategory = (finalCatRaw != nil && stay.categoryRaw != finalCatRaw)
+        let hasMetadataChange = (finalName != stay.displayName || categoryModified || stayMissingRuleCategory || coordMoved)
+        if hasMetadataChange {
+            let nearbyCount = store.nearbyOtherStaysCount(for: stay, radius: radius)
+            if nearbyCount > 0 {
+                activeDialog = .confirmSaveScope(nearbyCount: nearbyCount)
+                return
+            }
+        }
+        commitRuleSave(updateNearbyHistory: false)
+    }
+
+    private func commitRuleSave(updateNearbyHistory: Bool) {
+        let finalName = activeTitle
+        let finalCatRaw = currentCategoryRaw
+        let newLoc = CLLocation(latitude: effectiveCoord.latitude, longitude: effectiveCoord.longitude)
+        let coordMoved = newLoc.distance(from: stay.location) > 1
+        let stayMissingRuleCategory = (finalCatRaw != nil && stay.categoryRaw != finalCatRaw)
+        let shouldUpdateCategory = categoryModified || stayMissingRuleCategory
         let rule = PlaceRule(
             id: ruleID ?? UUID(),
             name: finalName,
@@ -2361,8 +2602,25 @@ struct PlaceRuleEditorSheet: View {
             store.upsertStay(live)
             targetStay = live
         }
-        if finalName != stay.displayName || categoryModified || coordMoved {
-            store.renameNearby(targetStay, to: finalName, categoryRaw: finalCatRaw, updateCategory: categoryModified, note: targetStay.note)
+        if finalName != stay.displayName || shouldUpdateCategory || coordMoved {
+            if updateNearbyHistory {
+                store.renameNearby(
+                    targetStay,
+                    to: finalName,
+                    categoryRaw: finalCatRaw,
+                    updateCategory: shouldUpdateCategory,
+                    note: targetStay.note,
+                    radius: radius
+                )
+            } else {
+                store.updateSingleStay(
+                    targetStay,
+                    to: finalName,
+                    categoryRaw: finalCatRaw,
+                    updateCategory: shouldUpdateCategory,
+                    note: targetStay.note
+                )
+            }
         }
         engine.refreshPlaceRuleFences()
         Haptics.success()
@@ -2374,6 +2632,7 @@ struct PlaceRuleEditorSheet: View {
 
 private struct MergePlacePickerSheet: View {
     @EnvironmentObject private var store: DataStore
+    @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
     @Environment(\.dismiss) private var dismiss
 
     let sourceStay: Stay
@@ -2421,13 +2680,14 @@ private struct MergePlacePickerSheet: View {
                             pendingTarget = item
                         } label: {
                             HStack(spacing: 12) {
-                                let cat = PlaceCategory(rawValue: item.categoryRaw)
-                                let tint: Color = item.categoryRaw != nil ? cat.tint : .gray
+                                let hasCategory = (item.categoryRaw?.isEmpty == false)
+                                let tint: Color = hasCategory ? PlaceCategory.displayTint(forRawValue: item.categoryRaw) : .gray
+                                let symbol = hasCategory ? PlaceCategory.displaySymbol(forRawValue: item.categoryRaw) : "mappin"
                                 ZStack {
                                     Circle()
                                         .fill(tint.opacity(0.16))
                                         .frame(width: 36, height: 36)
-                                    Image(systemName: item.categoryRaw != nil ? cat.symbol : "mappin")
+                                    Image(systemName: symbol)
                                         .font(.system(size: 15, weight: .semibold))
                                         .foregroundColor(tint)
                                 }
@@ -2497,7 +2757,6 @@ private struct MergePlacePickerSheet: View {
                 isLoading = false
             }
         }
-        .presentationDetents([.large])
     }
 
     private nonisolated static func fastMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double) -> Double {
@@ -2681,6 +2940,12 @@ private struct RondStayRadiusMapView: UIViewRepresentable {
         map.isZoomEnabled = isInteractive
         map.delegate = context.coordinator
         return map
+    }
+
+    static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
+        map.removeOverlays(map.overlays)
+        map.removeAnnotations(map.annotations)
+        map.delegate = nil
     }
 
     func updateUIView(_ map: MKMapView, context: Context) {
@@ -2877,15 +3142,12 @@ private struct StayNoteComposerSheet: View {
     }
 
     private var timeRangeText: String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M月d日 HH:mm"
-        let start = f.string(from: stay.arrival)
+        let start = Formatters.string(stay.arrival, format: "M月d日 HH:mm")
         guard let dep = stay.departure else { return "\(start) – 现在" }
         if Calendar.current.isDate(stay.arrival, inSameDayAs: dep) {
             return "\(start) – \(Formatters.timeHM(dep))"
         }
-        return "\(start) – \(f.string(from: dep))"
+        return "\(start) – \(Formatters.string(dep, format: "M月d日 HH:mm"))"
     }
 
     var body: some View {
@@ -3059,3 +3321,249 @@ private enum SkyAstronomy {
         }
     }
 }
+
+#if DEBUG
+private struct DebugAppleRawDataSheet: View {
+    @EnvironmentObject private var tagger: PlaceTagger
+    @Environment(\.dismiss) private var dismiss
+
+    let stay: Stay
+    @State private var inspection: PlaceTagger.DebugAppleRawInspection?
+    @State private var isLoading = true
+    @State private var copied = false
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if isLoading {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("正在实时查询苹果 POI 与反地理编码接口…")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let data = inspection {
+                    List {
+                        Section("最终判定结论") {
+                            LabeledContent("当前保存名称", value: stay.displayName)
+                            LabeledContent("本次算法选中") {
+                                Text(data.finalPickedName)
+                                    .fontWeight(.semibold)
+                                    .foregroundColor(.blue)
+                            }
+                            Text(data.finalDecisionReason)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(String(format: "WGS-84: %.6f, %.6f", data.wgs84.latitude, data.wgs84.longitude))
+                                Text(String(format: "GCJ-02 (查询用): %.6f, %.6f", data.gcj02.latitude, data.gcj02.longitude))
+                            }
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(.secondary)
+                        }
+
+                        Section {
+                            if let err = data.amapError {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundColor(data.amapConfigured ? .red : .secondary)
+                            }
+                            if data.amapPOIs.isEmpty && data.amapConfigured && data.amapError == nil {
+                                Text("高德 120m 范围未返回周边商户")
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                            } else {
+                                ForEach(data.amapPOIs.prefix(20)) { item in
+                                    poiRow(item, scoreLabel: "加权 \(Int(item.effectiveScore.rounded()))m")
+                                }
+                            }
+                        } header: {
+                            Text("接口 0：高德 Web 服务 120m 商户（共 \(data.amapPOIs.count) 条）")
+                        }
+
+                        Section {
+                            if let err = data.poi45Error {
+                                Text("查询异常: \(err)").font(.caption).foregroundColor(.red)
+                            }
+                            if data.poi45.isEmpty {
+                                Text("苹果 45m 范围未返回任何 POI")
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                            } else {
+                                ForEach(data.poi45) { item in
+                                    poiRow(item, scoreLabel: "加权 \(Int(item.effectiveScore.rounded()))m")
+                                }
+                            }
+                        } header: {
+                            Text("接口 1A：周边 45m POI（共 \(data.poi45.count) 条）")
+                        } footer: {
+                            Text("按真实距离从近到远列出；小区/建筑类名称会加 +25m 惩罚，优先选中具体底商。")
+                        }
+
+                        Section {
+                            if let err = data.poi120Error {
+                                Text("查询异常: \(err)").font(.caption).foregroundColor(.red)
+                            }
+                            if data.poi120.isEmpty {
+                                Text("苹果 120m 范围未返回任何 POI")
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                            } else {
+                                ForEach(data.poi120) { item in
+                                    poiRow(item, scoreLabel: "评分 \(Int(item.effectiveScore.rounded()))")
+                                }
+                            }
+                        } header: {
+                            Text("接口 1B：周边 120m POI（共 \(data.poi120.count) 条）")
+                        }
+
+                        Section {
+                            if let err = data.poi120FilterAllError {
+                                Text("查询异常: \(err)").font(.caption).foregroundColor(.red)
+                            }
+                            if data.poi120FilterAll.isEmpty {
+                                Text("无返回")
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                            } else {
+                                ForEach(data.poi120FilterAll.prefix(15)) { item in
+                                    poiRow(item, scoreLabel: "实距 \(Int(item.distanceMeters.rounded()))m")
+                                }
+                            }
+                        } header: {
+                            Text("对照 1C：120m + filter=.includingAll（共 \(data.poi120FilterAll.count) 条）")
+                        }
+
+                        Section {
+                            if let err = data.searchByStreetError {
+                                Text("查询异常: \(err)").font(.caption).foregroundColor(.red)
+                            }
+                            if data.searchByStreet.isEmpty {
+                                Text("无返回")
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                            } else {
+                                ForEach(data.searchByStreet.prefix(15)) { item in
+                                    poiRow(item, scoreLabel: "实距 \(Int(item.distanceMeters.rounded()))m")
+                                }
+                            }
+                        } header: {
+                            Text("对照 1D：MKLocalSearch「\(data.searchByStreetQuery)」160m（共 \(data.searchByStreet.count) 条）")
+                        }
+
+                        Section {
+                            if let err = data.searchByStoreError {
+                                Text("查询异常: \(err)").font(.caption).foregroundColor(.red)
+                            }
+                            if data.searchByStore.isEmpty {
+                                Text("无返回")
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                            } else {
+                                ForEach(data.searchByStore.prefix(15)) { item in
+                                    poiRow(item, scoreLabel: "实距 \(Int(item.distanceMeters.rounded()))m")
+                                }
+                            }
+                        } header: {
+                            Text("对照 1E：MKLocalSearch「店」160m（共 \(data.searchByStore.count) 条）")
+                        }
+
+                        Section {
+                            if let err = data.geocodeError {
+                                Text("查询异常: \(err)").font(.caption).foregroundColor(.red)
+                            }
+                            ForEach(Array(data.geocodeFields.enumerated()), id: \.offset) { _, row in
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text(row.key)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundColor(.secondary)
+                                    Spacer(minLength: 8)
+                                    Text(row.value)
+                                        .font(.caption)
+                                        .foregroundColor(.primary)
+                                        .multilineTextAlignment(.trailing)
+                                }
+                            }
+                        } header: {
+                            Text("接口 2：CLGeocoder 反地理编码原始字段")
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                }
+            }
+            .navigationTitle("苹果接口原始数据")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    if let data = inspection {
+                        Button(copied ? "已复制 ✓" : "复制") {
+                            UIPasteboard.general.string = data.formattedText()
+                            Haptics.success()
+                            copied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                copied = false
+                            }
+                        }
+                    }
+                }
+            }
+            .task {
+                isLoading = true
+                inspection = await tagger.debugInspectRawAppleData(for: stay)
+                isLoading = false
+            }
+        }
+    }
+
+    private func poiRow(_ item: PlaceTagger.DebugRawPOIItem, scoreLabel: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(item.name)
+                    .font(.subheadline.weight(item.isSelected ? .bold : .medium))
+                    .foregroundColor(item.isExcludedUtility ? .secondary : .primary)
+                Spacer(minLength: 4)
+                Text("\(Int(item.distanceMeters.rounded()))m")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundColor(.blue)
+            }
+            HStack(spacing: 6) {
+                Text("\(item.categoryTitle) (\(item.categoryRaw ?? "nil"))")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(scoreLabel)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundColor(.secondary)
+            }
+            if item.isSelected || item.isResidentialPenalized || item.isExcludedUtility {
+                HStack(spacing: 6) {
+                    if item.isSelected {
+                        badgePill("✓ 最终选中", color: .green)
+                    }
+                    if item.isResidentialPenalized {
+                        badgePill("小区/建筑 +25m降权", color: .orange)
+                    }
+                    if item.isExcludedUtility {
+                        badgePill("已过滤(公共设施)", color: .gray)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func badgePill(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundColor(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
+    }
+}
+#endif

@@ -5,10 +5,32 @@ SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 REPO_ROOT="$( cd "$SCRIPT_DIR/.." && pwd )"
 BUNDLE_ID="${BUNDLE_ID:-com.waytrace.ios16}"
 APP_NAME="${APP_NAME:-漫迹16}"
-APP_VERSION="${APP_VERSION:-1.5.6}"
+APP_VERSION="${APP_VERSION:-1.8.39}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(date +%y%m%d%H%M)}"
-IPA_NAME="${IPA_NAME:-Waytrace-iOS16-TrollStore.ipa}"
-OUTPUT_IPA="$SCRIPT_DIR/$IPA_NAME"
+if [ -z "${IPA_NAME:-}" ]; then
+    if [[ "$BUNDLE_ID" == *.test ]]; then
+        IPA_NAME="漫迹测试-${APP_VERSION}.ipa"
+    else
+        IPA_NAME="漫迹-${APP_VERSION}.ipa"
+    fi
+fi
+OUTPUT_DIR="${OUTPUT_DIR:-$REPO_ROOT/IPAs}"
+mkdir -p "$OUTPUT_DIR"
+OUTPUT_IPA="$OUTPUT_DIR/$IPA_NAME"
+if [ -z "${URL_SCHEME:-}" ]; then
+    if [[ "$BUNDLE_ID" == *.test ]]; then
+        URL_SCHEME="waytrace16test"
+    else
+        URL_SCHEME="waytrace16"
+    fi
+fi
+if [ -z "${ENABLE_DEBUG:-}" ]; then
+    if [[ "$BUNDLE_ID" == *.test ]]; then
+        ENABLE_DEBUG="1"
+    else
+        ENABLE_DEBUG="0"
+    fi
+fi
 
 echo "=========================================="
 echo "🚀 开始本地编译 ${APP_NAME} v${APP_VERSION} (${BUILD_NUMBER}) [${BUNDLE_ID}] IPA..."
@@ -71,9 +93,16 @@ if [ "${#SWIFT_FILES[@]}" -eq 0 ]; then
     exit 1
 fi
 
-echo "📦 正在编译 ${#SWIFT_FILES[@]} 个 Swift 源文件 (arm64-apple-ios16.0, Release)..."
+SWIFT_EXTRA_FLAGS=()
+BUILD_MODE_LABEL="Release"
+if [ "$ENABLE_DEBUG" = "1" ]; then
+    SWIFT_EXTRA_FLAGS+=("-D" "DEBUG")
+    BUILD_MODE_LABEL="Release + DEBUG 调试工具"
+fi
+echo "📦 正在编译 ${#SWIFT_FILES[@]} 个 Swift 源文件 (arm64-apple-ios16.0, ${BUILD_MODE_LABEL})..."
 xcrun --sdk iphoneos swiftc \
     -O \
+    "${SWIFT_EXTRA_FLAGS[@]+"${SWIFT_EXTRA_FLAGS[@]}"}" \
     -swift-version 5 \
     -target arm64-apple-ios16.0 \
     -sdk "$SDK_PATH" \
@@ -82,6 +111,95 @@ xcrun --sdk iphoneos swiftc \
     -lsqlite3 \
     "${SWIFT_FILES[@]}" \
     -o "$APP_DIR/Waytrace16"
+
+# 4.2 提取并编译 AppIntents 元数据（使 iOS 16 系统「快捷指令」原生识别 锁定当前停留点 / 恢复定位记录）
+INTENTS_SWIFT="$SCRIPT_DIR/Sources/Services/WaytraceIntents.swift"
+if [ -f "$INTENTS_SWIFT" ] && xcrun --find appintentsmetadataprocessor >/dev/null 2>&1; then
+    echo "⚡️ 正在编译 AppIntents 快捷指令元数据..."
+    CONST_VALS_PATH="$WORK_DIR/WaytraceIntents.swiftconstvalues"
+    PROTOCOLS_JSON="$WORK_DIR/const_protocols.json"
+    printf '["AppIntent","AppShortcutsProvider","AppEntity","AppEnum"]\n' > "$PROTOCOLS_JSON"
+    OTHER_SWIFT_FILES=()
+    for f in "${SWIFT_FILES[@]}"; do
+        if [ "$f" != "$INTENTS_SWIFT" ]; then
+            OTHER_SWIFT_FILES+=("$f")
+        fi
+    done
+    xcrun --sdk iphoneos swiftc \
+        -frontend -typecheck \
+        "${SWIFT_EXTRA_FLAGS[@]+"${SWIFT_EXTRA_FLAGS[@]}"}" \
+        -swift-version 5 \
+        -target arm64-apple-ios16.0 \
+        -sdk "$SDK_PATH" \
+        -parse-as-library \
+        -module-name Waytrace16 \
+        -const-gather-protocols-file "$PROTOCOLS_JSON" \
+        -emit-const-values-path "$CONST_VALS_PATH" \
+        -primary-file "$INTENTS_SWIFT" \
+        "${OTHER_SWIFT_FILES[@]}" || true
+
+    if [ -f "$CONST_VALS_PATH" ]; then
+        SRC_LIST="$WORK_DIR/sources.list"
+        CONST_LIST="$WORK_DIR/constvals.list"
+        printf '%s\n' "$INTENTS_SWIFT" > "$SRC_LIST"
+        printf '%s\n' "$CONST_VALS_PATH" > "$CONST_LIST"
+        TOOLCHAIN_DIR="$(dirname "$(dirname "$(xcrun --find appintentsmetadataprocessor)")")"
+        XCODE_VER="$(xcodebuild -version 2>/dev/null | awk '/Build version/{print $3}' || echo '16F6')"
+        xcrun appintentsmetadataprocessor \
+            --output "$APP_DIR" \
+            --toolchain-dir "$TOOLCHAIN_DIR" \
+            --module-name Waytrace16 \
+            --sdk-root "$SDK_PATH" \
+            --xcode-version "${XCODE_VER:-16F6}" \
+            --platform-family iOS \
+            --deployment-target 16.0 \
+            --target-triple arm64-apple-ios16.0 \
+            --source-file-list "$SRC_LIST" \
+            --swift-const-vals-list "$CONST_LIST" \
+            --no-app-shortcuts-localization \
+            --force || echo "⚠️ AppIntents 元数据提取警告（已保留 URL Scheme 兜底）"
+    fi
+fi
+
+# 4.5 编译锁屏实时活动小组件扩展（Waytrace16Widgets.appex）
+WIDGET_SWIFT="$SCRIPT_DIR/Widgets/WaytraceLiveActivityWidget.swift"
+SHARED_ATTRS="$SCRIPT_DIR/Sources/Shared/TrackingActivityAttributes.swift"
+WIDGET_PLIST="$SCRIPT_DIR/Widgets/Info.plist"
+APPEX_DIR="$APP_DIR/PlugIns/Waytrace16Widgets.appex"
+if [ -f "$WIDGET_SWIFT" ] && [ -f "$SHARED_ATTRS" ] && [ -f "$WIDGET_PLIST" ]; then
+    echo "🧩 正在编译锁屏实时活动扩展 Waytrace16Widgets.appex (arm64-apple-ios16.1)..."
+    mkdir -p "$APPEX_DIR"
+    xcrun --sdk iphoneos swiftc \
+        -O \
+        -swift-version 5 \
+        -target arm64-apple-ios16.1 \
+        -sdk "$SDK_PATH" \
+        -application-extension \
+        -parse-as-library \
+        -module-name Waytrace16Widgets \
+        -Xlinker -e -Xlinker _NSExtensionMain \
+        -framework WidgetKit \
+        -framework SwiftUI \
+        -framework ActivityKit \
+        "$SHARED_ATTRS" \
+        "$WIDGET_SWIFT" \
+        -o "$APPEX_DIR/Waytrace16Widgets"
+
+    sed \
+        -e 's/\$(EXECUTABLE_NAME)/Waytrace16Widgets/g' \
+        -e "s/\$(PRODUCT_BUNDLE_IDENTIFIER)/${BUNDLE_ID}.widgets/g" \
+        -e 's/\$(PRODUCT_NAME)/Waytrace16Widgets/g' \
+        -e "s/\$(MARKETING_VERSION)/$APP_VERSION/g" \
+        -e "s/\$(CURRENT_PROJECT_VERSION)/$BUILD_NUMBER/g" \
+        "$WIDGET_PLIST" > "$APPEX_DIR/Info.plist"
+
+    /usr/libexec/PlistBuddy -c "Delete :CFBundleSupportedPlatforms" "$APPEX_DIR/Info.plist" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Add :CFBundleSupportedPlatforms array" "$APPEX_DIR/Info.plist"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleSupportedPlatforms:0 string iPhoneOS" "$APPEX_DIR/Info.plist"
+    /usr/libexec/PlistBuddy -c "Delete :UIDeviceFamily" "$APPEX_DIR/Info.plist" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Add :UIDeviceFamily array" "$APPEX_DIR/Info.plist"
+    /usr/libexec/PlistBuddy -c "Add :UIDeviceFamily:0 integer 1" "$APPEX_DIR/Info.plist"
+fi
 
 # 5. 生成替换完构建变量的 Info.plist 与 PkgInfo
 echo "📝 正在写入 Info.plist..."
@@ -94,6 +212,8 @@ sed \
     "$SCRIPT_DIR/Sources/Info.plist" > "$APP_DIR/Info.plist"
 
 /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $APP_NAME" "$APP_DIR/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleURLTypes:0:CFBundleURLName $BUNDLE_ID" "$APP_DIR/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleURLTypes:0:CFBundleURLSchemes:0 $URL_SCHEME" "$APP_DIR/Info.plist" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c "Delete :MinimumOSVersion" "$APP_DIR/Info.plist" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c "Add :MinimumOSVersion string 16.0" "$APP_DIR/Info.plist"
 /usr/libexec/PlistBuddy -c "Delete :CFBundleSupportedPlatforms" "$APP_DIR/Info.plist" 2>/dev/null || true
@@ -172,9 +292,17 @@ fi
 
 find "$APP_DIR" -name ".DS_Store" -delete 2>/dev/null || true
 
-# 8. Ad-Hoc 伪签名（TrollStore 兼容）
+# 8. Ad-Hoc 伪签名（TrollStore 兼容：先签 .appex 扩展再签主 App）
 echo "🔏 正在进行 Ad-Hoc 伪签名..."
-codesign --force --deep --sign - "$APP_DIR"
+if [ -d "$APPEX_DIR" ]; then
+    codesign --force --sign - "$APPEX_DIR"
+fi
+ENTITLEMENTS_PLIST="$SCRIPT_DIR/Sources/Waytrace16.entitlements"
+if [ -f "$ENTITLEMENTS_PLIST" ]; then
+    codesign --force --sign - --entitlements "$ENTITLEMENTS_PLIST" "$APP_DIR"
+else
+    codesign --force --deep --sign - "$APP_DIR"
+fi
 
 # 9. 打包为 IPA
 echo "📦 正在打包 IPA..."

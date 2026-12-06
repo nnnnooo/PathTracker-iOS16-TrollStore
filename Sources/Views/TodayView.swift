@@ -1,9 +1,11 @@
 import SwiftUI
 import CoreLocation
 import CoreMotion
+import UniformTypeIdentifiers
 
 struct TodayView: View {
     @Binding var showingSettings: Bool
+    var isTabActive: Bool = true
     @EnvironmentObject private var store: DataStore
     @EnvironmentObject private var engine: LocationEngine
     @EnvironmentObject private var tagger: PlaceTagger
@@ -17,17 +19,21 @@ struct TodayView: View {
     private enum ActiveSheet: Identifiable {
         case datePicker
         case newRecording
-        case stay(Stay)
+        case addVisit
         case move([TrackChunk])
+        case gpxShare(GPXShareItem)
+        case mergeStays
 
         var id: String {
             switch self {
             case .datePicker: return "datePicker"
             case .newRecording: return "newRecording"
-            case .stay(let s): return "stay-\(s.id.uuidString)"
+            case .addVisit: return "addVisit"
             case .move(let cs):
                 let firstID = cs.first?.id.uuidString ?? "empty"
                 return "move-\(firstID)-\(cs.count)"
+            case .gpxShare(let item): return "gpx-\(item.id.uuidString)"
+            case .mergeStays: return "mergeStays"
             }
         }
     }
@@ -35,9 +41,9 @@ struct TodayView: View {
     @State private var selectedDate = Date()
     @State private var activeSheet: ActiveSheet?
     @State private var showFullScreenMap = false
+    @State private var startsFullScreenReplay = false
     @State private var dayShareCardURL: URL?
     @State private var daySteps: Int?
-    @State private var dayGPXShareItem: GPXShareItem?
     @State private var showNoTrackAlert = false
     /// 点击顶部状态胶囊展开详细状态说明（递增触发计数，保证每次点击必弹）
     @State private var statusPopoverTrigger = 0
@@ -45,38 +51,87 @@ struct TodayView: View {
     @State private var mapCenterUserToken = 0
     /// 苹果地图同款蓝点跟随开关（拖动地图自动解除）
     @State private var isFollowingUser = false
+    /// 手动合并停留多选模式（参考 Rond 合并到访记录）
+    @State private var isMergingStays = false
+    @State private var selectedMergeStayIDs: Set<UUID> = []
+    @State private var cachedOnThisDayMemories: [MemoriesEngine.OnThisDayMemory] = []
+    @State private var cachedReunionMoment: MemoriesEngine.ReunionMoment?
 
     private var isToday: Bool { Calendar.current.isDateInToday(selectedDate) }
     private var todayKey: String { LocationDiagnostics.currentDayKey() }
-    private var dayChunks: [TrackChunk] { store.chunks(on: selectedDate) }
-    private var dayStays: [Stay] { store.stays(on: selectedDate) }
-    private var onThisDayMemories: [MemoriesEngine.OnThisDayMemory] {
-        MemoriesEngine.onThisDay(date: selectedDate, stays: store.stays)
+    private var dayChunks: [TrackChunk] {
+        store.chunks(on: selectedDate).filter { $0.endDate >= $0.startDate }
     }
-    private var reunionMoment: MemoriesEngine.ReunionMoment? {
-        isToday ? MemoriesEngine.reunion(todayStays: dayStays, allStays: store.stays) : nil
+    private var dayStays: [Stay] { store.stays(on: selectedDate) }
+    private var memoriesTaskKey: String {
+        // 「那年今日」与「久别重逢」仅在查看今天时展示，历史日期不再反复触发全量扫描
+        isToday ? "today-\(todayKey)-\(store.stays.count)" : "history"
     }
     private var dayDistance: Double {
         let saved = dayChunks.reduce(0) { $0 + $1.distance }
         let live = isToday ? TrackPoint.distance(of: engine.pendingPoints) : 0
         return saved + live
     }
+    private var isDebugSimActive: Bool {
+        #if DEBUG
+        return isToday && (engine.debugSimStatus != nil || engine.debugJoystickActive)
+        #else
+        return false
+        #endif
+    }
+
+    private var isDebugWalkerActive: Bool {
+        #if DEBUG
+        return isToday && engine.debugJoystickActive
+        #else
+        return false
+        #endif
+    }
+
+    private var debugWalkerIsMoving: Bool {
+        #if DEBUG
+        return engine.debugJoystickMoving
+        #else
+        return false
+        #endif
+    }
+
+    private var debugWalkerSpeed: Double {
+        #if DEBUG
+        return engine.debugJoystickSpeedKmh
+        #else
+        return 0
+        #endif
+    }
 
     var body: some View {
         NavigationStack {
+            ScrollViewReader { scrollProxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 16) {
+                    Color.clear
+                        .frame(height: 0)
+                        .id("todayScrollTop")
+
                     if isToday {
                         trackingStatusCard
-                        if let reunion = reunionMoment, dismissedReunionKey != todayKey {
+                        if let reunion = cachedReunionMoment, dismissedReunionKey != todayKey {
                             reunionCard(reunion)
                         }
-                        if showOnThisDay, !onThisDayMemories.isEmpty {
+                        if showOnThisDay, !cachedOnThisDayMemories.isEmpty {
                             onThisDaySection
                         }
                     }
 
                     mapCard
+                    #if DEBUG
+                    if isToday {
+                        DebugLocationSimulatorBar(onOpenJoystickMap: {
+                            showFullScreenMap = true
+                        })
+                        DebugDiagnosticsCard(isActive: isTabActive)
+                    }
+                    #endif
                     metricsBar
                     timelineSection
 
@@ -86,20 +141,56 @@ struct TodayView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
-                .padding(.bottom, isToday ? 24 : 76)
+                .padding(.bottom, (isToday && !isMergingStays) ? 24 : 84)
             }
             .scrollIndicators(.hidden)
             .background(Color(.systemGroupedBackground))
+            .onChange(of: selectedDate) { _ in
+                scrollProxy.scrollTo("todayScrollTop", anchor: .top)
+            }
             .simultaneousGesture(
-                DragGesture(minimumDistance: 35)
+                // [第一轮修复] 收紧左右滑切天手势阈值并排除弹窗开启态，避免横向滚动「那年今日」或时间线照片条时误触发切天导致按钮点击失效
+                DragGesture(minimumDistance: 48)
                     .onEnded { value in
+                        guard !isMergingStays, activeSheet == nil, !showFullScreenMap else { return }
                         let dx = value.translation.width, dy = value.translation.height
-                        guard abs(dx) > 90, abs(dx) > abs(dy) * 2 else { return }
+                        guard abs(dx) > 120, abs(dx) > abs(dy) * 2.8 else { return }
                         shift(by: dx > 0 ? -1 : 1)
                     }
             )
             .overlay(alignment: .bottom) {
-                if !isToday {
+                if isMergingStays {
+                    HStack(spacing: 12) {
+                        Text("已选 \(selectedMergeStayIDs.count) 项")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.secondary)
+                            .monospacedDigit()
+                        Spacer()
+                        Button {
+                            Haptics.medium()
+                            activeSheet = .mergeStays
+                        } label: {
+                            Label("合并 (\(selectedMergeStayIDs.count))", systemImage: "arrow.triangle.merge")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                                .background(
+                                    selectedMergeStayIDs.count >= 2 ? Color.accentColor : Color(.tertiarySystemFill),
+                                    in: Capsule()
+                                )
+                                .foregroundColor(selectedMergeStayIDs.count >= 2 ? .white : .secondary)
+                        }
+                        .disabled(selectedMergeStayIDs.count < 2)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.75))
+                    .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else if !isToday {
                     Button {
                         Haptics.selection()
                         withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
@@ -167,20 +258,31 @@ struct TodayView: View {
                     }
                 }
             }
-            .sheet(item: $activeSheet) { sheet in
+            .sheet(item: $activeSheet, onDismiss: { activeSheet = nil }) { sheet in
                 switch sheet {
                 case .datePicker:
                     TodayCalendarSheet(selectedDate: $selectedDate)
                 case .newRecording:
                     NewRecordingSheet()
-                case .stay(let stay):
-                    StayDetailSheet(stay: stay)
+                case .addVisit:
+                    AddVisitSheet()
                 case .move(let chunks):
                     MoveDetailSheet(chunks: chunks)
+                case .gpxShare(let item):
+                    GPXActivityShareSheet(items: [item.url])
+                case .mergeStays:
+                    MergeStaysSheet(
+                        stays: dayStays.filter { selectedMergeStayIDs.contains($0.id) },
+                        onMerged: { merged, removedIDs in
+                            engine.syncOpenStayAfterMerge(mergedStay: merged, removedIDs: removedIDs)
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                isMergingStays = false
+                                selectedMergeStayIDs.removeAll()
+                            }
+                        }
+                    )
+                    .environmentObject(store)
                 }
-            }
-            .sheet(item: $dayGPXShareItem) { item in
-                GPXActivityShareSheet(items: [item.url])
             }
             .alert("当天暂无可导出的地面实测轨迹", isPresented: $showNoTrackAlert) {
                 Button("好的", role: .cancel) {}
@@ -194,19 +296,61 @@ struct TodayView: View {
                     stays: dayStays,
                     pendingPoints: isToday ? engine.pendingPoints : [],
                     currentLocation: isToday ? engine.currentLocation : nil,
-                    onClose: { showFullScreenMap = false }
+                    showDebugSimulator: true,
+                    isDebugSimulating: isDebugSimActive,
+                    startsReplay: startsFullScreenReplay,
+                    onClose: {
+                        startsFullScreenReplay = false
+                        showFullScreenMap = false
+                    }
                 )
                 .environmentObject(store)
+                .environmentObject(engine)
             }
             .onChange(of: selectedDate) { _ in
                 dayShareCardURL = nil
-                dayGPXShareItem = nil
-                if case .move = activeSheet { activeSheet = nil }
-                if case .stay = activeSheet { activeSheet = nil }
+                isMergingStays = false
+                selectedMergeStayIDs.removeAll()
+                switch activeSheet {
+                case .move, .gpxShare, .mergeStays:
+                    activeSheet = nil
+                default:
+                    break
+                }
             }
             .task(id: Calendar.current.startOfDay(for: selectedDate)) {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled else { return }
                 await loadSteps(for: selectedDate)
             }
+            .task(id: memoriesTaskKey) {
+                guard isToday else { return }
+                let date = selectedDate
+                let allStays = store.stays
+                let todayStays = store.stays(on: date)
+                let (memories, reunion) = await Task.detached(priority: .utility) {
+                    let m = MemoriesEngine.onThisDay(date: date, stays: allStays)
+                    let r = MemoriesEngine.reunion(todayStays: todayStays, allStays: allStays)
+                    return (m, r)
+                }.value
+                guard !Task.isCancelled else { return }
+                cachedOnThisDayMemories = memories
+                cachedReunionMoment = reunion
+            }
+            }
+        }
+    }
+
+    private static let sharedPedometer = CMPedometer()
+
+    private final class PedometerOnceFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        func claim() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if done { return false }
+            done = true
+            return true
         }
     }
 
@@ -223,10 +367,13 @@ struct TodayView: View {
             daySteps = nil
             return
         }
-        let pedometer = CMPedometer()
         let steps: Int? = await withCheckedContinuation { cont in
-            pedometer.queryPedometerData(from: start, to: end) { data, _ in
-                cont.resume(returning: data?.numberOfSteps.intValue)
+            let flag = PedometerOnceFlag()
+            Self.sharedPedometer.queryPedometerData(from: start, to: end) { data, _ in
+                if flag.claim() { cont.resume(returning: data?.numberOfSteps.intValue) }
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 4.0) {
+                if flag.claim() { cont.resume(returning: nil) }
             }
         }
         daySteps = steps
@@ -270,6 +417,28 @@ struct TodayView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.orange)
+                .controlSize(.small)
+            }
+            .padding(14)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        } else if engine.isLockedByShortcut {
+            HStack(spacing: 12) {
+                Image(systemName: "lock.fill")
+                    .font(.title2)
+                    .foregroundColor(.indigo)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("已锁定当前停留点").font(.subheadline.weight(.semibold))
+                    Text("后台定位已完全关闭（零耗电），当前停留持续计时，恢复后无缝合并。")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+                Spacer(minLength: 8)
+                Button("恢复") {
+                    Haptics.medium()
+                    withAnimation { engine.resumeFromShortcutLock() }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.indigo)
                 .controlSize(.small)
             }
             .padding(14)
@@ -360,7 +529,7 @@ struct TodayView: View {
                 } label: {
                     HStack(spacing: 6) {
                         if status.isSleeping {
-                            Image(systemName: "moon.zzz.fill")
+                            Image(systemName: status.symbol)
                                 .font(.caption.weight(.semibold))
                                 .foregroundColor(status.tint)
                         } else {
@@ -408,7 +577,11 @@ struct TodayView: View {
                         .fixedSize(horizontal: true, vertical: false)
                 }
 
-                GPSSignalBadge(location: engine.currentLocation)
+                GPSSignalBadge(
+                    location: engine.currentLocation,
+                    isBatteryMode: engine.precision == .stayOnly || engine.precision == .battery,
+                    onRefresh: { engine.probeSignalNow() }
+                )
                 Spacer(minLength: 4)
 
                 if tagger.isTagging {
@@ -509,6 +682,16 @@ struct TodayView: View {
     }
 
     private var currentStatusPresentation: TrackingStatusPresentation {
+        if engine.isChargingLockedNow {
+            return TrackingStatusPresentation(
+                shortTitle: "充电锁定",
+                fullTitle: "充电锁定保护中",
+                detail: "设备正在充电且处于当前停留点，已冻结停留防止漂移；拔掉充电线或检测到乘车时自动解除。",
+                symbol: "battery.100.bolt",
+                tint: .orange,
+                isSleeping: true
+            )
+        }
         if engine.isSettled {
             if engine.isShortRangePatrol {
                 return TrackingStatusPresentation(
@@ -529,11 +712,21 @@ struct TodayView: View {
                 isSleeping: true
             )
         }
-        if engine.precision == .battery {
+        if engine.precision == .stayOnly {
+            return TrackingStatusPresentation(
+                shortTitle: "仅停留",
+                fullTitle: "仅停留模式 · 零轨迹守候",
+                detail: "零 GPS 轨迹采点，仅靠系统到访与地理围栏记录停留，到达新地点后事后反查协处理器生成交通段。",
+                symbol: "mappin.and.ellipse",
+                tint: .indigo,
+                isSleeping: true
+            )
+        }
+        if engine.precision == .battery && !engine.isUpdatingGPS {
             return TrackingStatusPresentation(
                 shortTitle: "省电待机",
-                fullTitle: "省电模式 · 待机守候",
-                detail: "不常驻连续 GPS，仅靠系统到访、活跃地点围栏与显著位置变化低功耗记录。",
+                fullTitle: "省电模式 · 围栏守候",
+                detail: "静止时关闭 GPS，离开围栏后以百米级低功耗粗采点记录大致路线轮廓。",
                 symbol: "moon.zzz.fill",
                 tint: .indigo,
                 isSleeping: true
@@ -569,7 +762,17 @@ struct TodayView: View {
                 isSleeping: false
             )
         }
-        let settleMins = engine.precision == .precise ? 8 : 4
+        if engine.precision == .continuous {
+            return TrackingStatusPresentation(
+                shortTitle: "持续记录",
+                fullTitle: "持续模式 · 永不休眠",
+                detail: "类似世界迷雾，5 米高精度 GPS 全天候常开不休眠，适合自驾插电或全程不漏街记录（耗电较高）。",
+                symbol: "location.north.line.fill",
+                tint: .orange,
+                isSleeping: false
+            )
+        }
+        let settleMins = engine.precision == .precise ? 8 : (engine.precision == .battery ? 3 : 4)
         return TrackingStatusPresentation(
             shortTitle: "已停留",
             fullTitle: "已停留 · 等待休眠",
@@ -589,12 +792,17 @@ struct TodayView: View {
                 pendingPoints: isToday ? engine.pendingPoints : [],
                 stays: dayStays,
                 currentLocation: isToday ? engine.currentLocation : nil,
+                dayKey: Calendar.current.startOfDay(for: selectedDate),
+                useFlatElevation: true,
                 isSleeping: isToday && engine.isSleeping,
                 sleepingStayID: isToday ? engine.openStay?.id : nil,
                 isFollowingUser: $isFollowingUser,
-                centerOnUserToken: mapCenterUserToken
+                centerOnUserToken: mapCenterUserToken,
+                isDebugSimulating: isDebugSimActive,
+                isDebugWalker: isDebugWalkerActive,
+                debugWalkerMoving: debugWalkerIsMoving,
+                debugWalkerSpeedKmh: debugWalkerSpeed
             )
-            .id(Calendar.current.startOfDay(for: selectedDate))
 
             if dayChunks.isEmpty && dayStays.isEmpty && (!isToday || engine.pendingPoints.isEmpty) {
                 Button {
@@ -609,8 +817,9 @@ struct TodayView: View {
                 }
                 .buttonStyle(.plain)
             } else {
-                HStack {
+                HStack(spacing: 8) {
                     Button {
+                        startsFullScreenReplay = false
                         showFullScreenMap = true
                     } label: {
                         Label("查看地图", systemImage: "arrow.up.left.and.arrow.down.right")
@@ -622,10 +831,26 @@ struct TodayView: View {
                     }
                     .buttonStyle(.plain)
 
+                    if dayChunks.contains(where: \.hasTrack) {
+                        Button {
+                            Haptics.selection()
+                            startsFullScreenReplay = true
+                            showFullScreenMap = true
+                        } label: {
+                            Label("回放", systemImage: "play.fill")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundColor(.primary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
                     Spacer(minLength: 8)
 
                     if isToday && engine.isSleeping {
-                        Label(engine.isShortRangePatrol ? "短距巡检" : (engine.isSettled ? "围栏休眠中" : "省电待机"), systemImage: engine.isShortRangePatrol ? "dot.radiowaves.left.and.right" : "moon.zzz.fill")
+                        Label(engine.isShortRangePatrol ? "短距巡检" : (engine.isSettled ? "围栏休眠中" : (engine.precision == .stayOnly ? "仅停留" : "省电待机")), systemImage: engine.isShortRangePatrol ? "dot.radiowaves.left.and.right" : "moon.zzz.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundColor(engine.isShortRangePatrol ? .teal : .indigo)
                             .padding(.horizontal, 10)
@@ -764,7 +989,8 @@ struct TodayView: View {
     }
 
     private var timelineEntries: [TimelineEntry] {
-        let sorted = (dayStays.map { TimelineEntry.stay($0) } + dayChunks.map { TimelineEntry.move([$0]) })
+        let visibleChunks = dayChunks.filter { $0.mode == .flying || $0.distance >= 15 || (!$0.hasTrack && $0.duration >= 60) }
+        let sorted = (dayStays.map { TimelineEntry.stay($0) } + visibleChunks.map { TimelineEntry.move([$0]) })
             .sorted(by: Self.isEarlier)
         var merged: [TimelineEntry] = []
         for entry in sorted {
@@ -788,18 +1014,74 @@ struct TodayView: View {
 
     private var timelineSection: some View {
         let entries = timelineEntries
+        let dayMoveSpans: [StintPhotoFetcher.MoveSpan] = entries.compactMap { entry in
+            guard case .move(let cs) = entry,
+                  let s = cs.map(\.startDate).min(),
+                  let e = cs.map(\.endDate).max() else { return nil }
+            let dist = cs.reduce(0) { $0 + $1.distance }
+            return StintPhotoFetcher.MoveSpan(id: entry.id, start: s, end: e, distance: dist)
+        }
+        let allSelected = !dayStays.isEmpty && selectedMergeStayIDs.count == dayStays.count
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("时间线").font(.title3.bold())
-                Spacer()
-                if !entries.isEmpty {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                if isMergingStays {
+                    Text("已选择 \(selectedMergeStayIDs.count) 项")
+                        .font(.title3.bold())
+                        .monospacedDigit()
+                    Spacer()
+                    Button(allSelected ? "取消全选" : "全选") {
+                        Haptics.selection()
+                        if allSelected {
+                            selectedMergeStayIDs.removeAll()
+                        } else {
+                            selectedMergeStayIDs = Set(dayStays.map(\.id))
+                        }
+                    }
+                    .font(.subheadline)
+                    .foregroundColor(.accentColor)
+
+                    Button("完成") {
+                        Haptics.selection()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isMergingStays = false
+                            selectedMergeStayIDs.removeAll()
+                        }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.accentColor)
+                } else {
+                    Text("时间线").font(.title3.bold())
+                    Spacer()
                     Button {
                         Haptics.selection()
-                        withAnimation(.easeInOut(duration: 0.25)) { newestFirst.toggle() }
+                        activeSheet = .addVisit
                     } label: {
-                        Label(newestFirst ? "最新在前" : "最早在前", systemImage: "arrow.up.arrow.down")
+                        Label("补录", systemImage: "plus.circle")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
+                    }
+                    if dayStays.count >= 2 {
+                        Button {
+                            Haptics.selection()
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                isMergingStays = true
+                                selectedMergeStayIDs.removeAll()
+                            }
+                        } label: {
+                            Label("合并", systemImage: "arrow.triangle.merge")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    if !entries.isEmpty {
+                        Button {
+                            Haptics.selection()
+                            withAnimation(.easeInOut(duration: 0.25)) { newestFirst.toggle() }
+                        } label: {
+                            Label(newestFirst ? "最新在前" : "最早在前", systemImage: "arrow.up.arrow.down")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                        }
                     }
                 }
             }
@@ -848,21 +1130,37 @@ struct TodayView: View {
                             TimelineStayRow(
                                 stay: stay,
                                 dayStays: dayStays,
-                                showsCity: stay.city != prevStay?.city,
+                                showsCity: (stay.cityDistrictText ?? stay.city) != (prevStay?.cityDistrictText ?? prevStay?.city),
                                 day: selectedDate,
                                 isFirst: isFirst,
                                 isLast: isLast,
                                 isPrivate: store.isCoordinatePrivate(stay.coordinate),
-                                nextIsMove: nextIsMove
+                                nextIsMove: nextIsMove,
+                                isSelectionMode: isMergingStays,
+                                isSelected: selectedMergeStayIDs.contains(stay.id)
                             )
                             .contentShape(Rectangle())
-                            .onTapGesture { activeSheet = .stay(stay) }
+                            .onTapGesture {
+                                if isMergingStays {
+                                    Haptics.selection()
+                                    if selectedMergeStayIDs.contains(stay.id) {
+                                        selectedMergeStayIDs.remove(stay.id)
+                                    } else {
+                                        selectedMergeStayIDs.insert(stay.id)
+                                    }
+                                } else {
+                                    RootModalRouter.shared.presentStay(stay)
+                                }
+                            }
                         case .move(let chunks):
                             let prevIsMove = index > 0 && entries[index - 1].isMove
                             let nextIsMove = index + 1 < entries.count && entries[index + 1].isMove
                             Button { activeSheet = .move(chunks) } label: {
                                 TimelineMoveRow(
+                                    moveID: entry.id,
                                     chunks: chunks,
+                                    dayStays: dayStays,
+                                    peerMoves: dayMoveSpans,
                                     isFirst: isFirst,
                                     isLast: isLast,
                                     prevIsMove: prevIsMove,
@@ -870,6 +1168,8 @@ struct TodayView: View {
                                 )
                             }
                             .buttonStyle(PressableStyle())
+                            .opacity(isMergingStays ? 0.4 : 1)
+                            .disabled(isMergingStays)
                         }
                     }
                 }
@@ -924,7 +1224,7 @@ struct TodayView: View {
                         .font(.headline)
                         .foregroundColor(.primary)
                     if onThisDayCollapsed {
-                        Text("\(onThisDayMemories.count) 条回忆")
+                        Text("\(cachedOnThisDayMemories.count) 条回忆")
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .transition(.opacity)
@@ -946,8 +1246,13 @@ struct TodayView: View {
             if !onThisDayCollapsed {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
-                        ForEach(onThisDayMemories) { mem in
-                            OnThisDayMemoryCard(memory: mem)
+                        ForEach(cachedOnThisDayMemories) { mem in
+                            NavigationLink {
+                                DayDetailPage(date: mem.stay.arrival)
+                            } label: {
+                                OnThisDayMemoryCard(memory: mem)
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -995,7 +1300,7 @@ struct TodayView: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
-            .disabled(dayChunks.isEmpty)
+            .disabled(!dayChunks.contains(where: \.hasTrack))
         }
         .padding(.top, 4)
     }
@@ -1014,7 +1319,7 @@ struct TodayView: View {
             showNoTrackAlert = true
             return
         }
-        dayGPXShareItem = GPXShareItem(url: url)
+        activeSheet = .gpxShare(GPXShareItem(url: url))
     }
 }
 
@@ -1067,6 +1372,8 @@ private struct TimelineStayRow: View {
     let isLast: Bool
     let isPrivate: Bool
     var nextIsMove: Bool = false
+    var isSelectionMode: Bool = false
+    var isSelected: Bool = false
 
     @State private var photos: [PhotoPreviewItem] = []
     @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
@@ -1154,61 +1461,70 @@ private struct TimelineStayRow: View {
             .padding(.leading, TimelineRail.afterTimes)
 
             // Right two-line compact card
-            VStack(alignment: .leading, spacing: 8) {
-                VStack(alignment: .leading, spacing: 3) {
-                    // 心情图标是自定义 View，用 firstTextBaseline 会被按底边对齐而显得偏高，改为中心对齐
-                    HStack(alignment: .center, spacing: 6) {
-                        Text(stay.displayName)
-                            .font(.headline)
-                            .lineLimit(1)
-                        if let moodRaw = stay.moodRaw, let mood = StayMood(rawValue: moodRaw) {
-                            AnimatedMoodEmoji(mood: mood, size: 18, isAnimated: false)
-                        }
-                        if stay.isLandmark {
-                            Image(systemName: "star.fill").font(.caption2).foregroundColor(.yellow)
-                        }
-                        if isPrivate {
-                            Image(systemName: "eye.slash.fill").font(.caption2).foregroundColor(.secondary)
-                        }
-                        Spacer(minLength: 6)
-                        if isHere {
-                            HStack(spacing: 5) {
-                                PulsingDot(color: tint)
-                                Text("现在").font(.caption.weight(.semibold))
+            HStack(alignment: .center, spacing: 10) {
+                if isSelectionMode {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundColor(isSelected ? .accentColor : Color(.tertiaryLabel))
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        // 心情图标是自定义 View，用 firstTextBaseline 会被按底边对齐而显得偏高，改为中心对齐
+                        HStack(alignment: .center, spacing: 6) {
+                            Text(stay.displayName)
+                                .font(.headline)
+                                .lineLimit(1)
+                            if let moodRaw = stay.moodRaw, let mood = StayMood(rawValue: moodRaw) {
+                                AnimatedMoodEmoji(mood: mood, size: 18, isAnimated: false)
                             }
-                            .foregroundColor(tint)
-                        } else if stay.tagState != .pending {
-                            Text(Formatters.duration(stay.duration))
+                            if stay.isLandmark {
+                                Image(systemName: "star.fill").font(.caption2).foregroundColor(.yellow)
+                            }
+                            if isPrivate {
+                                Image(systemName: "eye.slash.fill").font(.caption2).foregroundColor(.secondary)
+                            }
+                            Spacer(minLength: 6)
+                            if isHere {
+                                HStack(spacing: 5) {
+                                    PulsingDot(color: tint)
+                                    Text("现在").font(.caption.weight(.semibold))
+                                }
+                                .foregroundColor(tint)
+                            } else if stay.tagState != .pending {
+                                Text(Formatters.duration(stay.duration))
+                                    .font(.footnote)
+                                    .foregroundColor(.secondary)
+                                    .monospacedDigit()
+                                    .fixedSize()
+                            }
+                        }
+                        if let meta {
+                            meta
                                 .font(.footnote)
-                                .foregroundColor(.secondary)
-                                .monospacedDigit()
-                                .fixedSize()
+                                .lineLimit(1)
                         }
                     }
-                    if let meta {
-                        meta
-                            .font(.footnote)
-                            .lineLimit(1)
+                    if let note = stay.note, !note.isEmpty {
+                        Text(note)
+                            .font(.subheadline)
+                            .foregroundColor(.primary.opacity(0.85))
+                            .lineLimit(4)
                     }
-                }
-                if let note = stay.note, !note.isEmpty {
-                    Text(note)
-                        .font(.subheadline)
-                        .foregroundColor(.primary.opacity(0.85))
-                        .lineLimit(4)
-                }
-                if !photos.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(Array(photos.enumerated()), id: \.element.id) { idx, item in
-                                Image(uiImage: item.thumbnail)
-                                    .resizable()
-                                    .scaledToFill()
-                                    .frame(width: 68, height: 68)
-                                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                    .onTapGesture {
-                                        PhotoLightboxPresenter.present(items: photos, startIndex: idx)
-                                    }
+                    if !photos.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(Array(photos.enumerated()), id: \.element.id) { idx, item in
+                                    Image(uiImage: item.thumbnail)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 68, height: 68)
+                                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                        .onTapGesture {
+                                            if !isSelectionMode {
+                                                PhotoLightboxPresenter.present(items: photos, startIndex: idx)
+                                            }
+                                        }
+                                }
                             }
                         }
                     }
@@ -1220,10 +1536,16 @@ private struct TimelineStayRow: View {
             .background(
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
                     .fill(Color(.secondarySystemGroupedBackground))
-                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(tint.opacity(0.06)))
                     .overlay(
                         RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .stroke(isHere ? tint.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: isHere ? 1.2 : 0.75)
+                            .fill(isSelected ? Color.accentColor.opacity(0.10) : tint.opacity(0.06))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .stroke(
+                                isSelected ? Color.accentColor : (isHere ? tint.opacity(0.45) : Color.primary.opacity(0.08)),
+                                lineWidth: (isSelected || isHere) ? 1.4 : 0.75
+                            )
                     )
                     .shadow(color: .black.opacity(0.045), radius: 5, y: 2)
             )
@@ -1231,6 +1553,9 @@ private struct TimelineStayRow: View {
             .padding(.bottom, nextIsMove ? 0 : 10)
         }
         .task(id: stay.id) {
+            photos = []
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled else { return }
             photos = await StintPhotoFetcher.shared.stayPhotoItems(for: stay, among: dayStays)
         }
     }
@@ -1240,7 +1565,7 @@ private struct TimelineStayRow: View {
             return Text("正在识别地点…").foregroundColor(.secondary)
         }
         var rest: [String] = []
-        if showsCity, let city = stay.city, !city.isEmpty { rest.append(city) }
+        if showsCity, let area = stay.cityDistrictText ?? stay.city, !area.isEmpty { rest.append(area) }
         if isHere { rest.append("已停留 \(Formatters.duration(stay.duration))") }
         let tail = rest.joined(separator: " · ")
         switch (kindLabel, tail.isEmpty) {
@@ -1254,15 +1579,25 @@ private struct TimelineStayRow: View {
 }
 
 private struct TimelineMoveRow: View {
+    let moveID: String
     let chunks: [TrackChunk]
+    var dayStays: [Stay] = []
+    var peerMoves: [StintPhotoFetcher.MoveSpan] = []
     let isFirst: Bool
     let isLast: Bool
     var prevIsMove: Bool = false
     var nextIsMove: Bool = false
+    @State private var photos: [PhotoPreviewItem] = []
 
     private var mode: MovementMode { chunks.first?.mode ?? .unknown }
     private var totalDistance: Double { chunks.reduce(0) { $0 + $1.distance } }
     private var totalDuration: TimeInterval { chunks.reduce(0) { $0 + $1.duration } }
+    private var hasTrack: Bool { chunks.contains(where: \.hasTrack) }
+    private var moveStart: Date? { chunks.map(\.startDate).min() }
+    private var moveEnd: Date? { chunks.map(\.endDate).max() }
+    private var photoTaskKey: String {
+        "\(moveID)|\(chunks.map(\.id.uuidString).joined())|\(dayStays.count)|\(peerMoves.count)"
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -1270,29 +1605,46 @@ private struct TimelineMoveRow: View {
             TimelineRailLine(
                 color: mode.color.opacity(0.75),
                 width: 3,
-                dashed: mode == .subway,
+                dashed: mode == .subway || !hasTrack,
                 fadesIn: isFirst,
                 fadesOut: isLast
             )
-            HStack(spacing: 8) {
-                Image(systemName: mode.symbol)
-                    .font(.caption.weight(.bold))
-                    .foregroundColor(mode.color)
-                    .frame(width: 24, height: 24)
-                    .background(mode.color.opacity(0.14), in: Circle())
-                Text(mode.title)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundColor(.primary)
-                    .fixedSize()
-                Text("\(Formatters.distance(totalDistance)) · \(Formatters.duration(totalDuration))")
-                    .font(.footnote.monospacedDigit())
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                    .layoutPriority(1)
-                Spacer(minLength: 4)
-                MiniRouteSketchView(points: chunks.flatMap(\.points), tint: mode.color)
-                    .frame(width: 44, height: 30)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: mode.symbol)
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(mode.color)
+                        .frame(width: 24, height: 24)
+                        .background(mode.color.opacity(0.14), in: Circle())
+                    Text(Formatters.duration(totalDuration))
+                        .font(.footnote.monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .layoutPriority(1)
+                    Spacer(minLength: 4)
+                    if hasTrack {
+                        MiniRouteSketchView(points: chunks.flatMap(\.points), tint: mode.color)
+                            .frame(width: 44, height: 30)
+                    }
+                }
+                if !photos.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 7) {
+                            ForEach(Array(photos.enumerated()), id: \.element.id) { idx, item in
+                                Image(uiImage: item.thumbnail)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 56, height: 56)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .onTapGesture {
+                                        PhotoLightboxPresenter.present(items: photos, startIndex: idx)
+                                    }
+                            }
+                        }
+                    }
+                    .padding(.leading, 32)
+                }
             }
             .padding(.leading, TimelineRail.beforeCard + 12)
             .padding(.trailing, 14)
@@ -1300,6 +1652,20 @@ private struct TimelineMoveRow: View {
             .padding(.bottom, nextIsMove ? 3 : 8)
         }
         .frame(minHeight: (prevIsMove || nextIsMove) ? 36 : 44)
+        .task(id: photoTaskKey) {
+            photos = []
+            guard let s = moveStart, let e = moveEnd else { return }
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled else { return }
+            photos = await StintPhotoFetcher.shared.movePhotoItems(
+                from: s,
+                to: e,
+                title: mode.title,
+                excluding: dayStays,
+                moveID: moveID,
+                among: peerMoves
+            )
+        }
     }
 }
 
@@ -1339,20 +1705,79 @@ private struct MiniRouteSketchView: View {
     }
 }
 
-private struct TimelineNowRing: View {
+/// 纯 CoreAnimation 驱动的当前停留呼吸光环（零 SwiftUI 动画事务、永不导致 iOS 16 顶部导航栏漂移、零 CPU 占用）
+private struct TimelineNowRing: UIViewRepresentable {
     let color: Color
 
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
-            let t = ctx.date.timeIntervalSinceReferenceDate
-            let wave = (sin(t * (Double.pi / 1.4)) + 1.0) * 0.5
-            Circle()
-                .fill(color.opacity(0.14 + 0.22 * wave))
-                .frame(width: 38, height: 38)
-                .scaleEffect(0.92 + 0.34 * wave)
-                .blur(radius: 4.0 + 2.5 * wave)
+    func makeUIView(context: Context) -> GlowView {
+        let v = GlowView()
+        v.applyColor(UIColor(color))
+        return v
+    }
+
+    func updateUIView(_ uiView: GlowView, context: Context) {
+        uiView.applyColor(UIColor(color))
+    }
+
+    final class GlowView: UIView {
+        private let glowLayer = CALayer()
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            isUserInteractionEnabled = false
+            clipsToBounds = false
+            layer.addSublayer(glowLayer)
         }
-        .allowsHitTesting(false)
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override var intrinsicContentSize: CGSize { CGSize(width: 44, height: 44) }
+
+        func applyColor(_ uiColor: UIColor) {
+            glowLayer.backgroundColor = uiColor.withAlphaComponent(0.28).cgColor
+            glowLayer.shadowColor = uiColor.cgColor
+            glowLayer.shadowOpacity = 0.45
+            glowLayer.shadowRadius = 6
+            glowLayer.shadowOffset = .zero
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let side: CGFloat = 34
+            glowLayer.frame = CGRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2, width: side, height: side)
+            glowLayer.cornerRadius = side / 2
+            startPulseIfNeeded()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                startPulseIfNeeded()
+            } else {
+                glowLayer.removeAnimation(forKey: "wt16.nowRing")
+            }
+        }
+
+        private func startPulseIfNeeded() {
+            guard window != nil, glowLayer.animation(forKey: "wt16.nowRing") == nil else { return }
+            let scale = CABasicAnimation(keyPath: "transform.scale")
+            scale.fromValue = 0.92
+            scale.toValue = 1.22
+
+            let opacity = CABasicAnimation(keyPath: "opacity")
+            opacity.fromValue = 0.55
+            opacity.toValue = 1.0
+
+            let group = CAAnimationGroup()
+            group.animations = [scale, opacity]
+            group.duration = 1.4
+            group.autoreverses = true
+            group.repeatCount = .infinity
+            group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            group.isRemovedOnCompletion = false
+            glowLayer.add(group, forKey: "wt16.nowRing")
+        }
     }
 }
 
@@ -1366,6 +1791,7 @@ private struct MoveDetailSheet: View {
     @State private var selectedMode: MovementMode
     @State private var showDeleteConfirm = false
     @State private var mapResetToken = 0
+    @State private var movePhotos: [PhotoPreviewItem] = []
 
     init(chunks: [TrackChunk]) {
         self.chunks = chunks
@@ -1377,6 +1803,7 @@ private struct MoveDetailSheet: View {
     }
     private var startDate: Date { orderedChunks.first?.startDate ?? Date() }
     private var endDate: Date { orderedChunks.last?.endDate ?? startDate }
+    private var hasTrack: Bool { orderedChunks.contains(where: \.hasTrack) }
     private var totalDistance: Double { orderedChunks.reduce(0) { $0 + $1.distance } }
     private var totalDuration: TimeInterval { orderedChunks.reduce(0) { $0 + $1.duration } }
     private var averageSpeed: Double { totalDuration > 0 ? totalDistance / totalDuration : 0 }
@@ -1450,10 +1877,7 @@ private struct MoveDetailSheet: View {
 
     private func formattedEndpointTime(_ date: Date) -> String {
         guard isCrossDay else { return Formatters.timeHM(date) }
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M月d日 HH:mm"
-        return f.string(from: date)
+        return Formatters.string(date, format: "M月d日 HH:mm")
     }
 
     private static func cnDistance(_ meters: Double) -> String {
@@ -1484,30 +1908,32 @@ private struct MoveDetailSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    // 1. 圆角路线地图卡片 + 右上角复位按钮
-                    ZStack(alignment: .topTrailing) {
-                        DayRouteMapView(
-                            chunks: previewChunks,
-                            pendingPoints: [],
-                            stays: mapEndpointStays,
-                            currentLocation: nil
-                        )
-                        .id("\(selectedMode.rawValue)-\(mapResetToken)")
-                        .frame(height: 245)
-                        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                    // 1. 圆角路线地图卡片（无轨迹的仅停留交通段不显示空地图）
+                    if hasTrack {
+                        ZStack(alignment: .topTrailing) {
+                            DayRouteMapView(
+                                chunks: previewChunks,
+                                pendingPoints: [],
+                                stays: mapEndpointStays,
+                                currentLocation: nil
+                            )
+                            .id("\(selectedMode.rawValue)-\(mapResetToken)")
+                            .frame(height: 245)
+                            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
 
-                        Button {
-                            Haptics.selection()
-                            mapResetToken &+= 1
-                        } label: {
-                            Image(systemName: "location")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundColor(.primary)
-                                .frame(width: 38, height: 38)
-                                .background(.ultraThinMaterial, in: Circle())
-                                .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
+                            Button {
+                                Haptics.selection()
+                                mapResetToken &+= 1
+                            } label: {
+                                Image(systemName: "location")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                    .frame(width: 38, height: 38)
+                                    .background(.ultraThinMaterial, in: Circle())
+                                    .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
+                            }
+                            .padding(12)
                         }
-                        .padding(12)
                     }
 
                     // 2. 起止地点时间轴卡片
@@ -1557,13 +1983,17 @@ private struct MoveDetailSheet: View {
                             .padding(.leading, 12)
 
                         VStack(spacing: 0) {
-                            metricRow("距离", Self.cnDistance(totalDistance))
-                            Divider().padding(.leading, 16)
+                            if hasTrack {
+                                metricRow("距离", Self.cnDistance(totalDistance))
+                                Divider().padding(.leading, 16)
+                            }
                             metricRow("用时", Self.cnDuration(totalDuration))
-                            Divider().padding(.leading, 16)
-                            metricRow("平均速度", Self.cnSpeed(averageSpeed))
-                            Divider().padding(.leading, 16)
-                            metricRow("最高速度", Self.cnSpeed(maxSpeed))
+                            if hasTrack {
+                                Divider().padding(.leading, 16)
+                                metricRow("平均速度", Self.cnSpeed(averageSpeed))
+                                Divider().padding(.leading, 16)
+                                metricRow("最高速度", Self.cnSpeed(maxSpeed))
+                            }
                         }
                         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     }
@@ -1600,6 +2030,33 @@ private struct MoveDetailSheet: View {
                             .padding(.leading, 12)
                     }
 
+                    // 4.5 沿途拍的照片
+                    if !movePhotos.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("沿途拍的照片 \(movePhotos.count)")
+                                .font(.footnote.weight(.medium))
+                                .foregroundColor(.secondary)
+                                .padding(.leading, 12)
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 10) {
+                                    ForEach(Array(movePhotos.enumerated()), id: \.element.id) { idx, item in
+                                        Image(uiImage: item.thumbnail)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 82, height: 82)
+                                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                            .onTapGesture {
+                                                PhotoLightboxPresenter.present(items: movePhotos, startIndex: idx)
+                                            }
+                                    }
+                                }
+                                .padding(14)
+                            }
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        }
+                    }
+
                     // 5. 删除这段轨迹卡片
                     VStack(alignment: .leading, spacing: 6) {
                         Button {
@@ -1631,7 +2088,16 @@ private struct MoveDetailSheet: View {
                 .padding(.bottom, 28)
             }
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("\(selectedMode.title) · \(Self.cnDistance(totalDistance))")
+            .task(id: chunks.map(\.id.uuidString).joined()) {
+                let dayStays = store.stays(on: startDate)
+                movePhotos = await StintPhotoFetcher.shared.movePhotoItems(
+                    from: startDate,
+                    to: endDate,
+                    title: selectedMode.title,
+                    excluding: dayStays
+                )
+            }
+            .navigationTitle(hasTrack ? "\(selectedMode.title) · \(Self.cnDistance(totalDistance))" : "\(selectedMode.title) · \(Self.cnDuration(totalDuration))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -1687,7 +2153,7 @@ private struct MovementModePickerView: View {
     @Environment(\.dismiss) private var dismiss
 
     private static let selectableModes: [MovementMode] = [
-        .walking, .running, .cycling, .automotive, .subway, .flying
+        .walking, .running, .cycling, .automotive, .subway, .train, .flying
     ]
 
     var body: some View {
@@ -1735,7 +2201,7 @@ private struct MovementModePickerView: View {
     }
 }
 
-// MARK: - Custom Calendar Sheet with Category Color Dots (+N Overflow)
+// MARK: - Custom Calendar Sheet with Frosted Glass, Fixed 6-Row Layout, Swipe & Native Wheel
 
 private struct TodayCalendarSheet: View {
     @EnvironmentObject private var store: DataStore
@@ -1763,16 +2229,14 @@ private struct TodayCalendarSheet: View {
     }
 
     private var monthTitle: String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "yyyy年M月"
-        return f.string(from: displayedMonth)
+        Formatters.string(displayedMonth, format: "yyyy年M月")
     }
 
+    /// 固定补齐 42 格（6 行 × 7 列），确保不同天数的月份高度完全一致，年月标题永不上下跳动
     private var daysInGrid: [Date?] {
         guard let range = cal.range(of: .day, in: .month, for: displayedMonth),
               let firstDay = cal.date(from: cal.dateComponents([.year, .month], from: displayedMonth)) else {
-            return []
+            return Array(repeating: nil, count: 42)
         }
         let firstWeekday = cal.component(.weekday, from: firstDay)
         var items: [Date?] = Array(repeating: nil, count: firstWeekday - 1)
@@ -1780,6 +2244,9 @@ private struct TodayCalendarSheet: View {
             if let d = cal.date(byAdding: .day, value: day - 1, to: firstDay) {
                 items.append(d)
             }
+        }
+        if items.count < 42 {
+            items.append(contentsOf: Array(repeating: nil, count: 42 - items.count))
         }
         return items
     }
@@ -1830,146 +2297,165 @@ private struct TodayCalendarSheet: View {
         let selectedStart = cal.startOfDay(for: selectedDate)
         let columns = Array(repeating: GridItem(.flexible(), spacing: 0), count: 7)
 
-        NavigationStack {
-            VStack(spacing: 14) {
+        VStack(spacing: 10) {
+            ZStack {
+                Text("选择日期")
+                    .font(.headline)
+                    .foregroundColor(.primary)
                 HStack {
-                    Button {
-                        Haptics.selection()
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            showingMonthYearPicker.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(monthTitle)
-                                .font(.title3.bold())
-                                .foregroundColor(.primary)
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.bold))
-                                .foregroundColor(.accentColor)
-                                .rotationEffect(.degrees(showingMonthYearPicker ? 90 : 0))
-                        }
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer()
-
-                    HStack(spacing: 22) {
-                        Button {
-                            shiftMonth(by: -1)
-                        } label: {
-                            Image(systemName: "chevron.left")
-                                .font(.body.weight(.semibold))
-                                .foregroundColor(.accentColor)
-                        }
-                        Button {
-                            shiftMonth(by: 1)
-                        } label: {
-                            Image(systemName: "chevron.right")
-                                .font(.body.weight(.semibold))
-                                .foregroundColor(canGoNextMonth ? .accentColor : Color(.quaternaryLabel))
-                        }
-                        .disabled(!canGoNextMonth)
-                    }
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 8)
-
-                if showingMonthYearPicker {
-                    DatePicker(
-                        "选择月份",
-                        selection: Binding(
-                            get: { displayedMonth },
-                            set: { newDate in
-                                let start = cal.date(from: cal.dateComponents([.year, .month], from: newDate)) ?? newDate
-                                displayedMonth = min(start, currentMonthStart)
-                            }
-                        ),
-                        in: ...Date(),
-                        displayedComponents: [.date]
-                    )
-                    .datePickerStyle(.wheel)
-                    .labelsHidden()
-                    .frame(height: 220)
-                    .padding(.horizontal, 16)
-                } else {
-                    LazyVGrid(columns: columns, spacing: 0) {
-                        ForEach(weekdays, id: \.self) { w in
-                            Text(w)
-                                .font(.caption.weight(.medium))
-                                .foregroundColor(.secondary.opacity(0.75))
-                                .frame(maxWidth: .infinity)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-
-                    LazyVGrid(columns: columns, spacing: 10) {
-                        ForEach(Array(daysInGrid.enumerated()), id: \.offset) { _, day in
-                            if let day {
-                                let dayStart = cal.startOfDay(for: day)
-                                let isFuture = dayStart > todayStart
-                                let isSelected = dayStart == selectedStart
-                                let isTodayCell = dayStart == todayStart
-                                let colors = isFuture ? [] : (dotsMap[dayStart] ?? [])
-
-                                Button {
-                                    Haptics.selection()
-                                    selectedDate = day
-                                    dismiss()
-                                } label: {
-                                    VStack(spacing: 4) {
-                                        ZStack {
-                                            if isSelected {
-                                                Circle()
-                                                    .fill(Color.accentColor.opacity(0.15))
-                                                    .frame(width: 36, height: 36)
-                                            }
-                                            Text("\(cal.component(.day, from: day))")
-                                                .font(.system(size: 18, weight: isSelected ? .semibold : .regular, design: .rounded))
-                                                .monospacedDigit()
-                                                .foregroundColor(
-                                                    isFuture ? Color(.quaternaryLabel) :
-                                                    (isSelected || isTodayCell ? .accentColor : .primary)
-                                                )
-                                        }
-                                        .frame(height: 36)
-
-                                        dayDotsRow(colors: colors)
-                                            .frame(height: 10)
-                                    }
-                                    .frame(maxWidth: .infinity)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(isFuture)
-                            } else {
-                                Color.clear.frame(height: 50)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                }
-
-                Spacer(minLength: 0)
-            }
-            .navigationTitle("选择日期")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
                     Button("今天") {
                         Haptics.selection()
                         selectedDate = Date()
                         dismiss()
                     }
-                }
-                ToolbarItem(placement: .confirmationAction) {
+                    .font(.body)
+                    Spacer()
                     Button("完成") {
                         Haptics.selection()
                         dismiss()
                     }
+                    .font(.body.weight(.semibold))
                 }
             }
+            .frame(height: 36)
+            .padding(.horizontal, 18)
+            .padding(.top, 14)
+
+            HStack {
+                Button {
+                    Haptics.selection()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showingMonthYearPicker.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(monthTitle)
+                            .font(.title3.bold())
+                            .foregroundColor(.primary)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(.accentColor)
+                            .rotationEffect(.degrees(showingMonthYearPicker ? 90 : 0))
+                    }
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                HStack(spacing: 22) {
+                    Button {
+                        shiftMonth(by: -1)
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.body.weight(.semibold))
+                            .foregroundColor(.accentColor)
+                    }
+                    Button {
+                        shiftMonth(by: 1)
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.body.weight(.semibold))
+                            .foregroundColor(canGoNextMonth ? .accentColor : Color(.quaternaryLabel))
+                    }
+                    .disabled(!canGoNextMonth)
+                }
+            }
+            .frame(height: 30)
+            .padding(.horizontal, 18)
+
+            Group {
+                if showingMonthYearPicker {
+                    NativeYearMonthWheelPicker(displayedMonth: $displayedMonth, minYear: 2012, maxDate: Date())
+                        .frame(height: 216)
+                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                } else {
+                    VStack(spacing: 8) {
+                        LazyVGrid(columns: columns, spacing: 0) {
+                            ForEach(weekdays, id: \.self) { w in
+                                Text(w)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundColor(.secondary.opacity(0.8))
+                                    .frame(maxWidth: .infinity)
+                            }
+                        }
+                        .frame(height: 16)
+                        .padding(.horizontal, 10)
+
+                        LazyVGrid(columns: columns, spacing: 4) {
+                            ForEach(Array(daysInGrid.enumerated()), id: \.offset) { _, day in
+                                if let day {
+                                    let dayStart = cal.startOfDay(for: day)
+                                    let isFuture = dayStart > todayStart
+                                    let isSelected = dayStart == selectedStart
+                                    let isTodayCell = dayStart == todayStart
+                                    let colors = isFuture ? [] : (dotsMap[dayStart] ?? [])
+
+                                    Button {
+                                        Haptics.selection()
+                                        selectedDate = day
+                                        dismiss()
+                                    } label: {
+                                        VStack(spacing: 2) {
+                                            ZStack {
+                                                if isSelected {
+                                                    Circle()
+                                                        .fill(Color.accentColor.opacity(0.18))
+                                                        .frame(width: 32, height: 32)
+                                                }
+                                                Text("\(cal.component(.day, from: day))")
+                                                    .font(.system(size: 17, weight: isSelected ? .semibold : .regular, design: .rounded))
+                                                    .monospacedDigit()
+                                                    .foregroundColor(
+                                                        isFuture ? Color(.quaternaryLabel) :
+                                                        (isSelected || isTodayCell ? .accentColor : .primary)
+                                                    )
+                                            }
+                                            .frame(height: 32)
+
+                                            dayDotsRow(colors: colors)
+                                                .frame(height: 10)
+                                        }
+                                        .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isFuture)
+                                } else {
+                                    Color.clear.frame(height: 44)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 24)
+                            .onEnded { value in
+                                let dx = value.translation.width
+                                let dy = value.translation.height
+                                guard abs(dx) > 40, abs(dx) > abs(dy) * 1.4 else { return }
+                                if dx < 0 {
+                                    shiftMonth(by: 1)
+                                } else {
+                                    shiftMonth(by: -1)
+                                }
+                            }
+                    )
+                }
+            }
+            .frame(height: 308, alignment: .top)
+
+            Spacer(minLength: 0)
         }
-        .presentationDetents([.height(470), .large])
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background {
+            Rectangle()
+                .fill(.thinMaterial)
+                .ignoresSafeArea()
+            FrostedSheetBackdrop().allowsHitTesting(false)
+        }
+        .presentationDetents([.height(426)])
         .presentationDragIndicator(.visible)
     }
 
@@ -2009,5 +2495,639 @@ private struct TodayCalendarSheet: View {
         }
     }
 }
+
+// MARK: - Manual Stay Merge Sheet (Rond-style)
+
+private struct MergeStaysSheet: View {
+    @EnvironmentObject private var store: DataStore
+    @Environment(\.dismiss) private var dismiss
+
+    let stays: [Stay]
+    let onMerged: (Stay, Set<UUID>) -> Void
+
+    @State private var selectedPlaceStayID: UUID
+    @State private var selectedCategoryRaw: String?
+    @State private var selectedIsLandmark: Bool
+
+    private var orderedStays: [Stay] {
+        stays.sorted { $0.arrival < $1.arrival }
+    }
+
+    private var distinctPlaceOptions: [Stay] {
+        var seen = Set<String>()
+        var result: [Stay] = []
+        for stay in orderedStays {
+            let key = stay.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if seen.insert(key).inserted {
+                result.append(stay)
+            }
+        }
+        return result
+    }
+
+    private struct CategoryChoice: Identifiable, Hashable {
+        let id: String
+        let rawValue: String?
+        let isLandmark: Bool
+        let title: String
+        let category: PlaceCategory
+    }
+
+    private var distinctCategoryOptions: [CategoryChoice] {
+        var seen = Set<String>()
+        var result: [CategoryChoice] = []
+        for stay in orderedStays {
+            let key = stay.isLandmark ? "__landmark__" : (stay.categoryRaw ?? "__other__")
+            if seen.insert(key).inserted {
+                result.append(CategoryChoice(
+                    id: key,
+                    rawValue: stay.categoryRaw,
+                    isLandmark: stay.isLandmark,
+                    title: stay.categoryDisplayTitle,
+                    category: stay.category
+                ))
+            }
+        }
+        return result
+    }
+
+    init(stays: [Stay], onMerged: @escaping (Stay, Set<UUID>) -> Void) {
+        let sorted = stays.sorted { $0.arrival < $1.arrival }
+        self.stays = sorted
+        self.onMerged = onMerged
+        // 默认优先选中停留时长最长的那条作为地点与类型参考
+        let primary = sorted.max(by: { $0.duration < $1.duration }) ?? sorted.first
+        _selectedPlaceStayID = State(initialValue: primary?.id ?? UUID())
+        _selectedCategoryRaw = State(initialValue: primary?.categoryRaw)
+        _selectedIsLandmark = State(initialValue: primary?.isLandmark ?? false)
+    }
+
+    private var mergedArrival: Date {
+        orderedStays.map(\.arrival).min() ?? Date()
+    }
+
+    private var mergedDeparture: Date? {
+        if orderedStays.contains(where: { $0.departure == nil }) { return nil }
+        return orderedStays.compactMap(\.departure).max()
+    }
+
+    private var mergedDuration: TimeInterval {
+        max(0, (mergedDeparture ?? Date()).timeIntervalSince(mergedArrival))
+    }
+
+    private var selectedPlaceStay: Stay? {
+        orderedStays.first(where: { $0.id == selectedPlaceStayID }) ?? orderedStays.first
+    }
+
+    private var previewTint: Color {
+        selectedIsLandmark
+            ? PlaceCategory.displayTint(forRawValue: "sight")
+            : PlaceCategory.displayTint(forRawValue: selectedCategoryRaw)
+    }
+
+    private var previewCategoryTitle: String {
+        selectedIsLandmark
+            ? PlaceCategory.displayTitle(forRawValue: "sight")
+            : PlaceCategory.displayTitle(forRawValue: selectedCategoryRaw)
+    }
+
+    private func timeRangeText(arrival: Date, departure: Date?) -> String {
+        let start = Formatters.timeHM(arrival)
+        let end = departure.map(Formatters.timeHM) ?? "现在"
+        return "\(start) – \(end)"
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // 1. 待合并列表
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("待合并 (\(orderedStays.count))")
+                            .font(.footnote.weight(.medium))
+                            .foregroundColor(.secondary)
+                            .padding(.leading, 12)
+
+                        VStack(spacing: 0) {
+                            ForEach(Array(orderedStays.enumerated()), id: \.element.id) { idx, stay in
+                                HStack(spacing: 12) {
+                                    PlaceIcon(
+                                        category: stay.category,
+                                        categoryRaw: stay.categoryRaw,
+                                        isLandmark: stay.isLandmark,
+                                        size: 28
+                                    )
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(stay.displayName)
+                                            .font(.subheadline.weight(.semibold))
+                                            .lineLimit(1)
+                                        Text(timeRangeText(arrival: stay.arrival, departure: stay.departure))
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer(minLength: 8)
+                                    Text(Formatters.duration(stay.duration))
+                                        .font(.caption.weight(.medium).monospacedDigit())
+                                        .foregroundColor(.secondary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(Color(.tertiarySystemFill), in: Capsule())
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
+
+                                if idx < orderedStays.count - 1 {
+                                    Divider().padding(.leading, 54)
+                                }
+                            }
+                        }
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    }
+
+                    // 2. 合并预览
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("合并预览")
+                            .font(.footnote.weight(.medium))
+                            .foregroundColor(.secondary)
+                            .padding(.leading, 12)
+
+                        HStack(spacing: 12) {
+                            PlaceIcon(
+                                category: PlaceCategory(rawValue: selectedCategoryRaw),
+                                categoryRaw: selectedCategoryRaw,
+                                isLandmark: selectedIsLandmark,
+                                size: 32
+                            )
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(selectedPlaceStay?.displayName ?? "未知地点")
+                                    .font(.headline)
+                                    .lineLimit(1)
+                                HStack(spacing: 6) {
+                                    Text(previewCategoryTitle)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundColor(previewTint)
+                                    Text("·")
+                                        .foregroundColor(.secondary)
+                                    Text(timeRangeText(arrival: mergedArrival, departure: mergedDeparture))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            Text(Formatters.duration(mergedDuration))
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundColor(previewTint)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(previewTint.opacity(0.14), in: Capsule())
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .stroke(previewTint.opacity(0.32), lineWidth: 1)
+                        )
+                    }
+
+                    // 3. 选择地点
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("选择地点")
+                            .font(.footnote.weight(.medium))
+                            .foregroundColor(.secondary)
+                            .padding(.leading, 12)
+
+                        VStack(spacing: 0) {
+                            ForEach(Array(distinctPlaceOptions.enumerated()), id: \.element.id) { idx, option in
+                                let isPicked = (selectedPlaceStayID == option.id)
+                                Button {
+                                    Haptics.selection()
+                                    selectedPlaceStayID = option.id
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                                            .font(.body)
+                                            .foregroundColor(isPicked ? .accentColor : Color(.tertiaryLabel))
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(option.displayName)
+                                                .font(.body)
+                                                .foregroundColor(.primary)
+                                                .lineLimit(1)
+                                            if let sub = option.street ?? option.subtitle {
+                                                Text(sub)
+                                                    .font(.caption)
+                                                    .foregroundColor(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 12)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if idx < distinctPlaceOptions.count - 1 {
+                                    Divider().padding(.leading, 44)
+                                }
+                            }
+                        }
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    }
+
+                    // 4. 选择活动 / 地点类型
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("选择活动")
+                            .font(.footnote.weight(.medium))
+                            .foregroundColor(.secondary)
+                            .padding(.leading, 12)
+
+                        VStack(spacing: 0) {
+                            ForEach(Array(distinctCategoryOptions.enumerated()), id: \.element.id) { idx, choice in
+                                let isPicked = (selectedIsLandmark == choice.isLandmark && selectedCategoryRaw == choice.rawValue)
+                                Button {
+                                    Haptics.selection()
+                                    selectedCategoryRaw = choice.rawValue
+                                    selectedIsLandmark = choice.isLandmark
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                                            .font(.body)
+                                            .foregroundColor(isPicked ? .accentColor : Color(.tertiaryLabel))
+                                        PlaceIcon(
+                                            category: choice.category,
+                                            categoryRaw: choice.rawValue,
+                                            isLandmark: choice.isLandmark,
+                                            size: 24
+                                        )
+                                        Text(choice.title)
+                                            .font(.body)
+                                            .foregroundColor(.primary)
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 11)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Divider().padding(.leading, 44)
+                            }
+
+                            Menu {
+                                ForEach(PlaceCategoryGroup.allCases) { group in
+                                    Menu(group.title) {
+                                        ForEach(group.options) { opt in
+                                            Button {
+                                                Haptics.selection()
+                                                selectedCategoryRaw = opt.id
+                                                selectedIsLandmark = (opt.id == "sight" || opt.id == "MKPOICategoryLandmark")
+                                            } label: {
+                                                Label(opt.title, systemImage: opt.symbol)
+                                            }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "ellipsis.circle")
+                                        .font(.body)
+                                        .foregroundColor(.accentColor)
+                                    Text("选择其他类型…")
+                                        .font(.body)
+                                        .foregroundColor(.accentColor)
+                                    Spacer()
+                                    Text(previewCategoryTitle)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 12)
+                            }
+                        }
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 28)
+            }
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("合并到访记录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("合并") {
+                        let ids = Set(orderedStays.map(\.id))
+                        if let result = store.mergeStays(
+                            ids: ids,
+                            preferredPlaceStayID: selectedPlaceStayID,
+                            preferredCategoryRaw: selectedCategoryRaw,
+                            preferredIsLandmark: selectedIsLandmark
+                        ) {
+                            Haptics.success()
+                            onMerged(result.merged, result.removedIDs)
+                        }
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(orderedStays.count < 2)
+                }
+            }
+        }
+        .presentationDragIndicator(.visible)
+    }
+}
+
+#if DEBUG
+/// 仅 Xcode Debug 调试包可见的快捷定位模拟器栏（直接放在地图下方与全屏地图底部，实时观察地图变化）
+struct DebugLocationSimulatorBar: View {
+    @EnvironmentObject private var engine: LocationEngine
+    var isFloating: Bool = false
+    var onOpenJoystickMap: (() -> Void)? = nil
+
+    @State private var showingGPXImporter = false
+    @State private var selectedReplaySpeed: LocationEngine.DebugGPXReplaySpeed = .turbo60x
+
+    private static let gpxContentTypes: [UTType] = {
+        var types: [UTType] = [.xml, .data]
+        if let gpx = UTType(filenameExtension: "gpx") {
+            types.insert(gpx, at: 0)
+        }
+        return types
+    }()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "ladybug.fill")
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(.orange)
+                Text("DEBUG 模拟")
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(.secondary)
+                if let status = engine.debugSimStatus {
+                    Text(status)
+                        .font(.caption2)
+                        .foregroundColor(.orange)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                Spacer(minLength: 4)
+                if engine.debugSimStatus != nil {
+                    Button("停止") {
+                        Haptics.light()
+                        engine.debugStopSimulation()
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.red)
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    simButton(engine.debugJoystickActive ? "摇杆进行中" : "虚拟摇杆", symbol: "gamecontroller.fill", tint: .red) {
+                        Haptics.medium()
+                        if !engine.debugJoystickActive {
+                            engine.debugStartJoystick()
+                        }
+                        onOpenJoystickMap?()
+                    }
+                    Menu {
+                        Button {
+                            selectedReplaySpeed = .turbo60x
+                            showingGPXImporter = true
+                        } label: {
+                            Label("60x 倍速回放（边看光标动画）", systemImage: "hare.fill")
+                        }
+                        Button {
+                            selectedReplaySpeed = .instant
+                            showingGPXImporter = true
+                        } label: {
+                            Label("极速回放（几秒跑完一整天）", systemImage: "bolt.fill")
+                        }
+                        Button {
+                            selectedReplaySpeed = .fast10x
+                            showingGPXImporter = true
+                        } label: {
+                            Label("10x 慢速观察", systemImage: "tortoise.fill")
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.badge.gearshape.fill")
+                                .font(.caption2.weight(.semibold))
+                            Text("GPX回放")
+                                .font(.caption.weight(.medium))
+                        }
+                        .foregroundColor(.teal)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.teal.opacity(0.14), in: Capsule())
+                    }
+                    simButton("走走停停", symbol: "figure.walk.motion", tint: .green) {
+                        Haptics.medium()
+                        engine.debugStartStopAndGoSimulation()
+                    }
+                    simButton("220m飞点", symbol: "bolt.horizontal.fill", tint: .orange) {
+                        Haptics.light()
+                        engine.debugInjectGPSDrift(distanceMeters: 220, accuracy: 12)
+                    }
+                    simButton("160m漂移", symbol: "antenna.radiowaves.left.and.right", tint: .purple) {
+                        Haptics.light()
+                        engine.debugInjectGPSDrift(distanceMeters: 160, accuracy: 160)
+                    }
+                    simButton("乱序旧点", symbol: "clock.arrow.2.circlepath", tint: .blue) {
+                        Haptics.light()
+                        engine.debugInjectOutOfOrderPoint()
+                    }
+                    simButton("围栏漂移", symbol: "circle.dashed", tint: .indigo) {
+                        Haptics.light()
+                        engine.debugSimulateRuleFenceDrift()
+                    }
+                }
+            }
+        }
+        .fileImporter(isPresented: $showingGPXImporter, allowedContentTypes: Self.gpxContentTypes) { result in
+            if case .success(let url) = result {
+                Haptics.medium()
+                engine.debugReplayGPX(from: url, speed: selectedReplaySpeed)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            isFloating
+                ? AnyShapeStyle(.ultraThinMaterial)
+                : AnyShapeStyle(Color(.secondarySystemGroupedBackground)),
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.orange.opacity(0.28), lineWidth: 0.8)
+        )
+        .shadow(color: isFloating ? Color.black.opacity(0.14) : .clear, radius: 8, y: 3)
+    }
+
+    private func simButton(_ title: String, symbol: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.caption2.weight(.semibold))
+                Text(title)
+                    .font(.caption.weight(.medium))
+            }
+            .foregroundColor(tint)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(tint.opacity(0.14), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// 仅 Xcode Debug 调试包可见的实时耗电与定位诊断概览卡片（直接展示关键指标，点击进详情页）
+struct DebugDiagnosticsCard: View {
+    @EnvironmentObject private var engine: LocationEngine
+    var isActive: Bool = true
+
+    private static let eventTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    var body: some View {
+        if isActive {
+            TimelineView(.periodic(from: .now, by: 3)) { _ in
+                cardContent(snap: engine.liveDiagnosticsPreview())
+            }
+        } else {
+            // 切到其他 Tab 时暂停周期刷新，彻底消除后台 Tab 每 2 秒唤醒重绘
+            cardContent(snap: engine.liveDiagnosticsPreview())
+        }
+    }
+
+    private func cardContent(snap: LocationDiagnostics) -> some View {
+            NavigationLink {
+                LocationDiagnosticsView()
+            } label: {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "bolt.batteryblock.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(.green)
+                        Text("耗电诊断")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(.primary)
+                        Spacer(minLength: 4)
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(statusColor)
+                                .frame(width: 6, height: 6)
+                            Text(statusTitle)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(statusColor)
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(Color(.tertiaryLabel))
+                    }
+
+                    HStack(spacing: 0) {
+                        miniMetric(title: "GPS 累计", value: shortDuration(snap.gpsActiveSeconds), tint: snap.gpsActiveSeconds > 0 ? .orange : .primary)
+                        Divider().frame(height: 24)
+                        miniMetric(title: "休眠累计", value: shortDuration(snap.settledSeconds), tint: .green)
+                        Divider().frame(height: 24)
+                        miniMetric(title: "回调/存点", value: "\(snap.totalLocationCallbacks)/\(snap.totalSavedPoints)", tint: .blue)
+                        Divider().frame(height: 24)
+                        miniMetric(title: "围栏/唤醒", value: "\(engine.activeFenceCount)/\(snap.fenceExitCount)", tint: .indigo)
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("精度 \(engine.currentAccuracyLabel) · 过滤 \(engine.currentDistanceFilterLabel)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text("暂停 \(snap.systemPauseCount)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(.secondary)
+                    }
+
+                    if let latest = snap.recentEvents.first {
+                        HStack(spacing: 5) {
+                            Text(Self.eventTimeFormatter.string(from: latest.timestamp))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(Color(.tertiaryLabel))
+                            Text("[\(latest.kind)]")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.orange)
+                            Text(latest.detail)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(Color.green.opacity(0.22), lineWidth: 0.8)
+                )
+            }
+            .buttonStyle(.plain)
+    }
+
+    private var statusTitle: String {
+        if engine.isLockedByShortcut { return "已锁定(0耗电)" }
+        if engine.isChargingLockedNow { return "充电锁定中" }
+        if engine.isUpdatingGPS { return "GPS 运行中" }
+        if engine.isShortRangePatrol { return "短距巡检中" }
+        if engine.isSettled { return "围栏休眠中" }
+        return "低功耗"
+    }
+
+    private var statusColor: Color {
+        if engine.isLockedByShortcut { return .indigo }
+        if engine.isChargingLockedNow { return .orange }
+        if engine.isUpdatingGPS { return .orange }
+        if engine.isShortRangePatrol { return .teal }
+        if engine.isSettled { return .green }
+        return .secondary
+    }
+
+    private func miniMetric(title: String, value: String, tint: Color) -> some View {
+        VStack(spacing: 2) {
+            Text(value)
+                .font(.caption.weight(.bold).monospacedDigit())
+                .foregroundColor(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            Text(title)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func shortDuration(_ seconds: TimeInterval) -> String {
+        let total = Int(seconds.rounded())
+        if total < 60 { return "\(total)s" }
+        let mins = total / 60
+        if mins < 60 { return "\(mins)m" }
+        let hrs = mins / 60
+        let rem = mins % 60
+        return rem == 0 ? "\(hrs)h" : "\(hrs)h\(rem)m"
+    }
+}
+#endif
 
 

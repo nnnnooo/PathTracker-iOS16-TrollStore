@@ -68,6 +68,20 @@ enum BorderStampOverrides {
         }
     }
 
+    /// 合并恢复护照印章调整（保留本机已有修改与手动印章，补充备份中缺失项）
+    static func merge(_ incoming: BorderStampOverridePayload) {
+        var current = load()
+        current.hiddenAutoIDs.formUnion(incoming.hiddenAutoIDs)
+        for (id, rec) in incoming.editedAuto where current.editedAuto[id] == nil {
+            current.editedAuto[id] = rec
+        }
+        var existingManualIDs = Set(current.manualStamps.map(\.id))
+        for stamp in incoming.manualStamps where existingManualIDs.insert(stamp.id).inserted {
+            current.manualStamps.append(stamp)
+        }
+        save(current)
+    }
+
     static func apply(to autoStamps: [PassportStamp]) -> [PassportStamp] {
         let overrides = load()
         var result: [PassportStamp] = []

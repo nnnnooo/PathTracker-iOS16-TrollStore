@@ -21,20 +21,21 @@ struct PhotoPreviewItem: Identifiable, Hashable {
 
 @MainActor
 enum PhotoLightboxPresenter {
-    private static weak var currentHost: UIViewController?
+    private static var currentWindow: UIWindow?
+    private static weak var previousKeyWindow: UIWindow?
+    private static var isDismissing = false
 
     static func present(items: [PhotoPreviewItem], startIndex: Int = 0) {
         guard !items.isEmpty else { return }
-        guard let presenter = topViewController() else { return }
-        if currentHost != nil { return }
+        guard currentWindow == nil, !isDismissing else { return }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else { return }
 
         Haptics.light()
 
         let safeIndex = min(max(0, startIndex), items.count - 1)
         let dismissAction: () -> Void = {
-            currentHost?.dismiss(animated: true) {
-                currentHost = nil
-            }
+            dismiss()
         }
         let wrapped = PhotoLightboxView(
             items: items,
@@ -42,22 +43,36 @@ enum PhotoLightboxPresenter {
             onDismiss: dismissAction
         )
         let hosting = UIHostingController(rootView: wrapped)
-        hosting.modalPresentationStyle = .overFullScreen
-        hosting.modalTransitionStyle = .crossDissolve
         hosting.view.backgroundColor = .clear
+        hosting.view.alpha = 0
 
-        currentHost = hosting
-        presenter.present(hosting, animated: true)
+        previousKeyWindow = scene.windows.first { $0.isKeyWindow }
+        let overlayWindow = UIWindow(windowScene: scene)
+        overlayWindow.windowLevel = .normal + 1
+        overlayWindow.backgroundColor = .clear
+        overlayWindow.rootViewController = hosting
+        overlayWindow.makeKeyAndVisible()
+        currentWindow = overlayWindow
+
+        UIView.animate(withDuration: 0.2, delay: 0, options: [.curveEaseOut]) {
+            hosting.view.alpha = 1
+        }
     }
 
-    private static func topViewController() -> UIViewController? {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let keyWindow = scenes.flatMap(\.windows).first { $0.isKeyWindow } ?? scenes.first?.windows.first
-        var top = keyWindow?.rootViewController
-        while let presented = top?.presentedViewController {
-            top = presented
+    private static func dismiss() {
+        guard let window = currentWindow, !isDismissing else { return }
+        isDismissing = true
+        window.isUserInteractionEnabled = false
+        UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseIn]) {
+            window.rootViewController?.view.alpha = 0
+        } completion: { _ in
+            window.isHidden = true
+            window.rootViewController = nil
+            currentWindow = nil
+            isDismissing = false
+            previousKeyWindow?.makeKeyAndVisible()
+            previousKeyWindow = nil
         }
-        return top
     }
 }
 
@@ -110,17 +125,32 @@ private struct PhotoLightboxView: View {
                             .background(Color.black.opacity(0.55), in: Capsule())
                     }
                     Spacer()
-                    Button {
-                        Haptics.selection()
-                        onDismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundColor(.white)
-                            .frame(width: 36, height: 36)
-                            .background(Color.black.opacity(0.55), in: Circle())
+                    HStack(spacing: 10) {
+                        Button {
+                            Haptics.selection()
+                            AppOrientationLock.toggleOrientation()
+                        } label: {
+                            Image(systemName: "rotate.right")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundColor(.white)
+                                .frame(width: 36, height: 36)
+                                .background(Color.black.opacity(0.55), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("切换横竖屏")
+
+                        Button {
+                            Haptics.selection()
+                            onDismiss()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundColor(.white)
+                                .frame(width: 36, height: 36)
+                                .background(Color.black.opacity(0.55), in: Circle())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 12)
@@ -140,6 +170,7 @@ private struct PhotoLightboxView: View {
             .opacity(backdropOpacity)
         }
         .statusBarHidden(false)
+        .allowLandscapeOrientation()
     }
 }
 
@@ -175,29 +206,54 @@ private struct ZoomablePhotoPage: View {
         .ignoresSafeArea()
         .task(id: item.assetID) {
             guard let assetID = item.assetID else { return }
-            if let hd = await Self.loadFullResolution(assetID: assetID) {
+            if let hd = await Self.loadFullResolution(assetID: assetID), !Task.isCancelled {
                 displayImage = hd
             }
+        }
+        .onDisappear {
+            // [第二轮修复] 页面滑出视野时立即降级回轻量缩略图，释放约 25MB 的全尺寸解码位图，避免连续滑屏 OOM 闪退
+            displayImage = item.thumbnail
+        }
+    }
+
+    private final class OnceResumeBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+        var requestID: PHImageRequestID = PHInvalidImageRequestID
+
+        func claim() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if resumed { return false }
+            resumed = true
+            return true
         }
     }
 
     private static func loadFullResolution(assetID: String) async -> UIImage? {
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil)
         guard let asset = fetched.firstObject else { return nil }
-        return await withCheckedContinuation { cont in
-            let req = PHImageRequestOptions()
-            req.deliveryMode = .highQualityFormat
-            req.resizeMode = .fast
-            req.isNetworkAccessAllowed = true
-            let maxSide = UIScreen.main.bounds.height * UIScreen.main.scale
-            let target = CGSize(width: maxSide, height: maxSide)
-            var resumed = false
-            PHImageManager.default().requestImage(for: asset, targetSize: target, contentMode: .aspectFit, options: req) { img, info in
-                let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                if !isDegraded, !resumed {
-                    resumed = true
-                    cont.resume(returning: img)
+        let box = OnceResumeBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                let req = PHImageRequestOptions()
+                req.deliveryMode = .highQualityFormat
+                req.resizeMode = .fast
+                req.isNetworkAccessAllowed = true
+                let maxSide = min(2400, max(UIScreen.main.bounds.width, UIScreen.main.bounds.height) * UIScreen.main.scale)
+                let target = CGSize(width: maxSide, height: maxSide)
+                // [第二轮修复] 兼顾取消与报错分支，确保任何情况下 Continuation 必定释放且支持滑动取消底层 PHImageRequest
+                box.requestID = PHImageManager.default().requestImage(for: asset, targetSize: target, contentMode: .aspectFit, options: req) { img, info in
+                    let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                    let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                    let hasError = info?[PHImageErrorKey] != nil
+                    if (!isDegraded || isCancelled || hasError), box.claim() {
+                        cont.resume(returning: img)
+                    }
                 }
+            }
+        } onCancel: {
+            if box.requestID != PHInvalidImageRequestID {
+                PHImageManager.default().cancelImageRequest(box.requestID)
             }
         }
     }
@@ -213,8 +269,20 @@ private struct NativeZoomableImageView: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
+    private final class AutoRelayoutScrollView: UIScrollView {
+        weak var contentImageView: UIImageView?
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard zoomScale <= 1.01, let iv = contentImageView, bounds.width > 0, bounds.height > 0 else { return }
+            if iv.frame.size != bounds.size || iv.frame.origin != .zero {
+                iv.frame = bounds
+                contentSize = bounds.size
+            }
+        }
+    }
+
     func makeUIView(context: Context) -> UIScrollView {
-        let scroll = UIScrollView()
+        let scroll = AutoRelayoutScrollView()
         scroll.delegate = context.coordinator
         scroll.minimumZoomScale = 1.0
         scroll.maximumZoomScale = 4.5
@@ -230,6 +298,7 @@ private struct NativeZoomableImageView: UIViewRepresentable {
         iv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         iv.frame = scroll.bounds
         scroll.addSubview(iv)
+        scroll.contentImageView = iv
         context.coordinator.imageView = iv
         context.coordinator.scrollView = scroll
 

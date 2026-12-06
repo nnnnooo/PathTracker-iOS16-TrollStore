@@ -40,8 +40,11 @@ struct WorldView: View {
     @AppStorage("wt16.passport.theme") private var themeRaw: String = PassportTheme.burgundy.rawValue
     @State private var showFullMap = false
     @State private var fullMapLayer = 0
-    @State private var showPhotoImport = false
-    @State private var showAllFrequent = false
+    private enum ActiveSheet: String, Identifiable {
+        case photoImport, allFrequent
+        var id: String { rawValue }
+    }
+    @State private var activeSheet: ActiveSheet?
     @State private var searchText = ""
     @State private var cachedSummary = WorldSummaryCache.load()
     @State private var hasComputedOnce = false
@@ -101,7 +104,7 @@ struct WorldView: View {
                     AppStoreHeaderBar(title: "足迹") {
                         Button {
                             Haptics.selection()
-                            showPhotoImport = true
+                            activeSheet = .photoImport
                         } label: {
                             Image(systemName: "photo.on.rectangle.angled")
                                 .font(.system(size: 18, weight: .medium))
@@ -162,9 +165,13 @@ struct WorldView: View {
             .scrollDismissesKeyboard(.interactively)
             .background(Color(.systemGroupedBackground))
             .toolbar(.hidden, for: .navigationBar)
-            .sheet(isPresented: $showPhotoImport) { PhotoImportSheet() }
-            .sheet(isPresented: $showAllFrequent) {
-                FrequentPlacesListSheet(places: frequentPlaces)
+            .sheet(item: $activeSheet, onDismiss: { activeSheet = nil }) { sheet in
+                switch sheet {
+                case .photoImport:
+                    PhotoImportSheet()
+                case .allFrequent:
+                    FrequentPlacesListSheet(places: frequentPlaces)
+                }
             }
             .fullScreenCover(isPresented: $showFullMap) {
                 NavigationStack {
@@ -187,8 +194,18 @@ struct WorldView: View {
                             .pickerStyle(.segmented)
                             .frame(width: 160)
                         }
+                        ToolbarItem(placement: .navigationBarTrailing) {
+                            Button {
+                                Haptics.selection()
+                                AppOrientationLock.toggleOrientation()
+                            } label: {
+                                Image(systemName: "rotate.right")
+                            }
+                            .accessibilityLabel("切换横竖屏")
+                        }
                     }
                 }
+                .allowLandscapeOrientation()
             }
             .task(id: "\(store.stays.count)-\(tagger.pendingCount)-\(borderOverrides.revision)-\(mustSeeUserStore.revision)") {
                 let staysSnapshot = store.stays
@@ -575,7 +592,7 @@ struct WorldView: View {
 
     private var albumCard: some View {
         Button {
-            showPhotoImport = true
+            activeSheet = .photoImport
         } label: {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
@@ -668,7 +685,7 @@ struct WorldView: View {
                 Spacer()
                 Button("全部") {
                     Haptics.selection()
-                    showAllFrequent = true
+                    activeSheet = .allFrequent
                 }
                 .font(.subheadline.weight(.medium))
             }
@@ -708,7 +725,7 @@ struct WorldView: View {
                             DayDetailPage(date: stay.arrival)
                         } label: {
                             HStack(spacing: 12) {
-                                PlaceIcon(category: stay.category, isLandmark: stay.isLandmark, size: 34)
+                                PlaceIcon(category: stay.category, categoryRaw: stay.categoryRaw, isLandmark: stay.isLandmark, size: 34)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(stay.displayName)
                                         .font(.subheadline.weight(.semibold))
@@ -742,6 +759,7 @@ struct WorldView: View {
 
 private struct FrequentPlaceCardView: View {
     let place: WorldView.FrequentPlace
+    @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
     @State private var photoItem: PhotoPreviewItem?
 
     private var durationSummary: String {
@@ -763,11 +781,11 @@ private struct FrequentPlaceCardView: View {
                         .scaledToFill()
                 } else {
                     LinearGradient(
-                        colors: [place.sampleStay.category.tint.opacity(0.22), Color(.tertiarySystemFill)],
+                        colors: [place.sampleStay.categoryDisplayTint.opacity(0.22), Color(.tertiarySystemFill)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
-                    PlaceIcon(category: place.sampleStay.category, isLandmark: place.sampleStay.isLandmark, size: 34)
+                    PlaceIcon(category: place.sampleStay.category, categoryRaw: place.sampleStay.categoryRaw, isLandmark: place.sampleStay.isLandmark, size: 34)
                 }
             }
             .frame(width: 158, height: 108)
@@ -809,7 +827,7 @@ private struct FrequentPlacesListSheet: View {
                     DayDetailPage(date: place.latestDate)
                 } label: {
                     HStack(spacing: 12) {
-                        PlaceIcon(category: place.sampleStay.category, isLandmark: place.sampleStay.isLandmark, size: 32)
+                        PlaceIcon(category: place.sampleStay.category, categoryRaw: place.sampleStay.categoryRaw, isLandmark: place.sampleStay.isLandmark, size: 32)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(place.name).font(.body.weight(.semibold))
                             Text("\(place.visitCount) 次 · 累计 \(Formatters.duration(place.totalDuration))")

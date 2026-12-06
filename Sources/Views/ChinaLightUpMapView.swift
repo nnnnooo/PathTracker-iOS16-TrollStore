@@ -1,5 +1,6 @@
 import SwiftUI
 import MapKit
+import CoreImage
 
 // MARK: - 省市县地图默认尺寸与样式配置
 
@@ -10,10 +11,47 @@ enum ChinaMapLayoutConfig {
     static let fallbackCenter = CLLocationCoordinate2D(latitude: 35.0, longitude: 104.5)
     static let fallbackLatDelta: CLLocationDegrees = 34.0
     static let fallbackLonDelta: CLLocationDegrees = 48.0
-    /// 屏幕视觉描边线宽（pt，随缩放自动收细，兼顾清晰度与零发热）
-    static let litBorderScreenPoints: CGFloat = 0.90
-    static let districtBorderScreenPoints: CGFloat = 0.65
-    static let highlightBorderScreenPoints: CGFloat = 1.65
+    /// 屏幕空间 Retina 矢量描边线宽（pt，全国全景与放大视图均保持锋利）
+    static let litBorderScreenPoints: CGFloat = 1.05
+    static let districtBorderScreenPoints: CGFloat = 0.80
+    static let highlightBorderScreenPoints: CGFloat = 2.2
+}
+
+enum ChinaMapLayerStyle: String, CaseIterable, Identifiable {
+    case standard
+    case night
+    case midnightPurple
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .standard: return "标准地图"
+        case .night: return "夜间地图"
+        case .midnightPurple: return "暗紫纯色"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .standard: return "map"
+        case .night: return "moon.stars.fill"
+        case .midnightPurple: return "sparkles"
+        }
+    }
+}
+
+private struct WorldBorderRing: Sendable {
+    let mapRect: MKMapRect
+    let points: [MKMapPoint]
+}
+
+private final class ChinaMapCaptureProxy {
+    weak var mapView: SafeChinaMapView?
+}
+
+private struct ChinaShareImageItem: Identifiable {
+    let id = UUID()
+    let image: UIImage
 }
 
 // MARK: - Selected Region Visit Info
@@ -69,16 +107,37 @@ struct ChinaLightUpSection: View {
     @EnvironmentObject private var store: DataStore
     @EnvironmentObject private var chinaStore: ChinaRegionsStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    @AppStorage("wt16.chinaMap.style") private var mapStyleRaw: String = ChinaMapLayerStyle.standard.rawValue
+    private enum ActiveSheet: Identifiable {
+        case sync
+        case share(ChinaShareImageItem)
+
+        var id: String {
+            switch self {
+            case .sync: return "sync"
+            case .share(let item): return "share-\(item.id.uuidString)"
+            }
+        }
+    }
 
     @State private var level: ChinaRegionLevel = .city
     @State private var isEditing = false
-    @State private var showSyncSheet = false
+    @State private var activeSheet: ActiveSheet?
     @State private var features: [ChinaGeoFeature] = []
+    @State private var provinceBaseFeatures: [ChinaGeoFeature] = []
+    @State private var worldBorderRings: [WorldBorderRing] = []
     @State private var fitRegion: MKCoordinateRegion?
     @State private var renderRevision: Int = 0
     @State private var isLoadingLevel = false
     @State private var toastText: String?
     @State private var selectedInfo: SelectedChinaRegionInfo?
+    @State private var captureProxy = ChinaMapCaptureProxy()
+
+    private var mapStyle: ChinaMapLayerStyle {
+        ChinaMapLayerStyle(rawValue: mapStyleRaw) ?? .standard
+    }
 
     init(isFullScreen: Binding<Bool> = .constant(false), hideChrome: Binding<Bool> = .constant(false)) {
         _isFullScreen = isFullScreen
@@ -138,7 +197,7 @@ struct ChinaLightUpSection: View {
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
                         Text("\(litCountForCurrentLevel)")
                             .font(.system(size: 36, weight: .bold, design: .rounded))
-                            .foregroundColor(.blue)
+                            .foregroundColor(mapStyle == .midnightPurple ? Color(red: 0.62, green: 0.46, blue: 0.96) : .blue)
                         Text("/ \(totalCountForCurrentLevel)")
                             .font(.title3)
                             .foregroundColor(.secondary)
@@ -158,20 +217,25 @@ struct ChinaLightUpSection: View {
             }
 
             // Single persistent MKMapView instance
-            mapContainer(interactive: true, fullScreen: isFullScreen)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipShape(RoundedRectangle(cornerRadius: isFullScreen ? 0 : 28, style: .continuous))
-                .overlay {
-                    if !isFullScreen {
-                        RoundedRectangle(cornerRadius: 28, style: .continuous)
-                            .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-                    }
+            Group {
+                if isFullScreen {
+                    mapContainer(interactive: true, fullScreen: true)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    mapContainer(interactive: true, fullScreen: false)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 16)
                 }
-                .padding(.horizontal, isFullScreen ? 0 : 16)
-                .padding(.bottom, isFullScreen ? 0 : 16)
-                .ignoresSafeArea(edges: hideChrome ? .all : [])
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .allowLandscapeOrientation(isFullScreen)
         .task(id: level) {
             await loadFeatures(for: level)
         }
@@ -184,27 +248,50 @@ struct ChinaLightUpSection: View {
         .onChange(of: colorScheme) { _ in
             renderRevision &+= 1
         }
-        .sheet(isPresented: $showSyncSheet) {
-            ChinaGitHubSyncSheet(initialLevel: level)
+        .onChange(of: mapStyleRaw) { _ in
+            if mapStyle == .midnightPurple && worldBorderRings.isEmpty {
+                Task { await loadWorldBordersIfNeeded() }
+            } else if mapStyle != .midnightPurple && !worldBorderRings.isEmpty {
+                worldBorderRings = []
+            }
+            renderRevision &+= 1
+        }
+        .sheet(item: $activeSheet, onDismiss: { activeSheet = nil }) { sheet in
+            switch sheet {
+            case .sync:
+                ChinaGitHubSyncSheet(initialLevel: level)
+            case .share(let item):
+                GPXActivityShareSheet(items: [item.image])
+            }
         }
     }
 
     @ViewBuilder
     private func mapContainer(interactive: Bool, fullScreen: Bool) -> some View {
+        let isPurePurple = (mapStyle == .midnightPurple)
+        let isForcedDark = (mapStyle == .midnightPurple || mapStyle == .night)
+        let effectiveIsDark = isForcedDark || colorScheme == .dark
+        let hudAccent: Color = isPurePurple ? Color(red: 0.62, green: 0.46, blue: 0.96) : .blue
+        let isLandscapeFullScreen = fullScreen && verticalSizeClass == .compact
         ZStack {
             ChinaRegionsMKMapView(
                 features: features,
+                provinceBaseFeatures: provinceBaseFeatures,
+                worldBorderRings: worldBorderRings,
                 litKeys: currentLitSet,
                 highlightedFeatureID: selectedInfo?.feature.id,
                 fitRegion: fitRegion,
                 level: level,
+                mapStyle: mapStyle,
                 isEditing: isEditing,
-                isDark: colorScheme == .dark,
+                isDark: effectiveIsDark,
                 renderRevision: renderRevision,
-                interactive: interactive
+                interactive: interactive,
+                captureProxy: captureProxy
             ) { tapped in
                 handleRegionTap(tapped)
             }
+            .ignoresSafeArea(edges: hideChrome ? .all : [])
 
             if isLoadingLevel {
                 ProgressView("加载\(level.fullTitle)…")
@@ -215,94 +302,60 @@ struct ChinaLightUpSection: View {
             }
 
             VStack(spacing: 8) {
-                // Top Control Row
-                HStack(alignment: .center, spacing: 8) {
-                    if fullScreen {
-                        VStack(alignment: .leading, spacing: 1) {
-                            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                                Text("\(litCountForCurrentLevel)")
-                                    .font(.system(.title3, design: .rounded).weight(.bold))
-                                    .foregroundColor(.blue)
-                                Text("/ \(totalCountForCurrentLevel) \(level.fullTitle)")
-                                    .font(.caption2.weight(.medium))
+                // Top Control Area: Left Stats/Status + Right Action Buttons (Horizontal in Landscape Fullscreen)
+                HStack(alignment: .top, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if fullScreen {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                                    Text("\(litCountForCurrentLevel)")
+                                        .font(.system(.title3, design: .rounded).weight(.bold))
+                                        .foregroundColor(hudAccent)
+                                    Text("/ \(totalCountForCurrentLevel) \(level.fullTitle)")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundColor(.secondary)
+                                }
+                                .lineLimit(1)
+                                Text("\(chinaStore.litProvinceCount) 省 · \(chinaStore.litCityCount) 市 · \(chinaStore.litDistrictCount) 区县")
+                                    .font(.caption2.monospacedDigit())
                                     .foregroundColor(.secondary)
+                                    .lineLimit(1)
                             }
-                            Text("\(chinaStore.litProvinceCount) 省 · \(chinaStore.litCityCount) 市 · \(chinaStore.litDistrictCount) 区县")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundColor(.secondary)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
-                        .padding(.leading, 12)
-                    } else if isEditing {
-                        Label("点击区域点亮/取消", systemImage: "hand.tap.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.white)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
-                            .background(Color.blue.opacity(0.92), in: Capsule())
-                            .padding(.leading, 12)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
+                        }
+                        if isEditing {
+                            Label("点击区域点亮/取消", systemImage: "hand.tap.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(hudAccent.opacity(0.92), in: Capsule())
+                        }
                     }
+                    .padding(.leading, 12)
+
                     Spacer(minLength: 4)
-                    HStack(spacing: 8) {
-                        Button {
-                            Haptics.selection()
-                            isEditing.toggle()
-                        } label: {
-                            Image(systemName: isEditing ? "checkmark" : "pencil")
-                                .font(.footnote.weight(.bold))
-                                .foregroundColor(isEditing ? .white : .primary)
-                                .frame(width: 36, height: 36)
-                                .background(
-                                    isEditing ? AnyShapeStyle(Color.blue) : AnyShapeStyle(.ultraThinMaterial),
-                                    in: Circle()
-                                )
-                        }
 
-                        Button {
-                            Haptics.selection()
-                            showSyncSheet = true
-                        } label: {
-                            ZStack(alignment: .topTrailing) {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                                    .font(.footnote.weight(.bold))
-                                    .foregroundColor(.primary)
-                                    .frame(width: 36, height: 36)
-                                    .background(.ultraThinMaterial, in: Circle())
-                                if chinaStore.hasUnsyncedChanges {
-                                    Circle()
-                                        .fill(Color.orange)
-                                        .frame(width: 9, height: 9)
-                                        .offset(x: -1, y: 1)
-                                }
-                            }
+                    if isLandscapeFullScreen {
+                        HStack(spacing: 8) {
+                            mapActionButtons(fullScreen: fullScreen, hudAccent: hudAccent, buttonSize: 34, closeLast: true)
                         }
-
-                        Button {
-                            toggleFullScreen()
-                        } label: {
-                            Image(systemName: fullScreen ? "xmark" : "arrow.up.left.and.arrow.down.right")
-                                .font(.footnote.weight(.bold))
-                                .foregroundColor(.primary)
-                                .frame(width: 36, height: 36)
-                                .background(.ultraThinMaterial, in: Circle())
+                        .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
+                        .padding(.trailing, 12)
+                    } else {
+                        VStack(spacing: 8) {
+                            mapActionButtons(fullScreen: fullScreen, hudAccent: hudAccent, buttonSize: 36, closeLast: false)
                         }
+                        .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
+                        .padding(.trailing, 12)
                     }
-                    .padding(.trailing, 12)
                 }
-                .padding(.top, fullScreen ? 56 : 12)
-
-                if fullScreen && isEditing {
-                    Label("点击区域点亮/取消", systemImage: "hand.tap.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color.blue.opacity(0.92), in: Capsule())
-                }
+                .padding(.top, isLandscapeFullScreen ? 8 : 12)
 
                 if let toastText {
                     Text(toastText)
@@ -338,7 +391,7 @@ struct ChinaLightUpSection: View {
                                     .foregroundColor(level == item ? .white : .primary)
                                     .frame(width: 48, height: 38)
                                     .background(
-                                        level == item ? Color.blue : Color.clear,
+                                        level == item ? hudAccent : Color.clear,
                                         in: RoundedRectangle(cornerRadius: 11, style: .continuous)
                                     )
                                     .contentShape(Rectangle())
@@ -353,13 +406,434 @@ struct ChinaLightUpSection: View {
                     Spacer()
                 }
                 .padding(.horizontal, 12)
-                .padding(.bottom, fullScreen ? 32 : 12)
+                .padding(.bottom, 12)
+            }
+            .environment(\.colorScheme, isForcedDark ? .dark : colorScheme)
+        }
+    }
+
+    @ViewBuilder
+    private func mapActionButtons(fullScreen: Bool, hudAccent: Color, buttonSize: CGFloat, closeLast: Bool) -> some View {
+        if !closeLast {
+            closeOrExpandButton(fullScreen: fullScreen, buttonSize: buttonSize)
+        }
+
+        if fullScreen {
+            Button {
+                Haptics.selection()
+                AppOrientationLock.toggleOrientation()
+            } label: {
+                Image(systemName: "rotate.right")
+                    .font(.footnote.weight(.bold))
+                    .foregroundColor(.primary)
+                    .frame(width: buttonSize, height: buttonSize)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            .accessibilityLabel("切换横竖屏")
+        }
+
+        Button {
+            Haptics.selection()
+            recenterChinaOverview()
+        } label: {
+            Image(systemName: "viewfinder")
+                .font(.footnote.weight(.bold))
+                .foregroundColor(.primary)
+                .frame(width: buttonSize, height: buttonSize)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .accessibilityLabel("全国全景视图")
+
+        Menu {
+            ForEach(ChinaMapLayerStyle.allCases) { style in
+                Button {
+                    Haptics.selection()
+                    mapStyleRaw = style.rawValue
+                    showToast("已切换：\(style.title)")
+                } label: {
+                    if mapStyle == style {
+                        Label(style.title, systemImage: "checkmark")
+                    } else {
+                        Label(style.title, systemImage: style.symbol)
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "square.3.layers.3d")
+                .font(.footnote.weight(.bold))
+                .foregroundColor(mapStyle != .standard ? .white : .primary)
+                .frame(width: buttonSize, height: buttonSize)
+                .background(
+                    mapStyle != .standard ? AnyShapeStyle(hudAccent) : AnyShapeStyle(.ultraThinMaterial),
+                    in: Circle()
+                )
+        }
+        .accessibilityLabel("切换地图图层")
+
+        Button {
+            Haptics.selection()
+            isEditing.toggle()
+        } label: {
+            Image(systemName: isEditing ? "checkmark" : "pencil")
+                .font(.footnote.weight(.bold))
+                .foregroundColor(isEditing ? .white : .primary)
+                .frame(width: buttonSize, height: buttonSize)
+                .background(
+                    isEditing ? AnyShapeStyle(hudAccent) : AnyShapeStyle(.ultraThinMaterial),
+                    in: Circle()
+                )
+        }
+        .accessibilityLabel(isEditing ? "完成编辑" : "编辑点亮区域")
+
+        Button {
+            Haptics.selection()
+            activeSheet = .sync
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.footnote.weight(.bold))
+                    .foregroundColor(.primary)
+                    .frame(width: buttonSize, height: buttonSize)
+                    .background(.ultraThinMaterial, in: Circle())
+                if chinaStore.hasUnsyncedChanges {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 9, height: 9)
+                        .offset(x: -1, y: 1)
+                }
+            }
+        }
+        .accessibilityLabel("地区管理与同步")
+
+        Button {
+            Haptics.selection()
+            shareCurrentMap()
+        } label: {
+            Image(systemName: "square.and.arrow.up")
+                .font(.footnote.weight(.bold))
+                .foregroundColor(.primary)
+                .frame(width: buttonSize, height: buttonSize)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .accessibilityLabel("分享省市县足迹图")
+
+        if closeLast {
+            closeOrExpandButton(fullScreen: fullScreen, buttonSize: buttonSize)
+        }
+    }
+
+    private func closeOrExpandButton(fullScreen: Bool, buttonSize: CGFloat) -> some View {
+        Button {
+            toggleFullScreen()
+        } label: {
+            Image(systemName: fullScreen ? "xmark" : "arrow.up.left.and.arrow.down.right")
+                .font(.footnote.weight(.bold))
+                .foregroundColor(.primary)
+                .frame(width: buttonSize, height: buttonSize)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .accessibilityLabel(fullScreen ? "退出全屏" : "全屏查看地图")
+    }
+
+    private func recenterChinaOverview() {
+        guard let mapView = captureProxy.mapView else { return }
+        let size = (mapView.bounds.width > 10 && mapView.bounds.height > 10)
+            ? mapView.bounds.size
+            : UIScreen.main.bounds.size
+        let rect = Self.chinaFittedMapRect(for: size)
+        mapView.setVisibleMapRect(rect, animated: true)
+    }
+
+    /// 计算完整中国区域（含海南、台湾及全部省市）的最大居中外接 MKMapRect
+    private static func chinaFittedMapRect(for size: CGSize) -> MKMapRect {
+        let topLeft = MKMapPoint(CLLocationCoordinate2D(latitude: 53.7, longitude: 73.3))
+        let bottomRight = MKMapPoint(CLLocationCoordinate2D(latitude: 17.8, longitude: 135.2))
+        let rawW = max(1, bottomRight.x - topLeft.x)
+        let rawH = max(1, bottomRight.y - topLeft.y)
+        let padLeft = rawW * 0.04
+        let padRight = rawW * 0.04
+        let padTop = rawH * 0.05
+        let padBottom = rawH * 0.14
+        var rect = MKMapRect(
+            x: topLeft.x - padLeft,
+            y: topLeft.y - padTop,
+            width: rawW + padLeft + padRight,
+            height: rawH + padTop + padBottom
+        )
+        let targetAspect = max(0.3, Double(size.width / max(size.height, 1)))
+        let rectAspect = rect.width / max(rect.height, 1)
+        if rectAspect > targetAspect {
+            let newH = rect.width / targetAspect
+            let dy = (newH - rect.height) * 0.5
+            rect = MKMapRect(x: rect.minX, y: rect.minY - dy, width: rect.width, height: newH)
+        } else {
+            let newW = rect.height * targetAspect
+            let dx = (newW - rect.width) * 0.5
+            rect = MKMapRect(x: rect.minX - dx, y: rect.minY, width: newW, height: rect.height)
+        }
+        return rect
+    }
+
+    private func shareCurrentMap() {
+        // 固定使用适配中国东西/南北跨度的 4:3 高清画布（1200×900 pt @3x = 3600×2700 像素），
+        // 避免横屏手机超宽比例把底图拉到土耳其，同时导出分辨率比直接截屏高数倍
+        let exportSize = CGSize(width: 1200, height: 900)
+        let exportScale: CGFloat = 3.0
+        let fittedRect = Self.chinaFittedMapRect(for: exportSize)
+        let isPurple = (mapStyle == .midnightPurple)
+        let liveIsDark = captureProxy.mapView?.traitCollection.userInterfaceStyle == .dark
+        let isDarkCard = (mapStyle == .midnightPurple || mapStyle == .night || colorScheme == .dark || (mapStyle == .standard && liveIsDark))
+        let litSnapshot = currentLitSet
+        let featSnapshot = features
+        let baseProvSnapshot = provinceBaseFeatures.isEmpty
+            ? (level == .province ? features : ChinaGeoLoader.loadProvinces())
+            : provinceBaseFeatures
+        let worldSnapshot = worldBorderRings
+        let currentLevel = level
+        let countStr = "\(litCountForCurrentLevel)"
+        let totalStr = " / \(totalCountForCurrentLevel) \(level.fullTitle)"
+        let detailStr = "\(chinaStore.litProvinceCount) 省 · \(chinaStore.litCityCount) 市 · \(chinaStore.litDistrictCount) 区县"
+
+        /// 在已绘制好的高清底图上叠加左下角真实高斯模糊毛玻璃信息卡片（不含右下角品牌水印）
+        @Sendable func composeFrostedInfoCard(onto baseImage: UIImage, size: CGSize) -> UIImage {
+            let k = size.width / 640.0 // 相对 640pt 基准等比放大卡片字号与圆角
+            let accentUI = isPurple ? UIColor(red: 0.62, green: 0.46, blue: 0.96, alpha: 1) : UIColor.systemBlue
+            let secondaryText = isDarkCard ? UIColor(white: 0.86, alpha: 1.0) : UIColor(white: 0.26, alpha: 1.0)
+
+            let numAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 28 * k, weight: .bold),
+                .foregroundColor: accentUI
+            ]
+            let totAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 15 * k, weight: .medium),
+                .foregroundColor: secondaryText
+            ]
+            let detAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: 13.5 * k, weight: .medium),
+                .foregroundColor: secondaryText
+            ]
+            let numSize = (countStr as NSString).size(withAttributes: numAttr)
+            let totSize = (totalStr as NSString).size(withAttributes: totAttr)
+            let detSize = (detailStr as NSString).size(withAttributes: detAttr)
+            let padX = 18 * k
+            let padY = 12 * k
+            let boxW = max(numSize.width + totSize.width, detSize.width) + padX * 2
+            let boxH = numSize.height + detSize.height + padY * 2 + 4 * k
+            let margin = 24 * k
+            let boxRect = CGRect(x: margin, y: size.height - boxH - margin, width: boxW, height: boxH)
+            let boxPath = UIBezierPath(roundedRect: boxRect, cornerRadius: 18 * k)
+
+            var blurredCardCG: CGImage?
+            if let baseCG = baseImage.cgImage {
+                let imgScale = baseImage.scale
+                let pixelH = CGFloat(baseCG.height)
+                let exactPixelRect = CGRect(
+                    x: boxRect.minX * imgScale,
+                    y: pixelH - boxRect.maxY * imgScale,
+                    width: boxRect.width * imgScale,
+                    height: boxRect.height * imgScale
+                ).integral
+                let ciInput = CIImage(cgImage: baseCG)
+                    .clampedToExtent()
+                    .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 20.0 * k * imgScale])
+                    .cropped(to: exactPixelRect)
+                let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+                blurredCardCG = ciContext.createCGImage(ciInput, from: exactPixelRect)
+            }
+
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = baseImage.scale
+            format.opaque = true
+            return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+                let cg = ctx.cgContext
+                baseImage.draw(at: .zero)
+
+                cg.saveGState()
+                cg.setShadow(
+                    offset: CGSize(width: 0, height: 6 * k),
+                    blur: 18 * k,
+                    color: UIColor.black.withAlphaComponent(isDarkCard ? 0.36 : 0.16).cgColor
+                )
+                cg.setFillColor(UIColor.black.withAlphaComponent(0.01).cgColor)
+                boxPath.fill()
+                cg.restoreGState()
+
+                cg.saveGState()
+                boxPath.addClip()
+                if let blurredCardCG {
+                    UIImage(cgImage: blurredCardCG, scale: baseImage.scale, orientation: .up).draw(in: boxRect)
+                }
+                let materialTint = isDarkCard
+                    ? UIColor(red: 0.13, green: 0.13, blue: 0.17, alpha: 0.56)
+                    : UIColor(white: 1.0, alpha: 0.58)
+                cg.setFillColor(materialTint.cgColor)
+                cg.fill(boxRect)
+
+                let sheenColors = [
+                    UIColor.white.withAlphaComponent(isDarkCard ? 0.12 : 0.38).cgColor,
+                    UIColor.white.withAlphaComponent(0.0).cgColor
+                ] as CFArray
+                if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: sheenColors, locations: [0, 1]) {
+                    cg.drawLinearGradient(
+                        gradient,
+                        start: CGPoint(x: boxRect.midX, y: boxRect.minY),
+                        end: CGPoint(x: boxRect.midX, y: boxRect.maxY),
+                        options: []
+                    )
+                }
+                cg.restoreGState()
+
+                cg.setStrokeColor((isDarkCard ? UIColor.white.withAlphaComponent(0.24) : UIColor.white.withAlphaComponent(0.80)).cgColor)
+                boxPath.lineWidth = 1.2 * k
+                boxPath.stroke()
+
+                (countStr as NSString).draw(at: CGPoint(x: boxRect.minX + padX, y: boxRect.minY + padY), withAttributes: numAttr)
+                (totalStr as NSString).draw(at: CGPoint(x: boxRect.minX + padX + numSize.width, y: boxRect.minY + padY + numSize.height - totSize.height - 3 * k), withAttributes: totAttr)
+                (detailStr as NSString).draw(at: CGPoint(x: boxRect.minX + padX, y: boxRect.minY + padY + numSize.height + 3 * k), withAttributes: detAttr)
+            }
+        }
+
+        if isPurple {
+            showToast("正在生成 4:3 超清分享图…")
+            Task.detached(priority: .userInitiated) {
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = exportScale
+                format.opaque = true
+                let baseRendered = UIGraphicsImageRenderer(size: exportSize, format: format).image { ctx in
+                let cg = ctx.cgContext
+                UIColor(red: 0.102, green: 0.100, blue: 0.148, alpha: 1.0).setFill()
+                cg.fill(CGRect(origin: .zero, size: exportSize))
+
+                let scaleX = Double(exportSize.width) / fittedRect.width
+                let scaleY = Double(exportSize.height) / fittedRect.height
+                func project(_ mp: MKMapPoint) -> CGPoint {
+                    CGPoint(x: (mp.x - fittedRect.minX) * scaleX, y: (mp.y - fittedRect.minY) * scaleY)
+                }
+
+                let worldPath = CGMutablePath()
+                let maxJump = Double(exportSize.width) * 0.85
+                for ring in worldSnapshot where ring.mapRect.intersects(fittedRect) && ring.points.count >= 3 {
+                    let first = project(ring.points[0])
+                    var lastX = Double(first.x)
+                    worldPath.move(to: first)
+                    for i in 1..<ring.points.count {
+                        let p = project(ring.points[i])
+                        if abs(Double(p.x) - lastX) > maxJump {
+                            worldPath.move(to: p)
+                        } else {
+                            worldPath.addLine(to: p)
+                        }
+                        lastX = Double(p.x)
+                    }
+                    worldPath.closeSubpath()
+                }
+                cg.addPath(worldPath)
+                cg.setFillColor(UIColor(red: 0.136, green: 0.132, blue: 0.190, alpha: 1.0).cgColor)
+                cg.setStrokeColor(UIColor(red: 0.45, green: 0.42, blue: 0.64, alpha: 0.34).cgColor)
+                cg.setLineWidth(1.2)
+                cg.drawPath(using: .fillStroke)
+
+                let basePath = CGMutablePath()
+                for feat in baseProvSnapshot {
+                    for ring in feat.mapRings where ring.count >= 3 {
+                        basePath.move(to: project(ring[0]))
+                        for i in 1..<ring.count { basePath.addLine(to: project(ring[i])) }
+                        basePath.closeSubpath()
+                    }
+                }
+                cg.addPath(basePath)
+                cg.setFillColor(UIColor(red: 0.160, green: 0.154, blue: 0.222, alpha: 1.0).cgColor)
+                cg.setStrokeColor(UIColor(red: 0.58, green: 0.54, blue: 0.76, alpha: 0.40).cgColor)
+                cg.setLineWidth(1.3)
+                cg.drawPath(using: .fillStroke)
+
+                let litPath = CGMutablePath()
+                for feat in featSnapshot where litSnapshot.contains(feat.visitedKey) || litSnapshot.contains(feat.name) {
+                    for ring in feat.mapRings where ring.count >= 3 {
+                        litPath.move(to: project(ring[0]))
+                        for i in 1..<ring.count { litPath.addLine(to: project(ring[i])) }
+                        litPath.closeSubpath()
+                    }
+                }
+                cg.addPath(litPath)
+                cg.setFillColor(UIColor(red: 0.52, green: 0.37, blue: 0.86, alpha: 0.90).cgColor)
+                cg.setStrokeColor(UIColor.white.cgColor)
+                cg.setLineWidth(currentLevel == .district ? 1.5 : 2.1)
+                cg.setLineJoin(.round)
+                    cg.drawPath(using: .fillStroke)
+                }
+                let finalImage = composeFrostedInfoCard(onto: baseRendered, size: exportSize)
+                await MainActor.run {
+                    activeSheet = .share(ChinaShareImageItem(image: finalImage))
+                }
+            }
+            return
+        }
+
+        showToast("正在生成 4:3 超清分享图…")
+        let options = MKMapSnapshotter.Options()
+        options.mapRect = fittedRect
+        options.size = exportSize
+        options.scale = exportScale
+        if #available(iOS 17.0, *) {
+            let config = MKStandardMapConfiguration(elevationStyle: .flat)
+            config.pointOfInterestFilter = .excludingAll
+            options.preferredConfiguration = config
+        } else {
+            options.mapType = .mutedStandard
+            options.pointOfInterestFilter = .excludingAll
+        }
+        let baseTraits = captureProxy.mapView?.traitCollection ?? UITraitCollection.current
+        options.traitCollection = UITraitCollection(traitsFrom: [
+            baseTraits,
+            UITraitCollection(userInterfaceStyle: isDarkCard ? .dark : .light)
+        ])
+        let snapshotter = MKMapSnapshotter(options: options)
+        snapshotter.start(with: DispatchQueue.global(qos: .userInitiated)) { snapshot, _ in
+            guard let snapshot else {
+                DispatchQueue.main.async { showToast("生成分享图失败，请重试") }
+                return
+            }
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = exportScale
+            format.opaque = true
+            let baseRendered = UIGraphicsImageRenderer(size: exportSize, format: format).image { ctx in
+                snapshot.image.draw(at: .zero)
+                let cg = ctx.cgContext
+
+                let litPath = CGMutablePath()
+                for feat in featSnapshot where litSnapshot.contains(feat.visitedKey) || litSnapshot.contains(feat.name) {
+                    for ring in feat.mapRings where ring.count >= 3 {
+                        litPath.move(to: snapshot.point(for: ring[0].coordinate))
+                        for i in 1..<ring.count {
+                            litPath.addLine(to: snapshot.point(for: ring[i].coordinate))
+                        }
+                        litPath.closeSubpath()
+                    }
+                }
+                let fillColor = isDarkCard
+                    ? UIColor(red: 0.32, green: 0.74, blue: 1.0, alpha: 0.38).cgColor
+                    : UIColor(red: 0.22, green: 0.55, blue: 0.96, alpha: 0.30).cgColor
+                let strokeColor = isDarkCard
+                    ? UIColor(red: 0.72, green: 0.93, blue: 1.0, alpha: 0.96).cgColor
+                    : UIColor(red: 0.08, green: 0.36, blue: 0.82, alpha: 0.94).cgColor
+                cg.addPath(litPath)
+                cg.setFillColor(fillColor)
+                cg.setStrokeColor(strokeColor)
+                cg.setLineWidth(currentLevel == .district ? 1.4 : 2.0)
+                cg.setLineJoin(.round)
+                cg.drawPath(using: .fillStroke)
+            }
+            let finalImage = composeFrostedInfoCard(onto: baseRendered, size: exportSize)
+            DispatchQueue.main.async {
+                activeSheet = .share(ChinaShareImageItem(image: finalImage))
             }
         }
     }
 
     private func selectedRegionCard(_ info: SelectedChinaRegionInfo) -> some View {
-        HStack(spacing: 10) {
+        let accentColor: Color = (mapStyle == .midnightPurple) ? Color(red: 0.62, green: 0.46, blue: 0.96) : .blue
+        return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(info.feature.name)
@@ -369,11 +843,11 @@ struct ChinaLightUpSection: View {
                         .minimumScaleFactor(0.85)
                     Text(info.isLit ? "已点亮" : "未点亮")
                         .font(.caption2.weight(.semibold))
-                        .foregroundColor(info.isLit ? .blue : .secondary)
+                        .foregroundColor(info.isLit ? accentColor : .secondary)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(
-                            (info.isLit ? Color.blue : Color.secondary).opacity(0.14),
+                            (info.isLit ? accentColor : Color.secondary).opacity(0.14),
                             in: Capsule()
                         )
                         .fixedSize()
@@ -422,7 +896,7 @@ struct ChinaLightUpSection: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(
-                        info.isLit ? Color(.tertiarySystemFill) : Color.blue,
+                        info.isLit ? Color(.tertiarySystemFill) : accentColor,
                         in: Capsule()
                     )
             }
@@ -499,11 +973,77 @@ struct ChinaLightUpSection: View {
         }
     }
 
+    private func loadWorldBordersIfNeeded() async {
+        guard mapStyle == .midnightPurple, worldBorderRings.isEmpty else { return }
+        let built = await Task.detached(priority: .userInitiated) { () -> [WorldBorderRing] in
+            let raw = CountryBorders.allWorldRings(excluding: ["CN"])
+            var out: [WorldBorderRing] = []
+            out.reserveCapacity(raw.count)
+            for ring in raw where ring.count >= 3 {
+                var pts: [MKMapPoint] = []
+                pts.reserveCapacity(ring.count)
+                var minX = Double.greatestFiniteMagnitude
+                var maxX = -Double.greatestFiniteMagnitude
+                var minY = Double.greatestFiniteMagnitude
+                var maxY = -Double.greatestFiniteMagnitude
+                for coord in ring where CLLocationCoordinate2DIsValid(coord) {
+                    let mp = MKMapPoint(coord)
+                    if !mp.x.isFinite || !mp.y.isFinite { continue }
+                    pts.append(mp)
+                    if mp.x < minX { minX = mp.x }
+                    if mp.x > maxX { maxX = mp.x }
+                    if mp.y < minY { minY = mp.y }
+                    if mp.y > maxY { maxY = mp.y }
+                }
+                if pts.count >= 3 {
+                    let rect = MKMapRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
+                    out.append(WorldBorderRing(mapRect: rect, points: pts))
+                }
+            }
+            return out
+        }.value
+        guard !Task.isCancelled, mapStyle == .midnightPurple else { return }
+        worldBorderRings = built
+        renderRevision &+= 1
+    }
+
     private func loadFeatures(for targetLevel: ChinaRegionLevel) async {
         isLoadingLevel = true
         let litSnapshot = currentLitSet
-        let result = await Task.detached(priority: .userInitiated) { () -> ([ChinaGeoFeature], MKCoordinateRegion) in
+        let needProvinceBase = (mapStyle == .midnightPurple) && provinceBaseFeatures.isEmpty
+        let needWorldBorders = (mapStyle == .midnightPurple) && worldBorderRings.isEmpty
+        let result = await Task.detached(priority: .userInitiated) { () -> ([ChinaGeoFeature], [ChinaGeoFeature]?, [WorldBorderRing]?, MKCoordinateRegion) in
             let loaded = ChinaGeoLoader.load(level: targetLevel)
+            let baseProvinces: [ChinaGeoFeature]? = needProvinceBase
+                ? (targetLevel == .province ? loaded : ChinaGeoLoader.loadProvinces())
+                : nil
+            let worldRings: [WorldBorderRing]? = needWorldBorders ? { () -> [WorldBorderRing] in
+                let raw = CountryBorders.allWorldRings(excluding: ["CN"])
+                var built: [WorldBorderRing] = []
+                built.reserveCapacity(raw.count)
+                for ring in raw where ring.count >= 3 {
+                    var pts: [MKMapPoint] = []
+                    pts.reserveCapacity(ring.count)
+                    var minX = Double.greatestFiniteMagnitude
+                    var maxX = -Double.greatestFiniteMagnitude
+                    var minY = Double.greatestFiniteMagnitude
+                    var maxY = -Double.greatestFiniteMagnitude
+                    for coord in ring where CLLocationCoordinate2DIsValid(coord) {
+                        let mp = MKMapPoint(coord)
+                        if !mp.x.isFinite || !mp.y.isFinite { continue }
+                        pts.append(mp)
+                        if mp.x < minX { minX = mp.x }
+                        if mp.x > maxX { maxX = mp.x }
+                        if mp.y < minY { minY = mp.y }
+                        if mp.y > maxY { maxY = mp.y }
+                    }
+                    if pts.count >= 3 {
+                        let rect = MKMapRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
+                        built.append(WorldBorderRing(mapRect: rect, points: pts))
+                    }
+                }
+                return built
+            }() : nil
             var minLat = 90.0, maxLat = -90.0, minLon = 180.0, maxLon = -180.0
             var hasLit = false
             for feat in loaded {
@@ -534,13 +1074,19 @@ struct ChinaLightUpSection: View {
                     )
                 )
             }
-            return (loaded, region)
+            return (loaded, baseProvinces, worldRings, region)
         }.value
 
         guard !Task.isCancelled else { return }
         features = result.0
+        if let base = result.1 {
+            provinceBaseFeatures = base
+        }
+        if let world = result.2 {
+            worldBorderRings = world
+        }
         if fitRegion == nil {
-            fitRegion = result.1
+            fitRegion = result.3
         }
         renderRevision &+= 1
         isLoadingLevel = false
@@ -563,148 +1109,285 @@ struct ChinaLightUpSection: View {
     }
 
     private static func compactDate(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "yyyy.M.d"
-        return f.string(from: date)
+        Formatters.string(date, format: "yyyy.M.d")
     }
 
     private static func compactDateRange(_ first: Date, _ last: Date) -> String {
         let cal = Calendar.current
         if cal.isDate(first, equalTo: last, toGranularity: .year) {
-            let f = DateFormatter()
-            f.locale = Locale(identifier: "zh_CN")
-            f.dateFormat = "M.d"
-            return "\(compactDate(first))–\(f.string(from: last))"
+            return "\(compactDate(first))–\(Formatters.string(last, format: "M.d"))"
         }
         return "\(compactDate(first))–\(compactDate(last))"
     }
 }
 
-// MARK: - Fast Tile-Culled MKOverlayRenderer (Zero Heat, Thin Crisp Lines at Every Zoom, 60fps)
-
-private final class ChinaRegionsCanvasOverlay: NSObject, MKOverlay {
-    let coordinate = CLLocationCoordinate2D(latitude: 35.0, longitude: 105.0)
-    let boundingMapRect: MKMapRect = {
-        let nw = MKMapPoint(CLLocationCoordinate2D(latitude: 56.0, longitude: 70.0))
-        let se = MKMapPoint(CLLocationCoordinate2D(latitude: 14.0, longitude: 138.0))
-        return MKMapRect(x: min(nw.x, se.x), y: min(nw.y, se.y), width: abs(se.x - nw.x), height: abs(se.y - nw.y))
-    }()
-}
+// MARK: - Screen-Space Retina Vector Overlay (Leaflet + Progressive 3-Tier LOD, 60/120fps)
 
 private struct ChinaRenderSnapshot {
     let features: [ChinaGeoFeature]
+    let provinceBaseFeatures: [ChinaGeoFeature]
+    let worldBorderRings: [WorldBorderRing]
     let litKeys: Set<String>
     let highlightedID: String?
     let level: ChinaRegionLevel
+    let mapStyle: ChinaMapLayerStyle
     let isEditing: Bool
     let isDark: Bool
 }
 
-private final class ChinaRegionsCanvasRenderer: MKOverlayRenderer {
-    private let lock = NSLock()
-    private var snapshot = ChinaRenderSnapshot(features: [], litKeys: [], highlightedID: nil, level: .city, isEditing: false, isDark: false)
+/// 屏幕空间 Retina 矢量叠加层（仿 Leaflet SVG/Canvas + 华住会多级 LOD）：
+/// 直接以原生 3x CAShapeLayer 绘制在 MKMapView 之上，彻底绕过 MKOverlayRenderer 低分辨率位图瓦片模糊问题。
+private final class ChinaVectorOverlayView: UIView {
+    private let worldLandLayer = CAShapeLayer()
+    private let baseLandLayer = CAShapeLayer()
+    private let unlitLayer = CAShapeLayer()
+    private let litLayer = CAShapeLayer()
+    private let highlightLayer = CAShapeLayer()
 
-    private let lightLitFill = UIColor(red: 0.20, green: 0.54, blue: 0.96, alpha: 0.34).cgColor
-    private let lightLitStroke = UIColor(red: 0.06, green: 0.28, blue: 0.72, alpha: 0.92).cgColor
-    private let lightUnlitStroke = UIColor(red: 0.32, green: 0.38, blue: 0.46, alpha: 0.48).cgColor
-    private let lightHlStroke = UIColor(red: 0.04, green: 0.22, blue: 0.68, alpha: 1.0).cgColor
-    private let lightHlTint = UIColor(red: 0.12, green: 0.45, blue: 0.96, alpha: 0.15).cgColor
+    private let lightLitFill = UIColor(red: 0.22, green: 0.55, blue: 0.96, alpha: 0.30).cgColor
+    private let lightLitStroke = UIColor(red: 0.08, green: 0.36, blue: 0.82, alpha: 0.94).cgColor
+    private let lightUnlitStroke = UIColor(red: 0.30, green: 0.36, blue: 0.45, alpha: 0.44).cgColor
+    private let lightHlStroke = UIColor(red: 0.04, green: 0.24, blue: 0.72, alpha: 1.0).cgColor
 
-    private let darkLitFill = UIColor(red: 0.32, green: 0.76, blue: 1.0, alpha: 0.44).cgColor
-    private let darkLitStroke = UIColor(red: 0.68, green: 0.92, blue: 1.0, alpha: 0.95).cgColor
-    private let darkUnlitStroke = UIColor(white: 0.86, alpha: 0.42).cgColor
+    private let darkLitFill = UIColor(red: 0.32, green: 0.74, blue: 1.0, alpha: 0.38).cgColor
+    private let darkLitStroke = UIColor(red: 0.72, green: 0.93, blue: 1.0, alpha: 0.96).cgColor
+    private let darkUnlitStroke = UIColor(white: 0.86, alpha: 0.38).cgColor
     private let darkHlStroke = UIColor.white.cgColor
-    private let darkHlTint = UIColor(red: 0.50, green: 0.86, blue: 1.0, alpha: 0.18).cgColor
 
-    func update(_ newSnapshot: ChinaRenderSnapshot) {
-        lock.lock()
-        snapshot = newSnapshot
-        lock.unlock()
-        setNeedsDisplay()
+    // 暗紫纯色图层配色：暗夜海洋底色 + 周边国家暗靛陆地与边界 + 中国暗靛蓝省界 + 紫色点亮填充 + 纯白点亮轮廓 + 暖金选中纯轮廓
+    private let pureBgColor = UIColor(red: 0.102, green: 0.100, blue: 0.148, alpha: 1.0)
+    private let pureWorldFill = UIColor(red: 0.136, green: 0.132, blue: 0.190, alpha: 1.0).cgColor
+    private let pureWorldStroke = UIColor(red: 0.45, green: 0.42, blue: 0.64, alpha: 0.34).cgColor
+    private let pureLandFill = UIColor(red: 0.160, green: 0.154, blue: 0.222, alpha: 1.0).cgColor
+    private let pureLandStroke = UIColor(red: 0.58, green: 0.54, blue: 0.76, alpha: 0.38).cgColor
+    private let pureLitFill = UIColor(red: 0.52, green: 0.37, blue: 0.86, alpha: 0.90).cgColor
+    private let pureLitStroke = UIColor.white.cgColor
+    private let pureUnlitStroke = UIColor(red: 0.78, green: 0.75, blue: 0.92, alpha: 0.32).cgColor
+    private let pureHlStroke = UIColor(red: 1.0, green: 0.80, blue: 0.28, alpha: 1.0).cgColor
+
+    // 两点精确仿射校准锚点（位于中国境内，避免跨日界线跳变）
+    private static let anchorC1 = CLLocationCoordinate2D(latitude: 50.0, longitude: 75.0)
+    private static let anchorC2 = CLLocationCoordinate2D(latitude: 18.0, longitude: 135.0)
+    private static let anchorMP1 = MKMapPoint(anchorC1)
+    private static let anchorMP2 = MKMapPoint(anchorC2)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        clipsToBounds = true
+
+        let scale = UIScreen.main.scale
+        for l in [worldLandLayer, baseLandLayer, unlitLayer, litLayer, highlightLayer] {
+            l.contentsScale = scale
+            l.lineJoin = .round
+            l.lineCap = .round
+            l.miterLimit = 2.0
+            layer.addSublayer(l)
+        }
+        unlitLayer.fillColor = nil
+        highlightLayer.fillColor = nil
     }
 
-    override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
-        lock.lock()
-        let snap = snapshot
-        lock.unlock()
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-        guard !snap.features.isEmpty else { return }
-        let safeZoom = max(zoomScale, 0.000001)
-        let zoomFactor: CGFloat = zoomScale < 0.00005 ? 0.42 : (zoomScale < 0.00014 ? 0.62 : (zoomScale < 0.00035 ? 0.82 : 1.0))
-        let baseLit = snap.level == .district ? ChinaMapLayoutConfig.districtBorderScreenPoints : ChinaMapLayoutConfig.litBorderScreenPoints
-        let litLineWidth = (baseLit * zoomFactor) / safeZoom
-        let unlitLineWidth = (0.50 * zoomFactor) / safeZoom
-        let hlLineWidth = (ChinaMapLayoutConfig.highlightBorderScreenPoints * max(zoomFactor, 0.6)) / safeZoom
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        worldLandLayer.frame = bounds
+        baseLandLayer.frame = bounds
+        unlitLayer.frame = bounds
+        litLayer.frame = bounds
+        highlightLayer.frame = bounds
+        CATransaction.commit()
+    }
 
-        let pad = 6.0 / safeZoom
-        let queryRect = mapRect.insetBy(dx: -pad, dy: -pad)
+    func redraw(for map: MKMapView, snapshot snap: ChinaRenderSnapshot) {
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        let isPurePurple = (snap.mapStyle == .midnightPurple)
+        backgroundColor = isPurePurple ? pureBgColor : .clear
+        guard !snap.features.isEmpty else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            worldLandLayer.path = nil
+            baseLandLayer.path = nil
+            unlitLayer.path = nil
+            litLayer.path = nil
+            highlightLayer.path = nil
+            CATransaction.commit()
+            return
+        }
 
-        context.saveGState()
-        context.setShouldAntialias(true)
-        context.setAllowsAntialiasing(true)
-        context.setLineJoin(.round)
-        context.setLineCap(.round)
-        context.setMiterLimit(2.0)
+        // 1. 两点线性校准：获取当前帧 MKMapPoint -> 屏幕 CGPoint 的亚像素精确仿射参数
+        let p1 = map.convert(Self.anchorC1, toPointTo: self)
+        let p2 = map.convert(Self.anchorC2, toPointTo: self)
+        let dmpX = Self.anchorMP2.x - Self.anchorMP1.x
+        let dmpY = Self.anchorMP2.y - Self.anchorMP1.y
+        guard abs(dmpX) > 1, abs(dmpY) > 1 else { return }
 
-        let useDetail = zoomScale >= 0.00025
-        var highlightedFeature: ChinaGeoFeature?
+        let scaleX = Double(p2.x - p1.x) / dmpX
+        let scaleY = Double(p2.y - p1.y) / dmpY
+        guard scaleX > 1e-10, scaleY > 1e-10 else { return }
 
-        let litFill = snap.isDark ? darkLitFill : lightLitFill
-        let litStroke = snap.isDark ? darkLitStroke : lightLitStroke
-        let unlitStroke = snap.isDark ? darkUnlitStroke : lightUnlitStroke
+        let offsetX = Double(p1.x) - Self.anchorMP1.x * scaleX
+        let offsetY = Double(p1.y) - Self.anchorMP1.y * scaleY
 
-        if snap.isEditing {
-            let drawUnlitDistricts = snap.level != .district || zoomScale > 0.00055
-            if drawUnlitDistricts {
-                context.setStrokeColor(unlitStroke)
-                context.setLineWidth(unlitLineWidth)
-                for feat in snap.features where feat.mapRect.intersects(queryRect) {
-                    let isLit = snap.litKeys.contains(feat.visitedKey) || snap.litKeys.contains(feat.name)
-                    if isLit || feat.id == snap.highlightedID { continue }
-                    addRings(useDetail ? feat.mapRings : feat.coarseMapRings, to: context)
+        // 2. 反算当前屏幕可见 MKMapRect（外扩 24pt 防边缘裁切）
+        let padPts = 24.0
+        let visMinX = (-padPts - offsetX) / scaleX
+        let visMaxX = (Double(bounds.width) + padPts - offsetX) / scaleX
+        let visMinY = (-padPts - offsetY) / scaleY
+        let visMaxY = (Double(bounds.height) + padPts - offsetY) / scaleY
+        let visibleRect = MKMapRect(
+            x: min(visMinX, visMaxX),
+            y: min(visMinY, visMaxY),
+            width: abs(visMaxX - visMinX),
+            height: abs(visMaxY - visMinY)
+        )
+
+        // 3. 三档渐进 LOD（模仿华住会：全国全景粗略极速 -> 省市中等 -> 放大高精度轮廓）
+        let visibleMapWidth = Double(bounds.width) / scaleX
+        let lodTier: Int
+        if visibleMapWidth > 18_000_000 {
+            lodTier = 0 // 全国全景
+        } else if visibleMapWidth > 3_500_000 {
+            lodTier = 1 // 省/区域
+        } else {
+            lodTier = 2 // 城市/区县放大
+        }
+
+        // 像素级抽稀阈值（Leaflet smoothFactor 原理）：过滤 <0.75pt 的冗余子像素点，兼顾锋利与高帧率
+        let minPixelStep: Double = (lodTier == 2) ? 0.55 : 0.75
+
+        @inline(__always)
+        func ringsFor(_ feat: ChinaGeoFeature) -> [[MKMapPoint]] {
+            switch lodTier {
+            case 0: return feat.coarseMapRings
+            case 1: return feat.mediumMapRings
+            default: return feat.mapRings
+            }
+        }
+
+        @inline(__always)
+        func appendRings(_ rings: [[MKMapPoint]], to path: CGMutablePath) {
+            for ring in rings where ring.count >= 3 {
+                let first = ring[0]
+                var lastX = offsetX + first.x * scaleX
+                var lastY = offsetY + first.y * scaleY
+                path.move(to: CGPoint(x: lastX, y: lastY))
+                let count = ring.count
+                for i in 1..<count {
+                    let mp = ring[i]
+                    let x = offsetX + mp.x * scaleX
+                    let y = offsetY + mp.y * scaleY
+                    if i == count - 1 || abs(x - lastX) + abs(y - lastY) >= minPixelStep {
+                        path.addLine(to: CGPoint(x: x, y: y))
+                        lastX = x
+                        lastY = y
+                    }
                 }
-                context.strokePath()
+                path.closeSubpath()
             }
         }
 
-        context.setFillColor(litFill)
-        context.setStrokeColor(litStroke)
-        context.setLineWidth(litLineWidth)
-        for feat in snap.features where feat.mapRect.intersects(queryRect) {
-            if feat.id == snap.highlightedID {
-                highlightedFeature = feat
+        let worldLandPath = CGMutablePath()
+        let baseLandPath = CGMutablePath()
+        if isPurePurple {
+            let maxWorldJump = Double(bounds.width) * 0.85
+            let worldStep: Double = (lodTier == 0) ? 1.2 : 0.85
+            for ring in snap.worldBorderRings where ring.mapRect.intersects(visibleRect) {
+                let pts = ring.points
+                guard pts.count >= 3 else { continue }
+                let first = pts[0]
+                var lastX = offsetX + first.x * scaleX
+                var lastY = offsetY + first.y * scaleY
+                worldLandPath.move(to: CGPoint(x: lastX, y: lastY))
+                let count = pts.count
+                for i in 1..<count {
+                    let mp = pts[i]
+                    let x = offsetX + mp.x * scaleX
+                    let y = offsetY + mp.y * scaleY
+                    if abs(x - lastX) > maxWorldJump {
+                        worldLandPath.move(to: CGPoint(x: x, y: y))
+                        lastX = x
+                        lastY = y
+                    } else if i == count - 1 || abs(x - lastX) + abs(y - lastY) >= worldStep {
+                        worldLandPath.addLine(to: CGPoint(x: x, y: y))
+                        lastX = x
+                        lastY = y
+                    }
+                }
+                worldLandPath.closeSubpath()
             }
+
+            let baseSource = snap.provinceBaseFeatures.isEmpty ? (snap.level == .province ? snap.features : []) : snap.provinceBaseFeatures
+            for feat in baseSource where feat.mapRect.intersects(visibleRect) {
+                appendRings(ringsFor(feat), to: baseLandPath)
+            }
+        }
+
+        let unlitPath = CGMutablePath()
+        let litPath = CGMutablePath()
+        let hlPath = CGMutablePath()
+        let drawUnlit = snap.isEditing && (snap.level != .district || visibleMapWidth < 12_000_000)
+        var hasHighlight = false
+
+        for feat in snap.features where feat.mapRect.intersects(visibleRect) {
             let isLit = snap.litKeys.contains(feat.visitedKey) || snap.litKeys.contains(feat.name)
-            guard isLit else { continue }
-            addRings(useDetail ? feat.mapRings : feat.coarseMapRings, to: context)
-        }
-        context.drawPath(using: .fillStroke)
-
-        if let hl = highlightedFeature {
-            let rings = useDetail ? hl.mapRings : hl.coarseMapRings
-            context.setFillColor(snap.isDark ? darkHlTint : lightHlTint)
-            addRings(rings, to: context)
-            context.fillPath()
-
-            context.setStrokeColor(snap.isDark ? darkHlStroke : lightHlStroke)
-            context.setLineWidth(hlLineWidth)
-            addRings(rings, to: context)
-            context.strokePath()
-        }
-
-        context.restoreGState()
-    }
-
-    private func addRings(_ mapRings: [[MKMapPoint]], to context: CGContext) {
-        for ring in mapRings where ring.count >= 3 {
-            let first = point(for: ring[0])
-            context.move(to: first)
-            for i in 1..<ring.count {
-                context.addLine(to: point(for: ring[i]))
+            if feat.id == snap.highlightedID {
+                hasHighlight = true
+                appendRings(ringsFor(feat), to: hlPath)
             }
-            context.closePath()
+            if isLit {
+                appendRings(ringsFor(feat), to: litPath)
+            } else if drawUnlit && feat.id != snap.highlightedID {
+                appendRings(ringsFor(feat), to: unlitPath)
+            }
         }
+
+        // 4. 根据缩放与层级微调屏幕线宽（始终保持 1px+ Retina 锐利轮廓）
+        let baseLit = snap.level == .district ? ChinaMapLayoutConfig.districtBorderScreenPoints : ChinaMapLayoutConfig.litBorderScreenPoints
+        let litLineWidth: CGFloat = lodTier == 2 ? (baseLit + 0.25) : (lodTier == 1 ? (baseLit + 0.10) : baseLit)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        if isPurePurple {
+            worldLandLayer.fillColor = pureWorldFill
+            worldLandLayer.strokeColor = pureWorldStroke
+            worldLandLayer.lineWidth = lodTier == 2 ? 0.85 : 0.65
+            worldLandLayer.path = worldLandPath
+
+            baseLandLayer.fillColor = pureLandFill
+            baseLandLayer.strokeColor = pureLandStroke
+            baseLandLayer.lineWidth = lodTier == 2 ? 0.85 : 0.65
+            baseLandLayer.path = baseLandPath
+        } else {
+            worldLandLayer.path = nil
+            baseLandLayer.path = nil
+        }
+
+        unlitLayer.strokeColor = isPurePurple ? pureUnlitStroke : (snap.isDark ? darkUnlitStroke : lightUnlitStroke)
+        unlitLayer.lineWidth = lodTier == 2 ? 0.75 : 0.55
+        unlitLayer.path = drawUnlit ? unlitPath : nil
+
+        litLayer.fillColor = isPurePurple ? pureLitFill : (snap.isDark ? darkLitFill : lightLitFill)
+        litLayer.strokeColor = isPurePurple ? pureLitStroke : (snap.isDark ? darkLitStroke : lightLitStroke)
+        litLayer.lineWidth = isPurePurple ? (litLineWidth + 0.2) : litLineWidth
+        litLayer.path = litPath
+
+        // 当前选中区域仅绘制轮廓、不填充底色，便于与已点亮标记区域直观区分
+        highlightLayer.fillColor = nil
+        if hasHighlight {
+            highlightLayer.strokeColor = isPurePurple ? pureHlStroke : (snap.isDark ? darkHlStroke : lightHlStroke)
+            highlightLayer.lineWidth = ChinaMapLayoutConfig.highlightBorderScreenPoints
+            highlightLayer.path = hlPath
+        } else {
+            highlightLayer.path = nil
+        }
+
+        CATransaction.commit()
     }
 }
 
@@ -712,6 +1395,7 @@ private final class ChinaRegionsCanvasRenderer: MKOverlayRenderer {
 
 private final class SafeChinaMapView: MKMapView {
     var pendingInitialRegion: MKCoordinateRegion?
+    var onLayout: (() -> Void)?
     private var didApplyInitialLayoutRegion = false
 
     override func layoutSubviews() {
@@ -721,6 +1405,7 @@ private final class SafeChinaMapView: MKMapView {
             pendingInitialRegion = nil
             setRegion(reg, animated: false)
         }
+        onLayout?()
     }
 }
 
@@ -728,14 +1413,18 @@ private final class SafeChinaMapView: MKMapView {
 
 private struct ChinaRegionsMKMapView: UIViewRepresentable {
     let features: [ChinaGeoFeature]
+    let provinceBaseFeatures: [ChinaGeoFeature]
+    let worldBorderRings: [WorldBorderRing]
     let litKeys: Set<String>
     let highlightedFeatureID: String?
     let fitRegion: MKCoordinateRegion?
     let level: ChinaRegionLevel
+    let mapStyle: ChinaMapLayerStyle
     let isEditing: Bool
     let isDark: Bool
     let renderRevision: Int
     let interactive: Bool
+    let captureProxy: ChinaMapCaptureProxy
     let onTapFeature: (ChinaGeoFeature) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -745,6 +1434,7 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
         let config = MKStandardMapConfiguration(elevationStyle: .flat)
         config.pointOfInterestFilter = .excludingAll
         map.preferredConfiguration = config
+        map.overrideUserInterfaceStyle = (mapStyle == .standard) ? .unspecified : .dark
         map.showsCompass = false
         map.showsScale = false
         map.isRotateEnabled = false
@@ -752,12 +1442,23 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
         map.isScrollEnabled = interactive
         map.isZoomEnabled = interactive
         map.delegate = context.coordinator
+        captureProxy.mapView = map
+
+        let overlay = context.coordinator.vectorOverlay
+        overlay.frame = map.bounds
+        overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        map.addSubview(overlay)
+
+        let coordinator = context.coordinator
+        map.onLayout = { [weak map, weak coordinator] in
+            guard let map, let coordinator else { return }
+            coordinator.vectorOverlay.frame = map.bounds
+            coordinator.redrawVectorOverlay(on: map)
+        }
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         tap.cancelsTouchesInView = false
         map.addGestureRecognizer(tap)
-
-        map.addOverlay(context.coordinator.canvasOverlay, level: .aboveRoads)
 
         // 等第一次 layoutSubviews 获得真实非零尺寸后再设置 region，避免冷启动底部出现未渲染空白格
         if let initial = fitRegion {
@@ -777,6 +1478,11 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
 
     func updateUIView(_ map: SafeChinaMapView, context: Context) {
         context.coordinator.parent = self
+        captureProxy.mapView = map
+        let desiredUIStyle: UIUserInterfaceStyle = (mapStyle == .standard) ? .unspecified : .dark
+        if map.overrideUserInterfaceStyle != desiredUIStyle {
+            map.overrideUserInterfaceStyle = desiredUIStyle
+        }
 
         if !context.coordinator.hasFramedInitialRegion, let target = fitRegion {
             context.coordinator.hasFramedInitialRegion = true
@@ -789,41 +1495,54 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
 
         let snap = ChinaRenderSnapshot(
             features: features,
+            provinceBaseFeatures: provinceBaseFeatures,
+            worldBorderRings: worldBorderRings,
             litKeys: litKeys,
             highlightedID: highlightedFeatureID,
             level: level,
+            mapStyle: mapStyle,
             isEditing: isEditing,
             isDark: isDark
         )
         context.coordinator.latestSnapshot = snap
-        if context.coordinator.lastRevision != renderRevision || context.coordinator.lastIsDark != isDark {
+        if context.coordinator.lastRevision != renderRevision || context.coordinator.lastIsDark != isDark || context.coordinator.lastMapStyle != mapStyle {
             context.coordinator.lastRevision = renderRevision
             context.coordinator.lastIsDark = isDark
-            context.coordinator.canvasRenderer?.update(snap)
+            context.coordinator.lastMapStyle = mapStyle
+            context.coordinator.redrawVectorOverlay(on: map)
         }
+    }
+
+    static func dismantleUIView(_ map: SafeChinaMapView, coordinator: Coordinator) {
+        map.onLayout = nil
+        map.delegate = nil
+        coordinator.latestSnapshot = ChinaRenderSnapshot(features: [], provinceBaseFeatures: [], worldBorderRings: [], litKeys: [], highlightedID: nil, level: .city, mapStyle: .standard, isEditing: false, isDark: false)
+        coordinator.vectorOverlay.removeFromSuperview()
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
         var parent: ChinaRegionsMKMapView
-        let canvasOverlay = ChinaRegionsCanvasOverlay()
-        weak var canvasRenderer: ChinaRegionsCanvasRenderer?
-        var latestSnapshot = ChinaRenderSnapshot(features: [], litKeys: [], highlightedID: nil, level: .city, isEditing: false, isDark: false)
+        let vectorOverlay = ChinaVectorOverlayView()
+        var latestSnapshot = ChinaRenderSnapshot(features: [], provinceBaseFeatures: [], worldBorderRings: [], litKeys: [], highlightedID: nil, level: .city, mapStyle: .standard, isEditing: false, isDark: false)
         var lastRevision = -1
         var lastIsDark = false
+        var lastMapStyle: ChinaMapLayerStyle = .standard
         var hasFramedInitialRegion = false
 
         init(_ parent: ChinaRegionsMKMapView) {
             self.parent = parent
         }
 
-        func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
-            if overlay is ChinaRegionsCanvasOverlay {
-                let r = ChinaRegionsCanvasRenderer(overlay: overlay)
-                r.update(latestSnapshot)
-                canvasRenderer = r
-                return r
-            }
-            return MKOverlayRenderer(overlay: overlay)
+        func redrawVectorOverlay(on map: MKMapView) {
+            vectorOverlay.redraw(for: map, snapshot: latestSnapshot)
+        }
+
+        func mapViewDidChangeVisibleRegion(_ mapView: MKMapView) {
+            redrawVectorOverlay(on: mapView)
+        }
+
+        func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
+            redrawVectorOverlay(on: mapView)
         }
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
@@ -891,117 +1610,56 @@ struct ChinaGitHubSyncSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            // 1. 顶部标题栏：地区管理 + 折叠同步配置 + 关闭（使用 SF Symbols 符合苹果 HIG）
-            HStack(spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "mappin.and.ellipse")
-                        .font(.title3.weight(.semibold))
-                        .foregroundColor(.accentColor)
-                    Text("地区管理")
-                        .font(.title3.bold())
+        NavigationStack {
+            VStack(spacing: 0) {
+                // 1. 可折叠的 GitHub 同步与足迹匹配配置（默认收起，避免误触拉取和推送）
+                if showSyncConfig {
+                    collapsibleSyncPanel
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                        .padding(.bottom, 12)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                 }
 
-                Spacer()
-
-                Button {
-                    Haptics.selection()
-                    withAnimation(.easeInOut(duration: 0.22)) {
-                        showSyncConfig.toggle()
-                    }
-                } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "gearshape.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(showSyncConfig ? .white : .primary)
-                            .frame(width: 36, height: 36)
-                            .background(
-                                showSyncConfig ? Color.blue : Color(.tertiarySystemFill),
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            )
-                        if chinaStore.hasUnsyncedChanges && !showSyncConfig {
-                            Circle()
-                                .fill(Color.orange)
-                                .frame(width: 8, height: 8)
-                                .offset(x: 2, y: -2)
+                // 2. 四大下划线标签栏：区县 / 城市 / 省份 / 直辖市（当前标签附带计数角标）
+                HStack(spacing: 0) {
+                    ForEach(ChinaRegionsStore.ManageTab.allCases) { tab in
+                        let active = selectedTab == tab
+                        Button {
+                            guard selectedTab != tab else { return }
+                            Haptics.selection()
+                            selectedTab = tab
+                            searchText = ""
+                            newItemText = ""
+                        } label: {
+                            VStack(spacing: 8) {
+                                HStack(spacing: 4) {
+                                    Text(tab.title)
+                                        .font(.subheadline.weight(active ? .semibold : .regular))
+                                        .foregroundColor(active ? .primary : .secondary)
+                                    if active {
+                                        Text("\(filteredItems.count)")
+                                            .font(.caption2.weight(.bold).monospacedDigit())
+                                            .foregroundColor(.blue)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1.5)
+                                            .background(Color.blue.opacity(0.12), in: Capsule())
+                                    }
+                                }
+                                Rectangle()
+                                    .fill(active ? Color.blue : Color.clear)
+                                    .frame(height: 2.5)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                     }
                 }
-                .buttonStyle(.plain)
-
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.primary)
-                        .frame(width: 36, height: 36)
-                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.top, 6)
+                .overlay(alignment: .bottom) {
+                    Divider()
                 }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 16)
-            .padding(.bottom, 12)
-
-            // 2. 可折叠的 GitHub 同步与足迹匹配配置（默认收起，避免误触拉取和推送）
-            if showSyncConfig {
-                collapsibleSyncPanel
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 12)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-
-            // 3. 四大下划线标签栏：区县 / 城市 / 省份 / 直辖市
-            HStack(spacing: 0) {
-                ForEach(ChinaRegionsStore.ManageTab.allCases) { tab in
-                    let active = selectedTab == tab
-                    Button {
-                        guard selectedTab != tab else { return }
-                        Haptics.selection()
-                        selectedTab = tab
-                        searchText = ""
-                        newItemText = ""
-                    } label: {
-                        VStack(spacing: 8) {
-                            Text(tab.title)
-                                .font(.subheadline.weight(active ? .semibold : .regular))
-                                .foregroundColor(active ? .primary : .secondary)
-                            Rectangle()
-                                .fill(active ? Color.blue : Color.clear)
-                                .frame(height: 2.5)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .overlay(alignment: .bottom) {
-                Divider()
-            }
-
-            // 4. 搜索栏 + 当前数量角标
-            HStack(spacing: 10) {
-                TextField("搜索...", text: $searchText)
-                    .font(.subheadline)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(Color.primary.opacity(0.08), lineWidth: 0.8)
-                    )
-
-                Text("\(filteredItems.count)")
-                    .font(.subheadline.weight(.semibold).monospacedDigit())
-                    .foregroundColor(.blue)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(Color.blue.opacity(0.12), in: Capsule())
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
 
             // 5. 已点亮地区卡片列表（右侧红色 × 快速删除）
             ScrollView {
@@ -1042,6 +1700,7 @@ struct ChinaGitHubSyncSheet: View {
                     }
                 }
                 .padding(.horizontal, 16)
+                .padding(.top, 10)
                 .padding(.bottom, 12)
             }
 
@@ -1129,6 +1788,38 @@ struct ChinaGitHubSyncSheet: View {
             .background(Color(.systemGroupedBackground))
         }
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .navigationTitle("地区管理")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索\(selectedTab.title)…")
+        .toolbar {
+            ToolbarItem(placement: .navigationBarLeading) {
+                Button {
+                    Haptics.selection()
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        showSyncConfig.toggle()
+                    }
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: showSyncConfig ? "gearshape.fill" : "gearshape")
+                            .foregroundColor(showSyncConfig ? .blue : .primary)
+                        if chinaStore.hasUnsyncedChanges && !showSyncConfig {
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 7, height: 7)
+                                .offset(x: 2, y: -2)
+                        }
+                    }
+                }
+                .accessibilityLabel("GitHub 同步与足迹匹配设置")
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("完成") {
+                    Haptics.selection()
+                    dismiss()
+                }
+                .fontWeight(.semibold)
+            }
+        }
         .task(id: selectedTab) {
             let tab = selectedTab
             let loaded = await Task.detached(priority: .utility) { () -> [ChinaGeoFeature] in
@@ -1139,6 +1830,7 @@ struct ChinaGitHubSyncSheet: View {
                 }
             }.value
             candidatePool = loaded
+        }
         }
     }
 

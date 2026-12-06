@@ -70,6 +70,7 @@ final class CalendarExportService: ObservableObject {
         static let titleFormat = "wt16.calendar.titleFormat"
         static let includeDetails = "wt16.calendar.includeDetailsInNotes"
         static let includeUnlabeled = "wt16.calendar.includeUnlabeledStays"
+        static let includePhotoShortStays = "wt16.calendar.includePhotoShortStays"
         static let excluded = "wt16.calendar.excludedCategories"
         static let showAction = "wt16.calendar.showActionInStayDetail"
         static let exportedIDs = "wt16.calendar.exportedStayIDs"
@@ -133,6 +134,15 @@ final class CalendarExportService: ObservableObject {
         set {
             objectWillChange.send()
             defaults.set(newValue, forKey: Keys.includeUnlabeled)
+        }
+    }
+
+    /// 是否导出相册补录的短拍照点（时长 < 3 分钟），默认关闭避免路上拍照刷屏日历
+    var includePhotoShortStays: Bool {
+        get { defaults.object(forKey: Keys.includePhotoShortStays) as? Bool ?? false }
+        set {
+            objectWillChange.send()
+            defaults.set(newValue, forKey: Keys.includePhotoShortStays)
         }
     }
 
@@ -283,12 +293,16 @@ final class CalendarExportService: ObservableObject {
         let alreadyExported = exportedStayIDs
         let excluded = excludedCategories
         let requireLabel = !includeUnlabeledStays
+        let allowPhotoShort = includePhotoShortStays
 
         let filtered = allStays.filter { stay in
             // 未离开的进行中停留不导出
             guard let departure = stay.departure else { return false }
+            let duration = departure.timeIntervalSince(stay.arrival)
             // 时长不足 1 分钟视为异常记录
-            guard departure.timeIntervalSince(stay.arrival) >= 60 else { return false }
+            guard duration >= 60 else { return false }
+            // 默认跳过相册补录的短拍照点（< 3 分钟）
+            if !allowPhotoShort && stay.isFromPhotos && duration < 180 { return false }
 
             if requireLabel {
                 let hasExplicitCategory = stay.categoryRaw != nil || stay.isLandmark

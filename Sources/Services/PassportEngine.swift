@@ -106,16 +106,23 @@ enum StampPaperPattern {
 enum StampInk: Int, CaseIterable, Sendable {
     case navy, crimson, forest, plum, teal, umber, slate, cinnabar
 
+    private static func dynamicInk(light: (CGFloat, CGFloat, CGFloat), dark: (CGFloat, CGFloat, CGFloat)) -> Color {
+        Color(UIColor { traits in
+            let c = traits.userInterfaceStyle == .dark ? dark : light
+            return UIColor(red: c.0, green: c.1, blue: c.2, alpha: 1)
+        })
+    }
+
     var color: Color {
         switch self {
-        case .navy: return Color(red: 0.16, green: 0.30, blue: 0.62)
-        case .crimson: return Color(red: 0.70, green: 0.17, blue: 0.20)
-        case .forest: return Color(red: 0.20, green: 0.45, blue: 0.29)
-        case .plum: return Color(red: 0.42, green: 0.27, blue: 0.58)
-        case .teal: return Color(red: 0.08, green: 0.43, blue: 0.50)
-        case .umber: return Color(red: 0.58, green: 0.32, blue: 0.16)
-        case .slate: return Color(red: 0.22, green: 0.25, blue: 0.30)
-        case .cinnabar: return Color(red: 0.78, green: 0.20, blue: 0.14)
+        case .navy: return Self.dynamicInk(light: (0.16, 0.30, 0.62), dark: (0.46, 0.66, 0.96))
+        case .crimson: return Self.dynamicInk(light: (0.70, 0.17, 0.20), dark: (0.94, 0.44, 0.46))
+        case .forest: return Self.dynamicInk(light: (0.20, 0.45, 0.29), dark: (0.44, 0.78, 0.56))
+        case .plum: return Self.dynamicInk(light: (0.42, 0.27, 0.58), dark: (0.74, 0.56, 0.92))
+        case .teal: return Self.dynamicInk(light: (0.08, 0.43, 0.50), dark: (0.34, 0.78, 0.86))
+        case .umber: return Self.dynamicInk(light: (0.58, 0.32, 0.16), dark: (0.86, 0.58, 0.38))
+        case .slate: return Self.dynamicInk(light: (0.22, 0.25, 0.30), dark: (0.68, 0.73, 0.80))
+        case .cinnabar: return Self.dynamicInk(light: (0.78, 0.20, 0.14), dark: (0.95, 0.42, 0.36))
         }
     }
 
@@ -430,6 +437,20 @@ enum CountryBorders {
     static func rings(for code: String) -> [[CLLocationCoordinate2D]] {
         ensureLoaded()
         return loaded?[code] ?? []
+    }
+
+    /// 返回除指定国家代码外的全部世界国家/地区轮廓（用于省市县暗紫纯色底图绘制周边国家）
+    static func allWorldRings(excluding excluded: Set<String> = []) -> [[CLLocationCoordinate2D]] {
+        ensureLoaded()
+        lock.lock()
+        let dict = loaded ?? [:]
+        lock.unlock()
+        var result: [[CLLocationCoordinate2D]] = []
+        result.reserveCapacity(512)
+        for (code, rings) in dict where !excluded.contains(code) {
+            result.append(contentsOf: rings)
+        }
+        return result
     }
 
     private static func ensureLoaded() {

@@ -9,37 +9,52 @@ enum Haptics {
         UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
     }
 
+    private static func notifyDebugActionHandled() {
+        #if DEBUG
+        Task { @MainActor in
+            DebugPerfMonitor.shared.markActionHandled()
+        }
+        #endif
+    }
+
     static func selection() {
+        notifyDebugActionHandled()
         guard isEnabled else { return }
         UISelectionFeedbackGenerator().selectionChanged()
     }
 
     static func light() {
+        notifyDebugActionHandled()
         guard isEnabled else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
     static func medium() {
+        notifyDebugActionHandled()
         guard isEnabled else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }
 
     static func heavy() {
+        notifyDebugActionHandled()
         guard isEnabled else { return }
         UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
     }
 
     static func soft(_ intensity: CGFloat = 0.5) {
+        notifyDebugActionHandled()
         guard isEnabled else { return }
         UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: intensity)
     }
 
     static func success() {
+        notifyDebugActionHandled()
         guard isEnabled else { return }
         UINotificationFeedbackGenerator().notificationOccurred(.success)
     }
 
     static func warning() {
+        notifyDebugActionHandled()
         guard isEnabled else { return }
         UINotificationFeedbackGenerator().notificationOccurred(.warning)
     }
@@ -161,18 +176,23 @@ struct PlaceIcon: View {
     var size: CGFloat = 36
     @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
 
+    private var effectiveRawValue: String? {
+        if let categoryRaw, !categoryRaw.isEmpty { return categoryRaw }
+        return category.defaultRawValue
+    }
+
     private var resolvedSymbol: String {
         if isLandmark { return "star.fill" }
-        if let categoryRaw, !categoryRaw.isEmpty {
-            return PlaceCategory.displaySymbol(forRawValue: categoryRaw)
+        if let raw = effectiveRawValue {
+            return PlaceCategory.displaySymbol(forRawValue: raw)
         }
         return category.symbol
     }
 
     private var resolvedTint: Color {
         if isLandmark { return PlaceCategory.displayTint(forRawValue: "sight") }
-        if let categoryRaw, !categoryRaw.isEmpty {
-            return PlaceCategory.displayTint(forRawValue: categoryRaw)
+        if let raw = effectiveRawValue {
+            return PlaceCategory.displayTint(forRawValue: raw)
         }
         return category.tint
     }
@@ -186,24 +206,81 @@ struct PlaceIcon: View {
     }
 }
 
-struct PulsingDot: View {
+/// 纯 CoreAnimation 驱动的呼吸圆点（零 SwiftUI 动画事务、零主线程帧重绘、不泄漏到 iOS 16 NavigationStack 导航栏）
+struct PulsingDot: UIViewRepresentable {
     var color: Color = .green
-    @State private var animate = false
 
-    var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: 8, height: 8)
-            .background(
-                Circle()
-                    .fill(color.opacity(0.4))
-                    .scaleEffect(animate ? 2.6 : 1)
-                    .opacity(animate ? 0 : 1)
-                    .animation(.easeOut(duration: 1.4).repeatForever(autoreverses: false), value: animate)
-            )
-            .onAppear {
-                animate = true
+    func makeUIView(context: Context) -> PulseView {
+        let v = PulseView()
+        v.applyColor(UIColor(color))
+        return v
+    }
+
+    func updateUIView(_ uiView: PulseView, context: Context) {
+        uiView.applyColor(UIColor(color))
+    }
+
+    final class PulseView: UIView {
+        private let coreLayer = CALayer()
+        private let ringLayer = CALayer()
+        private var currentColor: UIColor = .systemGreen
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            isUserInteractionEnabled = false
+            clipsToBounds = false
+            layer.addSublayer(ringLayer)
+            layer.addSublayer(coreLayer)
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override var intrinsicContentSize: CGSize { CGSize(width: 8, height: 8) }
+
+        func applyColor(_ uiColor: UIColor) {
+            currentColor = uiColor
+            coreLayer.backgroundColor = uiColor.cgColor
+            ringLayer.backgroundColor = uiColor.withAlphaComponent(0.42).cgColor
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let rect = CGRect(x: (bounds.width - 8) / 2, y: (bounds.height - 8) / 2, width: 8, height: 8)
+            coreLayer.frame = rect
+            coreLayer.cornerRadius = 4
+            ringLayer.frame = rect
+            ringLayer.cornerRadius = 4
+            startPulseIfNeeded()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                startPulseIfNeeded()
+            } else {
+                ringLayer.removeAnimation(forKey: "wt16.pulse")
             }
+        }
+
+        private func startPulseIfNeeded() {
+            guard window != nil, ringLayer.animation(forKey: "wt16.pulse") == nil else { return }
+            let scale = CABasicAnimation(keyPath: "transform.scale")
+            scale.fromValue = 1.0
+            scale.toValue = 2.6
+
+            let opacity = CABasicAnimation(keyPath: "opacity")
+            opacity.fromValue = 1.0
+            opacity.toValue = 0.0
+
+            let group = CAAnimationGroup()
+            group.animations = [scale, opacity]
+            group.duration = 1.4
+            group.repeatCount = .infinity
+            group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            group.isRemovedOnCompletion = false
+            ringLayer.add(group, forKey: "wt16.pulse")
+        }
     }
 }
 

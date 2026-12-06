@@ -6,9 +6,16 @@ private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.sel
 
 @MainActor
 final class DataStore: ObservableObject {
-    @Published private(set) var chunks: [TrackChunk] = []
-    @Published private(set) var stays: [Stay] = []
+    @Published private(set) var chunks: [TrackChunk] = [] {
+        didSet { cachedDayChunks.removeAll(keepingCapacity: true) }
+    }
+    @Published private(set) var stays: [Stay] = [] {
+        didSet { cachedDayStays.removeAll(keepingCapacity: true) }
+    }
     @Published private(set) var trips: [Trip] = []
+
+    private var cachedDayChunks: [Date: [TrackChunk]] = [:]
+    private var cachedDayStays: [Date: [Stay]] = [:]
     @Published private(set) var privacyZones: [PrivacyZone] = []
     @Published private(set) var placeRules: [PlaceRule] = []
 
@@ -30,6 +37,7 @@ final class DataStore: ObservableObject {
 
     private func openDatabase() {
         if sqlite3_open(dbURL.path, &db) == SQLITE_OK {
+            execute("PRAGMA busy_timeout=5000;")
             execute("PRAGMA journal_mode=WAL;")
             execute("PRAGMA synchronous=NORMAL;")
         }
@@ -77,10 +85,14 @@ final class DataStore: ObservableObject {
             note TEXT,
             source_raw TEXT,
             time_zone_id TEXT,
-            mood_raw TEXT
+            mood_raw TEXT,
+            district TEXT,
+            is_user_labeled INTEGER NOT NULL DEFAULT 0
         );
         """)
         execute("ALTER TABLE stays ADD COLUMN mood_raw TEXT;")
+        execute("ALTER TABLE stays ADD COLUMN district TEXT;")
+        execute("ALTER TABLE stays ADD COLUMN is_user_labeled INTEGER NOT NULL DEFAULT 0;")
         execute("CREATE INDEX IF NOT EXISTS idx_stays_arrival ON stays(arrival);")
 
         execute("""
@@ -134,11 +146,213 @@ final class DataStore: ObservableObject {
 
     func reloadAll() {
         self.chunks = fetchAllChunksFromDB()
+        sanitizeCorruptedChunks()
         self.stays = fetchAllStaysFromDB()
+        sanitizeOverlappingStays()
         self.trips = fetchAllTripsFromDB()
         self.privacyZones = fetchAllPrivacyZonesFromDB()
         self.placeRules = fetchAllPlaceRulesFromDB()
         deduplicatePlaceRules()
+        backfillMissingCategoriesFromActivePlaceRules()
+    }
+
+    /// 将「活跃地点规则」已配置的地点类型（如家/公司/学校）自动补全到其半径内仍为「无类型」的历史停留记录，
+    /// 不覆盖任何已有分类的记录，也不覆盖已有手动改名。
+    private func backfillMissingCategoriesFromActivePlaceRules() {
+        let activeRulesWithCategory = placeRules.filter {
+            $0.isActive && ($0.categoryRaw?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        }
+        guard !activeRulesWithCategory.isEmpty, !stays.isEmpty else { return }
+
+        var updates: [Stay] = []
+        for stay in stays where stay.categoryRaw == nil && !stay.isLandmark {
+            var matchedRule: PlaceRule?
+            var bestDist = CLLocationDistance.greatestFiniteMagnitude
+            for rule in activeRulesWithCategory {
+                let latDeg = rule.radius / 111_000.0
+                let lonDeg = latDeg / max(0.2, cos(rule.latitude * .pi / 180.0))
+                if abs(stay.latitude - rule.latitude) > latDeg || abs(stay.longitude - rule.longitude) > lonDeg {
+                    continue
+                }
+                let d = rule.location.distance(from: stay.location)
+                if d <= rule.radius && d < bestDist {
+                    bestDist = d
+                    matchedRule = rule
+                }
+            }
+            guard let rule = matchedRule, let catRaw = rule.categoryRaw?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty else {
+                continue
+            }
+            var copy = stay
+            copy.categoryRaw = catRaw
+            copy.isLandmark = (catRaw == "sight" || catRaw == "MKPOICategoryLandmark")
+            if copy.customName == nil {
+                copy.customName = rule.name
+            }
+            updates.append(copy)
+        }
+        if !updates.isEmpty {
+            updateStaysBatch(updates)
+        }
+    }
+
+    /// 清理历史遗留的时间倒挂异常轨迹切片（endDate < startDate，导致用时显示 1 分钟、均速 0.0 km/h 且拆出多条碎片）
+    private func sanitizeCorruptedChunks() {
+        let badIDs = chunks.compactMap { chunk -> UUID? in
+            if chunk.endDate < chunk.startDate { return chunk.id }
+            return nil
+        }
+        guard !badIDs.isEmpty else { return }
+        for id in badIDs {
+            deleteChunk(id: id)
+        }
+    }
+
+    /// 自动清理与截断时间区间重叠的停留记录（如 16:40-16:44 嵌套在 16:12-20:10 内），保证同一时刻只位于一个地点
+    func sanitizeOverlappingStays(around targetDate: Date? = nil) {
+        guard stays.count > 1 else { return }
+        let candidateStays: [Stay]
+        if let targetDate {
+            let minDate = targetDate.addingTimeInterval(-2 * 86_400)
+            let maxDate = targetDate.addingTimeInterval(2 * 86_400)
+            candidateStays = stays.filter { ($0.departure ?? $0.arrival) >= minDate && $0.arrival <= maxDate }
+        } else {
+            candidateStays = stays
+        }
+        guard candidateStays.count > 1 else { return }
+        let ordered = candidateStays.sorted {
+            if $0.arrival != $1.arrival { return $0.arrival < $1.arrival }
+            return $0.duration > $1.duration
+        }
+        var kept: [Stay] = []
+        kept.reserveCapacity(ordered.count)
+        var toDelete = Set<UUID>()
+        var toUpdate: [UUID: Stay] = [:]
+
+        /// 删除重叠停留前，把被删记录上的用户手写备注、心情、自定义名称与类型无损吸纳到保留记录上
+        func absorbUserMetadata(from loser: Stay, into winner: inout Stay) -> Bool {
+            var mutated = false
+            if let loserNote = loser.note?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                let existing = winner.note?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                if existing == nil {
+                    winner.note = loserNote
+                    mutated = true
+                } else if let existing, !existing.contains(loserNote) {
+                    winner.note = existing + "\n" + loserNote
+                    mutated = true
+                }
+            }
+            if winner.moodRaw == nil, let mood = loser.moodRaw {
+                winner.moodRaw = mood
+                mutated = true
+            }
+            if winner.customName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty == nil,
+               let name = loser.customName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                winner.customName = name
+                winner.isUserLabeled = true
+                mutated = true
+            }
+            if winner.categoryRaw == nil, let cat = loser.categoryRaw {
+                winner.categoryRaw = cat
+                winner.isLandmark = winner.isLandmark || loser.isLandmark
+                if loser.isUserLabeled { winner.isUserLabeled = true }
+                mutated = true
+            }
+            return mutated
+        }
+
+        for var cur in ordered {
+            if let dep = cur.departure, dep < cur.arrival {
+                cur.departure = cur.arrival.addingTimeInterval(60)
+                toUpdate[cur.id] = cur
+            }
+            guard var prev = kept.last else {
+                kept.append(cur)
+                continue
+            }
+            let prevEnd = prev.departure ?? Date.distantFuture
+            let curEnd = cur.departure ?? Date.distantFuture
+
+            if cur.arrival < prevEnd {
+                // 情况 1：cur 完全被 prev 包裹（例如长停留中间插进一条几分钟的漂移/照片停留）
+                if curEnd <= prevEnd {
+                    if cur.isFromPhotos && !prev.isFromPhotos {
+                        if absorbUserMetadata(from: cur, into: &prev) {
+                            kept[kept.count - 1] = prev
+                            toUpdate[prev.id] = prev
+                        }
+                        toDelete.insert(cur.id)
+                        continue
+                    } else if prev.isFromPhotos && !cur.isFromPhotos && prev.departure != nil {
+                        if cur.arrival.timeIntervalSince(prev.arrival) >= 60 {
+                            prev.departure = cur.arrival
+                            kept[kept.count - 1] = prev
+                            toUpdate[prev.id] = prev
+                            kept.append(cur)
+                        } else if prevEnd.timeIntervalSince(curEnd) >= 120 {
+                            // 相册长停留与真实短停留起点相同但结束更晚：只把相册停留起点后移到短停留结束处，绝不整条删除长停留
+                            prev.arrival = curEnd
+                            toUpdate[prev.id] = prev
+                            kept[kept.count - 1] = cur
+                            kept.append(prev)
+                        } else {
+                            if absorbUserMetadata(from: prev, into: &cur) {
+                                toUpdate[cur.id] = cur
+                            }
+                            toDelete.insert(prev.id)
+                            kept.removeLast()
+                            kept.append(cur)
+                        }
+                        continue
+                    } else {
+                        // 均来自同源时丢弃被完全包含的短停留，但完整保留其备注/心情/自定义名称
+                        if absorbUserMetadata(from: cur, into: &prev) {
+                            kept[kept.count - 1] = prev
+                            toUpdate[prev.id] = prev
+                        }
+                        toDelete.insert(cur.id)
+                        continue
+                    }
+                } else {
+                    // 情况 2：部分重叠，截断前一条停留的离开时间到后一条到达时间
+                    if cur.arrival.timeIntervalSince(prev.arrival) >= 60 {
+                        prev.departure = cur.arrival
+                        kept[kept.count - 1] = prev
+                        toUpdate[prev.id] = prev
+                        kept.append(cur)
+                    } else if cur.isFromPhotos && !prev.isFromPhotos {
+                        // 绝不用相册停留覆盖几乎同时开始的真实定位停留：若相册停留尾部超出 >=2 分钟则后移其起点，否则丢弃相册停留
+                        if curEnd.timeIntervalSince(prevEnd) >= 120 && prev.departure != nil {
+                            cur.arrival = prevEnd
+                            toUpdate[cur.id] = cur
+                            kept.append(cur)
+                        } else {
+                            if absorbUserMetadata(from: cur, into: &prev) {
+                                kept[kept.count - 1] = prev
+                                toUpdate[prev.id] = prev
+                            }
+                            toDelete.insert(cur.id)
+                        }
+                    } else {
+                        // 两条几乎同时开始，保留持续更久的那条并吸纳被删记录的用户元数据
+                        if absorbUserMetadata(from: prev, into: &cur) {
+                            toUpdate[cur.id] = cur
+                        }
+                        toDelete.insert(prev.id)
+                        kept[kept.count - 1] = cur
+                    }
+                }
+            } else {
+                kept.append(cur)
+            }
+        }
+
+        if !toUpdate.isEmpty {
+            updateStaysBatch(Array(toUpdate.values))
+        }
+        if !toDelete.isEmpty {
+            deleteStays(ids: toDelete)
+        }
     }
 
     // MARK: - Backup & Restore (Full Single-File SQLite Snapshot)
@@ -311,14 +525,20 @@ final class DataStore: ObservableObject {
 
         if let data = readBackupStateBlob(key: "visas", from: targetDB),
            let visas = try? decoder.decode([VisaRecord].self, from: data) {
-            if !merge || VisaStore.shared.visas.isEmpty {
+            if merge {
+                VisaStore.shared.mergeFromBackup(visas)
+            } else {
                 VisaStore.shared.replaceAll(visas)
             }
             if !visas.isEmpty { summary.append("\(visas.count) 张签证/护照") }
         }
         if let data = readBackupStateBlob(key: "border_overrides", from: targetDB),
            let overrides = try? decoder.decode(BorderStampOverridePayload.self, from: data) {
-            BorderStampOverrides.save(overrides)
+            if merge {
+                BorderStampOverrides.merge(overrides)
+            } else {
+                BorderStampOverrides.save(overrides)
+            }
             BorderStampOverrideStore.shared.bump()
             let count = overrides.hiddenAutoIDs.count + overrides.editedAuto.count + overrides.manualStamps.count
             if count > 0 { summary.append("\(count) 条护照印章调整") }
@@ -347,12 +567,16 @@ final class DataStore: ObservableObject {
         }
         if let data = readBackupStateBlob(key: "must_see", from: targetDB),
            let mustSee = try? decoder.decode(MustSeeUserStore.BackupSnapshot.self, from: data) {
-            MustSeeUserStore.shared.restoreFromBackup(mustSee)
+            MustSeeUserStore.shared.restoreFromBackup(mustSee, merge: merge)
             summary.append("此生必去记录")
         }
         if let data = readBackupStateBlob(key: "blind_box", from: targetDB),
            let passes = try? decoder.decode([BoardingPass].self, from: data) {
-            BlindBoxStore.shared.replaceAll(passes)
+            if merge {
+                BlindBoxStore.shared.mergeFromBackup(passes)
+            } else {
+                BlindBoxStore.shared.replaceAll(passes)
+            }
         }
         var restoredCategoryPrefs = false
         if let data = readBackupStateBlob(key: "place_category_prefs", from: targetDB),
@@ -588,12 +812,14 @@ final class DataStore: ObservableObject {
         if !addedChunks.isEmpty { insertChunksBatch(addedChunks) }
 
         // 2. Read & merge stays (auto-close stale open stays from backup when newer local records exist)
-        // Ensure older backups lacking mood_raw column can be queried safely on the temp copy
+        // Ensure older backups lacking mood_raw / district columns can be queried safely on the temp copy
         sqlite3_exec(srcDB, "ALTER TABLE stays ADD COLUMN mood_raw TEXT;", nil, nil, nil)
+        sqlite3_exec(srcDB, "ALTER TABLE stays ADD COLUMN district TEXT;", nil, nil, nil)
+        sqlite3_exec(srcDB, "ALTER TABLE stays ADD COLUMN is_user_labeled INTEGER NOT NULL DEFAULT 0;", nil, nil, nil)
         var addedStays: [Stay] = []
         var backupOpenIDs = Set<UUID>()
         stmt = nil
-        let staySQL = "SELECT id, arrival, departure, latitude, longitude, sample_count, place_name, category_raw, street, city, region, country, country_code, is_landmark, tag_state_raw, custom_name, note, source_raw, time_zone_id, mood_raw FROM stays;"
+        let staySQL = "SELECT id, arrival, departure, latitude, longitude, sample_count, place_name, category_raw, street, city, region, country, country_code, is_landmark, tag_state_raw, custom_name, note, source_raw, time_zone_id, mood_raw, district, is_user_labeled FROM stays;"
         if sqlite3_prepare_v2(srcDB, staySQL, -1, &stmt, nil) == SQLITE_OK {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let idStr = columnText(stmt, 0), let id = UUID(uuidString: idStr), !existingStayIDs.contains(id) else { continue }
@@ -630,6 +856,8 @@ final class DataStore: ObservableObject {
                 stay.sourceRaw = columnText(stmt, 17)
                 stay.timeZoneID = columnText(stmt, 18)
                 stay.moodRaw = columnText(stmt, 19)
+                stay.district = columnText(stmt, 20)
+                stay.isUserLabeled = sqlite3_column_int(stmt, 21) != 0
                 addedStays.append(stay)
             }
         }
@@ -744,10 +972,488 @@ final class DataStore: ObservableObject {
         if let continuedStayID { staleIDs.remove(continuedStayID) }
         closeStaleRestoredOpenStays(exportedAt: backupExportedAt, stayIDs: staleIDs)
 
+        sanitizeOverlappingStays()
+        Task { await StintPhotoFetcher.shared.invalidateCaches() }
+
         // 7. 同步恢复/合并辅助状态（省市县、签证、出入境章、此生必去、个人资料等）
         let extras = restoreAuxiliaryStateFromDB(from: srcDB, merge: true)
         let extraText = extras.isEmpty ? "" : "，并恢复了 \(extras.joined(separator: "、"))"
         return (true, "合并恢复完成：保留了本机已有记录，新增 \(addedChunks.count) 段轨迹、\(addedStays.count) 个地点、\(addedTripsCount) 段旅程\(extraText)。")
+    }
+
+    // MARK: - Async Progress-Reporting Backup Restore & Merge
+
+    private struct ParsedBackupPayload: Sendable {
+        var chunks: [TrackChunk]
+        var stays: [Stay]
+        var backupOpenIDs: Set<UUID>
+        var trips: [Trip]
+        var privacyZones: [PrivacyZone]
+        var placeRules: [PlaceRule]
+        var exportedAt: Date?
+        var auxBlobs: [String: Data]
+        var errorMessage: String?
+    }
+
+    /// 异步覆盖恢复备份（带可视化进度回调，避免主线程无响应）
+    func restoreBackupAsync(
+        from sourceURL: URL,
+        onProgress: @escaping @MainActor (Double, String) -> Void
+    ) async -> (success: Bool, errorMessage: String?) {
+        onProgress(0.10, "正在校验备份数据库…")
+        await Task.yield()
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        onProgress(0.40, "正在替换并重载本地数据…")
+        await Task.yield()
+
+        let result = restoreBackup(from: sourceURL)
+        if result.success {
+            onProgress(1.0, "覆盖恢复完成")
+        }
+        return result
+    }
+
+    /// 异步合并恢复备份：后台线程读取解析源 SQLite，主线程分批写入并实时更新进度条
+    func mergeBackupAsync(
+        from sourceURL: URL,
+        onProgress: @escaping @MainActor (Double, String) -> Void
+    ) async -> (success: Bool, summary: String) {
+        onProgress(0.05, "正在读取备份文件…")
+        await Task.yield()
+
+        let accessed = sourceURL.startAccessingSecurityScopedResource()
+        let fm = FileManager.default
+        let tempURL = fm.temporaryDirectory.appendingPathComponent("waytrace16-merge-\(UUID().uuidString).sqlite")
+        do {
+            try? fm.removeItem(at: tempURL)
+            try fm.copyItem(at: sourceURL, to: tempURL)
+        } catch {
+            if accessed { sourceURL.stopAccessingSecurityScopedResource() }
+            return (false, "无法读取所选备份文件：\(error.localizedDescription)")
+        }
+        let fallbackModified = (try? sourceURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        if accessed { sourceURL.stopAccessingSecurityScopedResource() }
+
+        defer {
+            try? fm.removeItem(at: tempURL)
+            try? fm.removeItem(atPath: tempURL.path + "-wal")
+            try? fm.removeItem(atPath: tempURL.path + "-shm")
+        }
+
+        let existingChunkIDs = Set(chunks.map(\.id))
+        let existingStayIDs = Set(stays.map(\.id))
+        let existingTripIDs = Set(trips.map(\.id))
+        let existingZoneIDs = Set(privacyZones.map(\.id))
+        let existingRuleIDs = Set(placeRules.map(\.id))
+        let localEventStarts: [Date] = stays.map(\.arrival) + chunks.map(\.startDate)
+        let hasLocalOpenStay = stays.contains(where: { $0.departure == nil })
+
+        // 1. 后台线程读取源 SQLite
+        let payload: ParsedBackupPayload = await Task.detached(priority: .userInitiated) {
+            Self.readBackupPayloadForMerge(
+                tempURL: tempURL,
+                fallbackModified: fallbackModified,
+                existingChunkIDs: existingChunkIDs,
+                existingStayIDs: existingStayIDs,
+                existingTripIDs: existingTripIDs,
+                existingZoneIDs: existingZoneIDs,
+                existingRuleIDs: existingRuleIDs,
+                localEventStarts: localEventStarts,
+                hasLocalOpenStay: hasLocalOpenStay
+            ) { prog, msg in
+                Task { @MainActor in onProgress(prog, msg) }
+            }
+        }.value
+
+        if let err = payload.errorMessage {
+            return (false, err)
+        }
+
+        // 2. 分批写入轨迹切片
+        if !payload.chunks.isEmpty {
+            let totalChunks = payload.chunks.count
+            let batchSize = 200
+            var offset = 0
+            while offset < totalChunks {
+                let end = min(offset + batchSize, totalChunks)
+                insertChunksBatch(Array(payload.chunks[offset..<end]))
+                offset = end
+                let frac = 0.45 + 0.15 * (Double(offset) / Double(totalChunks))
+                onProgress(frac, "正在合并轨迹切片（\(offset)/\(totalChunks)）…")
+                await Task.yield()
+            }
+        }
+
+        // 3. 分批写入停留记录
+        if !payload.stays.isEmpty {
+            let totalStays = payload.stays.count
+            let batchSize = 400
+            var offset = 0
+            while offset < totalStays {
+                let end = min(offset + batchSize, totalStays)
+                insertStaysBatch(Array(payload.stays[offset..<end]))
+                offset = end
+                let frac = 0.60 + 0.25 * (Double(offset) / Double(totalStays))
+                onProgress(frac, "正在写入停留记录（\(offset)/\(totalStays)）…")
+                await Task.yield()
+            }
+        }
+
+        // 4. 合并旅程、隐私区域、地点规则
+        onProgress(0.88, "正在合并旅程与地点规则…")
+        await Task.yield()
+        for trip in payload.trips { upsertTrip(trip) }
+        for zone in payload.privacyZones { upsertPrivacyZone(zone) }
+        for rule in payload.placeRules { upsertPlaceRule(rule) }
+
+        // 5. 补全本机未命名停留与接续正在进行的停留
+        onProgress(0.92, "正在校验地点规则与状态…")
+        await Task.yield()
+        var retaggedLocal: [Stay] = []
+        for stay in stays where existingStayIDs.contains(stay.id) && stay.customName == nil {
+            var copy = stay
+            applyKnownName(to: &copy)
+            if copy.customName != nil || copy.categoryRaw != stay.categoryRaw {
+                retaggedLocal.append(copy)
+            }
+        }
+        if !retaggedLocal.isEmpty {
+            updateStaysBatch(retaggedLocal)
+        }
+
+        var continuedStayID: UUID?
+        if let localOpen = stays.first(where: { $0.departure == nil && existingStayIDs.contains($0.id) }),
+           var backupOpen = stays.first(where: { payload.backupOpenIDs.contains($0.id) }) {
+            let sameRule: Bool = {
+                if let r1 = placeRule(for: localOpen), let r2 = placeRule(for: backupOpen) {
+                    return r1.id == r2.id
+                }
+                return false
+            }()
+            let sameName = !localOpen.displayName.isEmpty && localOpen.displayName == backupOpen.displayName
+            let dist = localOpen.location.distance(from: backupOpen.location)
+            let gap = localOpen.arrival.timeIntervalSince(backupOpen.departure ?? backupOpen.arrival)
+            if (sameRule || sameName || dist <= 120) && abs(gap) <= 15 * 60 {
+                let closedAt = backupOpen.departure ?? localOpen.arrival
+                backupOpen.arrival = min(backupOpen.arrival, localOpen.arrival)
+                backupOpen.departure = nil
+                upsertStay(backupOpen)
+                continuedStayID = backupOpen.id
+                deleteStay(id: localOpen.id)
+                let jitterChunks = chunks.filter {
+                    existingChunkIDs.contains($0.id) &&
+                    $0.distance < 100 &&
+                    $0.startDate >= closedAt.addingTimeInterval(-120) &&
+                    $0.endDate <= localOpen.arrival.addingTimeInterval(180)
+                }
+                for c in jitterChunks { deleteChunk(id: c.id) }
+            }
+        }
+
+        var staleIDs = payload.backupOpenIDs
+        if let continuedStayID { staleIDs.remove(continuedStayID) }
+        closeStaleRestoredOpenStays(exportedAt: payload.exportedAt, stayIDs: staleIDs)
+        sanitizeOverlappingStays()
+        Task { await StintPhotoFetcher.shared.invalidateCaches() }
+
+        onProgress(0.96, "正在同步省市县与辅助数据…")
+        await Task.yield()
+        let extras = restoreAuxiliaryStateFromBlobs(payload.auxBlobs, merge: true)
+        onProgress(1.0, "合并恢复完成")
+        let extraText = extras.isEmpty ? "" : "，并恢复了 \(extras.joined(separator: "、"))"
+        return (true, "合并恢复完成：保留了本机已有记录，新增 \(payload.chunks.count) 段轨迹、\(payload.stays.count) 个地点、\(payload.trips.count) 段旅程\(extraText)。")
+    }
+
+    private func restoreAuxiliaryStateFromBlobs(_ blobs: [String: Data], merge: Bool) -> [String] {
+        let decoder = JSONDecoder()
+        var summary: [String] = []
+
+        if let data = blobs["visas"],
+           let visas = try? decoder.decode([VisaRecord].self, from: data) {
+            if !merge || VisaStore.shared.visas.isEmpty {
+                VisaStore.shared.replaceAll(visas)
+            }
+            if !visas.isEmpty { summary.append("\(visas.count) 张签证/护照") }
+        }
+        if let data = blobs["border_overrides"],
+           let overrides = try? decoder.decode(BorderStampOverridePayload.self, from: data) {
+            BorderStampOverrides.save(overrides)
+            BorderStampOverrideStore.shared.bump()
+            let count = overrides.hiddenAutoIDs.count + overrides.editedAuto.count + overrides.manualStamps.count
+            if count > 0 { summary.append("\(count) 条护照印章调整") }
+        }
+        var restoredChina = false
+        if let data = blobs["china_regions"],
+           let china = try? decoder.decode(ChinaRegionsBackupPayload.self, from: data) {
+            if merge {
+                ChinaRegionsStore.shared.mergeFromBackup(payload: china.areas, removed: china.removed)
+            } else {
+                ChinaRegionsStore.shared.restoreFromBackup(payload: china.areas, removed: china.removed)
+            }
+            let store = ChinaRegionsStore.shared
+            if store.litProvinceCount > 0 || store.litCityCount > 0 || store.litDistrictCount > 0 {
+                restoredChina = true
+                summary.append("省市县（\(store.litProvinceCount)省/\(store.litCityCount)市/\(store.litDistrictCount)县）")
+            }
+        }
+        if !restoredChina && !stays.isEmpty {
+            let staysSnap = stays
+            Task {
+                _ = await ChinaRegionsStore.shared.autoMatch(stays: staysSnap, includeDistricts: true)
+            }
+            summary.append("省市县（正在根据轨迹自动点亮）")
+        }
+        if let data = blobs["must_see"],
+           let mustSee = try? decoder.decode(MustSeeUserStore.BackupSnapshot.self, from: data) {
+            MustSeeUserStore.shared.restoreFromBackup(mustSee)
+            summary.append("此生必去记录")
+        }
+        if let data = blobs["blind_box"],
+           let passes = try? decoder.decode([BoardingPass].self, from: data) {
+            BlindBoxStore.shared.replaceAll(passes)
+        }
+        var restoredCategoryPrefs = false
+        if let data = blobs["place_category_prefs"],
+           let catPayload = try? decoder.decode(PlaceCategoryBackupPayload.self, from: data) {
+            PlaceCategoryPreferences.shared.restoreFromBackup(catPayload, merge: merge)
+            restoredCategoryPrefs = true
+            let customCount = catPayload.customCategories.count
+            let overrideCount = catPayload.overrides.count
+            if customCount > 0 || overrideCount > 0 {
+                summary.append("地点类型配置（\(customCount) 个自定义）")
+            }
+        }
+        if let data = blobs["calendar_exported_ids"],
+           let calendarIDs = try? decoder.decode([String].self, from: data) {
+            CalendarExportService.shared.restoreFromBackup(calendarIDs, merge: merge)
+            if !calendarIDs.isEmpty { summary.append("日历导出标记（\(calendarIDs.count) 条）") }
+        }
+        if let data = blobs["user_prefs"],
+           let prefs = try? decoder.decode(UserPrefsBackupPayload.self, from: data) {
+            let ud = UserDefaults.standard
+            if let v = prefs.profileName { ud.set(v, forKey: "wt16.profile.name") }
+            if let v = prefs.profileSubtitle { ud.set(v, forKey: "wt16.profile.subtitle") }
+            if let v = prefs.nationality { ud.set(v, forKey: "wt16.profile.nationality") }
+            if let v = prefs.passportTheme { ud.set(v, forKey: "wt16.passport.theme") }
+            if let v = prefs.dismissedTrips { ud.set(v, forKey: "wt16.trips.dismissedDiscovered") }
+            if let v = prefs.photosLocatedOnly { ud.set(v, forKey: StintPhotoFetcher.locatedOnlyKey) }
+            if let v = prefs.journeyRoute { ud.set(v, forKey: "wt16.journey.route") }
+            if let v = prefs.hapticsEnabled { ud.set(v, forKey: Haptics.enabledKey) }
+            if !restoredCategoryPrefs, let v = prefs.pinnedCategories { PlaceCategoryPreferences.shared.setPinned(v) }
+            if let v = prefs.showOnThisDay { ud.set(v, forKey: "wt16.onThisDay.enabled") }
+        }
+        return summary
+    }
+
+    nonisolated private static func readBackupPayloadForMerge(
+        tempURL: URL,
+        fallbackModified: Date?,
+        existingChunkIDs: Set<UUID>,
+        existingStayIDs: Set<UUID>,
+        existingTripIDs: Set<UUID>,
+        existingZoneIDs: Set<UUID>,
+        existingRuleIDs: Set<UUID>,
+        localEventStarts: [Date],
+        hasLocalOpenStay: Bool,
+        report: @escaping (Double, String) -> Void
+    ) -> ParsedBackupPayload {
+        func colText(_ stmt: OpaquePointer?, _ idx: Int32) -> String? {
+            guard let cStr = sqlite3_column_text(stmt, idx) else { return nil }
+            return String(cString: cStr)
+        }
+
+        var srcDB: OpaquePointer?
+        guard sqlite3_open_v2(tempURL.path, &srcDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let srcDB else {
+            if let srcDB { sqlite3_close(srcDB) }
+            return ParsedBackupPayload(chunks: [], stays: [], backupOpenIDs: [], trips: [], privacyZones: [], placeRules: [], exportedAt: nil, auxBlobs: [:], errorMessage: "无法打开备份数据库文件。")
+        }
+        defer { sqlite3_close(srcDB) }
+        sqlite3_exec(srcDB, "PRAGMA journal_mode=DELETE;", nil, nil, nil)
+
+        var hasSchema = false
+        var checkStmt: OpaquePointer?
+        if sqlite3_prepare_v2(srcDB, "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('stays','track_chunks','trips');", -1, &checkStmt, nil) == SQLITE_OK {
+            hasSchema = (sqlite3_step(checkStmt) == SQLITE_ROW)
+        }
+        sqlite3_finalize(checkStmt)
+        guard hasSchema else {
+            return ParsedBackupPayload(chunks: [], stays: [], backupOpenIDs: [], trips: [], privacyZones: [], placeRules: [], exportedAt: nil, auxBlobs: [:], errorMessage: "文件不是有效的漫迹16 数据库备份（缺少主数据表）。如果是 Rond 备份，请使用下方「导入 Rond 数据」。")
+        }
+
+        report(0.12, "正在读取轨迹切片…")
+        var addedChunks: [TrackChunk] = []
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(srcDB, "SELECT id, start_date, end_date, distance, point_count, min_lat, max_lat, min_lon, max_lon, mode_raw, trip_id, points_data FROM track_chunks;", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let idStr = colText(stmt, 0), let id = UUID(uuidString: idStr), !existingChunkIDs.contains(id) else { continue }
+                let bytes = sqlite3_column_blob(stmt, 11)
+                let length = Int(sqlite3_column_bytes(stmt, 11))
+                let data = bytes.map { Data(bytes: $0, count: length) } ?? Data()
+                addedChunks.append(TrackChunk(
+                    id: id,
+                    startDate: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 1)),
+                    endDate: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 2)),
+                    distance: sqlite3_column_double(stmt, 3),
+                    pointCount: Int(sqlite3_column_int(stmt, 4)),
+                    minLatitude: sqlite3_column_double(stmt, 5),
+                    maxLatitude: sqlite3_column_double(stmt, 6),
+                    minLongitude: sqlite3_column_double(stmt, 7),
+                    maxLongitude: sqlite3_column_double(stmt, 8),
+                    modeRaw: colText(stmt, 9) ?? MovementMode.unknown.rawValue,
+                    tripID: colText(stmt, 10).flatMap(UUID.init),
+                    pointsData: data
+                ))
+            }
+        }
+        sqlite3_finalize(stmt)
+
+        report(0.22, "正在读取停留记录…")
+        sqlite3_exec(srcDB, "ALTER TABLE stays ADD COLUMN mood_raw TEXT;", nil, nil, nil)
+        sqlite3_exec(srcDB, "ALTER TABLE stays ADD COLUMN district TEXT;", nil, nil, nil)
+        sqlite3_exec(srcDB, "ALTER TABLE stays ADD COLUMN is_user_labeled INTEGER NOT NULL DEFAULT 0;", nil, nil, nil)
+
+        var addedStays: [Stay] = []
+        var backupOpenIDs = Set<UUID>()
+        stmt = nil
+        let staySQL = "SELECT id, arrival, departure, latitude, longitude, sample_count, place_name, category_raw, street, city, region, country, country_code, is_landmark, tag_state_raw, custom_name, note, source_raw, time_zone_id, mood_raw, district, is_user_labeled FROM stays;"
+        if sqlite3_prepare_v2(srcDB, staySQL, -1, &stmt, nil) == SQLITE_OK {
+            var readCount = 0
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                readCount += 1
+                if readCount % 500 == 0 {
+                    report(0.22 + min(0.15, Double(readCount) / 30000.0), "已读取 \(readCount) 条停留记录…")
+                }
+                guard let idStr = colText(stmt, 0), let id = UUID(uuidString: idStr), !existingStayIDs.contains(id) else { continue }
+                let arrival = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 1))
+                let wasOpenInBackup = sqlite3_column_type(stmt, 2) == SQLITE_NULL
+                if wasOpenInBackup { backupOpenIDs.insert(id) }
+                var departure: Date? = wasOpenInBackup ? nil : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 2))
+                if departure == nil {
+                    if let nextEvent = localEventStarts.filter({ $0 > arrival }).min() {
+                        departure = max(arrival.addingTimeInterval(300), nextEvent)
+                    } else if hasLocalOpenStay {
+                        departure = arrival.addingTimeInterval(300)
+                    }
+                }
+                var stay = Stay(
+                    id: id,
+                    arrival: arrival,
+                    departure: departure,
+                    coordinate: CLLocationCoordinate2D(latitude: sqlite3_column_double(stmt, 3), longitude: sqlite3_column_double(stmt, 4)),
+                    sampleCount: Int(sqlite3_column_int(stmt, 5))
+                )
+                stay.placeName = colText(stmt, 6)
+                stay.categoryRaw = colText(stmt, 7)
+                stay.street = colText(stmt, 8)
+                stay.city = colText(stmt, 9)
+                stay.region = colText(stmt, 10)
+                stay.country = colText(stmt, 11)
+                stay.countryCode = colText(stmt, 12)
+                stay.isLandmark = sqlite3_column_int(stmt, 13) != 0
+                stay.tagStateRaw = Int(sqlite3_column_int(stmt, 14))
+                stay.customName = colText(stmt, 15)
+                stay.note = colText(stmt, 16)
+                stay.sourceRaw = colText(stmt, 17)
+                stay.timeZoneID = colText(stmt, 18)
+                stay.moodRaw = colText(stmt, 19)
+                stay.district = colText(stmt, 20)
+                stay.isUserLabeled = sqlite3_column_int(stmt, 21) != 0
+                addedStays.append(stay)
+            }
+        }
+        sqlite3_finalize(stmt)
+
+        report(0.38, "正在读取旅程与辅助状态…")
+        var addedTrips: [Trip] = []
+        stmt = nil
+        if sqlite3_prepare_v2(srcDB, "SELECT id, title, start_date, end_date, notes, cover_emoji, activity_raw FROM trips;", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let idStr = colText(stmt, 0), let id = UUID(uuidString: idStr), !existingTripIDs.contains(id) else { continue }
+                let endDate: Date? = sqlite3_column_type(stmt, 3) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
+                addedTrips.append(Trip(
+                    id: id,
+                    title: colText(stmt, 1) ?? "未命名旅程",
+                    startDate: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 2)),
+                    endDate: endDate,
+                    notes: colText(stmt, 4) ?? "",
+                    coverEmoji: colText(stmt, 5) ?? "🧭",
+                    activityRaw: colText(stmt, 6)
+                ))
+            }
+        }
+        sqlite3_finalize(stmt)
+
+        var addedZones: [PrivacyZone] = []
+        stmt = nil
+        if sqlite3_prepare_v2(srcDB, "SELECT id, name, latitude, longitude, radius FROM privacy_zones;", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let idStr = colText(stmt, 0), let id = UUID(uuidString: idStr), !existingZoneIDs.contains(id) else { continue }
+                addedZones.append(PrivacyZone(
+                    id: id,
+                    name: colText(stmt, 1) ?? "隐私区域",
+                    latitude: sqlite3_column_double(stmt, 2),
+                    longitude: sqlite3_column_double(stmt, 3),
+                    radius: sqlite3_column_double(stmt, 4)
+                ))
+            }
+        }
+        sqlite3_finalize(stmt)
+
+        var addedRules: [PlaceRule] = []
+        stmt = nil
+        if sqlite3_prepare_v2(srcDB, "SELECT id, name, category_raw, latitude, longitude, is_active, radius, min_dwell_minutes FROM place_rules;", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let idStr = colText(stmt, 0), let id = UUID(uuidString: idStr), !existingRuleIDs.contains(id) else { continue }
+                addedRules.append(PlaceRule(
+                    id: id,
+                    name: colText(stmt, 1) ?? "常用地点",
+                    categoryRaw: colText(stmt, 2),
+                    latitude: sqlite3_column_double(stmt, 3),
+                    longitude: sqlite3_column_double(stmt, 4),
+                    isActive: sqlite3_column_int(stmt, 5) != 0,
+                    radius: sqlite3_column_double(stmt, 6),
+                    minDwellMinutes: Int(sqlite3_column_int(stmt, 7))
+                ))
+            }
+        }
+        sqlite3_finalize(stmt)
+
+        var auxBlobs: [String: Data] = [:]
+        stmt = nil
+        if sqlite3_prepare_v2(srcDB, "SELECT key, payload FROM app_backup_state;", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let k = colText(stmt, 0) else { continue }
+                let bytes = sqlite3_column_blob(stmt, 1)
+                let len = Int(sqlite3_column_bytes(stmt, 1))
+                if let bytes { auxBlobs[k] = Data(bytes: bytes, count: len) }
+            }
+        }
+        sqlite3_finalize(stmt)
+
+        var exportedAt: Date?
+        let now = Date()
+        if let data = auxBlobs["backup_exported_at"],
+           let interval = try? JSONDecoder().decode(TimeInterval.self, from: data),
+           interval > 0 {
+            let d = Date(timeIntervalSince1970: interval)
+            if d <= now.addingTimeInterval(300) { exportedAt = d }
+        }
+        if exportedAt == nil, let fallbackModified, fallbackModified <= now.addingTimeInterval(300) {
+            exportedAt = fallbackModified
+        }
+
+        return ParsedBackupPayload(
+            chunks: addedChunks,
+            stays: addedStays,
+            backupOpenIDs: backupOpenIDs,
+            trips: addedTrips,
+            privacyZones: addedZones,
+            placeRules: addedRules,
+            exportedAt: exportedAt,
+            auxBlobs: auxBlobs,
+            errorMessage: nil
+        )
     }
 
     // MARK: - TrackChunk CRUD
@@ -878,9 +1584,14 @@ final class DataStore: ObservableObject {
         writeStayRow(stay, db: db)
         if let idx = stays.firstIndex(where: { $0.id == stay.id }) {
             stays[idx] = stay
-        } else {
+        } else if !notify {
             stays.append(stay)
-            if notify { stays.sort { $0.arrival > $1.arrival } }
+        } else {
+            let insertIdx = stays.firstIndex { $0.arrival <= stay.arrival } ?? stays.endIndex
+            stays.insert(stay, at: insertIdx)
+        }
+        if notify {
+            sanitizeOverlappingStays(around: stay.arrival)
         }
     }
 
@@ -934,6 +1645,77 @@ final class DataStore: ObservableObject {
         sqlite3_finalize(stmt)
         execute("COMMIT;")
         stays.removeAll { ids.contains($0.id) }
+    }
+
+    /// 手动合并多条停留记录（参考 Rond 合并到访记录）：
+    /// 保留最早到达时间与最晚离开时间（若包含正在进行的停留则保持 nil），
+    /// 使用选中的地点与类型，合并备注与采样数，并清理区间内极短漂移轨迹。
+    @discardableResult
+    func mergeStays(
+        ids: Set<UUID>,
+        preferredPlaceStayID: UUID,
+        preferredCategoryRaw: String?,
+        preferredIsLandmark: Bool
+    ) -> (merged: Stay, removedIDs: Set<UUID>)? {
+        let targets = stays.filter { ids.contains($0.id) }.sorted { $0.arrival < $1.arrival }
+        guard targets.count >= 2 else { return nil }
+
+        let placeSource = targets.first(where: { $0.id == preferredPlaceStayID }) ?? targets[0]
+        let openTarget = targets.first(where: { $0.departure == nil })
+        let survivorID = openTarget?.id ?? placeSource.id
+
+        let mergedArrival = targets.map(\.arrival).min() ?? placeSource.arrival
+        let mergedDeparture: Date? = openTarget != nil ? nil : targets.compactMap(\.departure).max()
+
+        var merged = placeSource
+        merged.id = survivorID
+        merged.arrival = mergedArrival
+        merged.departure = mergedDeparture
+        merged.sampleCount = max(1, targets.reduce(0) { $0 + $1.sampleCount })
+        merged.categoryRaw = preferredCategoryRaw
+        merged.isLandmark = preferredIsLandmark
+        if preferredCategoryRaw != nil {
+            merged.isUserLabeled = true
+        }
+        // 只要合并来源里包含非相册记录（实时定位/导入轨迹），就清除相册来源标记，避免被当作纯相册停留误裁剪
+        if targets.contains(where: { !$0.isFromPhotos }) {
+            merged.sourceRaw = nil
+        }
+        if targets.contains(where: { $0.tagState == .tagged }) {
+            merged.tagState = .tagged
+        }
+
+        let mergedNotes = targets
+            .compactMap { $0.note?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
+            .removingDuplicates()
+        merged.note = mergedNotes.isEmpty ? nil : mergedNotes.joined(separator: "\n")
+
+        if merged.moodRaw == nil {
+            merged.moodRaw = targets.compactMap(\.moodRaw).first
+        }
+
+        let removeIDs = Set(targets.map(\.id).filter { $0 != survivorID })
+        // 必须先删除被合并的旧记录再写入 merged，最后才执行重叠检查，防止 sanitizeOverlappingStays 把 merged 与待删旧记录冲突后双双删掉
+        if !removeIDs.isEmpty {
+            deleteStays(ids: removeIDs)
+        }
+        upsertStay(merged, notify: false)
+        stays.sort { $0.arrival > $1.arrival }
+        sanitizeOverlappingStays(around: merged.arrival)
+
+        // 清理完全夹在合并后停留区间内的极短（<150m）漂移轨迹
+        let upperEnd = mergedDeparture ?? Date()
+        let jitterChunkIDs = chunks.compactMap { chunk -> UUID? in
+            guard chunk.distance < 150,
+                  chunk.startDate >= mergedArrival.addingTimeInterval(-60),
+                  chunk.endDate <= upperEnd.addingTimeInterval(60) else { return nil }
+            return chunk.id
+        }
+        for cid in jitterChunkIDs {
+            deleteChunk(id: cid)
+        }
+
+        return (merged, removeIDs)
     }
 
     // MARK: - Trip CRUD
@@ -1079,9 +1861,9 @@ final class DataStore: ObservableObject {
             .min { $0.location.distance(from: stay.location) < $1.location.distance(from: stay.location) }
     }
 
-    func activePlaceRule(containing location: CLLocation) -> PlaceRule? {
+    func activePlaceRule(containing location: CLLocation, tolerance: CLLocationDistance = 0) -> PlaceRule? {
         placeRules
-            .filter { $0.isActive && $0.location.distance(from: location) <= $0.radius }
+            .filter { $0.isActive && $0.location.distance(from: location) <= $0.radius + tolerance }
             .min { $0.location.distance(from: location) < $1.location.distance(from: location) }
     }
 
@@ -1128,12 +1910,37 @@ final class DataStore: ObservableObject {
         execute("DELETE FROM trips;")
         execute("DELETE FROM privacy_zones;")
         execute("DELETE FROM place_rules;")
+        execute("DELETE FROM app_backup_state;")
         DeletedPhotoVisits.clear()
         chunks = []
         stays = []
         trips = []
         privacyZones = []
         placeRules = []
+
+        // 同步彻底清空所有独立存储的足迹与个人数据
+        VisaStore.shared.replaceAll([])
+        ChinaRegionsStore.shared.clearAll()
+        BorderStampOverrides.save(BorderStampOverridePayload())
+        BorderStampOverrideStore.shared.bump()
+        MustSeeUserStore.shared.clearAll()
+        BlindBoxStore.shared.replaceAll([])
+        CalendarExportService.shared.restoreFromBackup([], merge: false)
+        PlaceCategoryPreferences.shared.resetAll()
+        ProfileAvatarStore.shared.removeAvatar()
+
+        let ud = UserDefaults.standard
+        for key in [
+            "wt16.profile.name",
+            "wt16.profile.subtitle",
+            "wt16.profile.nationality",
+            "wt16.passport.theme",
+            "wt16.trips.dismissedDiscovered",
+            "wt16.journey.route"
+        ] {
+            ud.removeObject(forKey: key)
+        }
+        Task { await StintPhotoFetcher.shared.invalidateCaches() }
     }
 
     // MARK: - Queries
@@ -1141,18 +1948,27 @@ final class DataStore: ObservableObject {
     func chunks(on day: Date) -> [TrackChunk] {
         let cal = Calendar.current
         let start = cal.startOfDay(for: day)
+        if let hit = cachedDayChunks[start] { return hit }
         let end = cal.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86_400)
-        return chunks.filter { $0.endDate >= start && $0.startDate < end }
+        let result = chunks.filter { $0.endDate >= start && $0.startDate < end }
+        if cachedDayChunks.count >= 64 { cachedDayChunks.removeAll(keepingCapacity: true) }
+        cachedDayChunks[start] = result
+        return result
     }
 
     func stays(on day: Date) -> [Stay] {
         let cal = Calendar.current
         let start = cal.startOfDay(for: day)
+        if let hit = cachedDayStays[start] { return hit }
         let end = cal.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86_400)
-        return stays.filter { stay in
-            let dep = stay.departure ?? Date()
+        let now = Date()
+        let result = stays.filter { stay in
+            let dep = stay.departure ?? now
             return dep >= start && stay.arrival < end
         }.sorted { $0.arrival < $1.arrival }
+        if cachedDayStays.count >= 64 { cachedDayStays.removeAll(keepingCapacity: true) }
+        cachedDayStays[start] = result
+        return result
     }
 
     var recordedDaysCount: Int {
@@ -1167,8 +1983,8 @@ final class DataStore: ObservableObject {
         chunks.reduce(0) { $0 + $1.distance }
     }
 
-    func applyKnownName(to stay: inout Stay) {
-        if let rule = activePlaceRule(containing: stay.location) {
+    func applyKnownName(to stay: inout Stay, preferredRule: PlaceRule? = nil, tolerance: CLLocationDistance = 0) {
+        if let rule = preferredRule ?? activePlaceRule(containing: stay.location, tolerance: tolerance) {
             stay.customName = rule.name
             if let raw = rule.categoryRaw {
                 stay.categoryRaw = raw
@@ -1218,16 +2034,101 @@ final class DataStore: ObservableObject {
         }
     }
 
-    func renameNearby(_ stay: Stay, to name: String?, categoryRaw: String?, updateCategory: Bool = true, note: String? = nil) {
+    /// 返回当前停留点附近（同一 PlaceRule 半径内或默认 80 米内）的「其他」历史停留条数
+    func nearbyOtherStaysCount(for stay: Stay, radius overrideRadius: CLLocationDistance? = nil) -> Int {
+        let radius: CLLocationDistance = overrideRadius ?? placeRule(for: stay)?.radius ?? 80
+        return stays.reduce(0) { acc, other in
+            guard other.id != stay.id else { return acc }
+            return acc + (other.location.distance(from: stay.location) <= radius ? 1 : 0)
+        }
+    }
+
+    /// 仅更新单条停留记录的名称、类型、位置与备注（不影响附近其他历史记录及已有 PlaceRule）
+    func updateSingleStay(
+        _ stay: Stay,
+        to name: String?,
+        categoryRaw: String?,
+        updateCategory: Bool = true,
+        note: String? = nil,
+        coordinate: CLLocationCoordinate2D? = nil,
+        street: String? = nil,
+        placeName: String? = nil
+    ) {
         let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let trimmedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        let radius: CLLocationDistance = placeRule(for: stay)?.radius ?? 80
+        var updated = stays.first(where: { $0.id == stay.id }) ?? stay
+        updated.customName = trimmed
+        if let coordinate {
+            updated.latitude = coordinate.latitude
+            updated.longitude = coordinate.longitude
+        }
+        if let street, !street.isEmpty {
+            updated.street = street
+        }
+        if let placeName, !placeName.isEmpty {
+            updated.placeName = placeName
+        }
+        if updateCategory {
+            updated.categoryRaw = categoryRaw
+            updated.isLandmark = (categoryRaw == "sight" || categoryRaw == "MKPOICategoryLandmark")
+            if categoryRaw != nil {
+                updated.isUserLabeled = true
+            } else if trimmed == nil {
+                updated.isUserLabeled = false
+            }
+        }
+        if trimmed != nil {
+            updated.isUserLabeled = true
+        }
+        updated.note = trimmedNote
+        upsertStay(updated)
+    }
+
+    func renameNearby(
+        _ stay: Stay,
+        to name: String?,
+        categoryRaw: String?,
+        updateCategory: Bool = true,
+        note: String? = nil,
+        coordinate: CLLocationCoordinate2D? = nil,
+        street: String? = nil,
+        placeName: String? = nil,
+        radius overrideRadius: CLLocationDistance? = nil
+    ) {
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let trimmedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let originalCustom = stay.customName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let radius: CLLocationDistance = overrideRadius ?? placeRule(for: stay)?.radius ?? 80
         var changed: [Stay] = []
-        for var other in stays where other.location.distance(from: stay.location) <= radius {
+        for var other in stays where other.id == stay.id || other.location.distance(from: stay.location) <= radius {
+            // 严禁按半径误覆盖附近已被用户明确命名为「不同自定义名称」的其他地点（如 60m 外的「家」或「公司」）
+            if other.id != stay.id,
+               let otherCustom = other.customName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+               otherCustom != originalCustom {
+                continue
+            }
             other.customName = trimmed
+            if let coordinate {
+                other.latitude = coordinate.latitude
+                other.longitude = coordinate.longitude
+            }
+            if let street, !street.isEmpty {
+                other.street = street
+            }
+            if let placeName, !placeName.isEmpty {
+                other.placeName = placeName
+            }
             if updateCategory {
                 other.categoryRaw = categoryRaw
-                other.isLandmark = (categoryRaw == "sight")
+                other.isLandmark = (categoryRaw == "sight" || categoryRaw == "MKPOICategoryLandmark")
+                if categoryRaw != nil {
+                    other.isUserLabeled = true
+                } else if trimmed == nil {
+                    other.isUserLabeled = false
+                }
+            }
+            if trimmed != nil {
+                other.isUserLabeled = true
             }
             if other.id == stay.id {
                 other.note = trimmedNote
@@ -1240,6 +2141,10 @@ final class DataStore: ObservableObject {
                 existingRule.name = trimmed
             } else if let fallback = stay.placeName ?? stay.street ?? stay.city {
                 existingRule.name = fallback
+            }
+            if let coordinate {
+                existingRule.latitude = coordinate.latitude
+                existingRule.longitude = coordinate.longitude
             }
             if updateCategory {
                 existingRule.categoryRaw = categoryRaw
@@ -1262,14 +2167,21 @@ final class DataStore: ObservableObject {
             deletePlaceRule(id: rule.id)
         }
 
-        // 清除范围内所有停留记录的自定义名称与自定义类型，恢复当初识别的 placeName / street / city
+        // 清除范围内同地点的自定义名称与自定义类型，严格跳过附近已明确命名为「不同名称」的其他地点
+        let targetCustom = stay.customName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? matchedRule?.name.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         var changed: [Stay] = []
-        for var other in stays where other.location.distance(from: center) <= radius {
-            let needsReset = other.customName != nil || other.categoryRaw != nil || other.isLandmark
+        for var other in stays where other.id == stay.id || other.location.distance(from: center) <= radius {
+            if other.id != stay.id,
+               let otherCustom = other.customName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+               let targetCustom, otherCustom != targetCustom {
+                continue
+            }
+            let needsReset = other.customName != nil || other.categoryRaw != nil || other.isLandmark || other.isUserLabeled
             guard needsReset else { continue }
             other.customName = nil
             other.categoryRaw = nil
             other.isLandmark = false
+            other.isUserLabeled = false
             changed.append(other)
         }
         updateStaysBatch(changed)
@@ -1373,19 +2285,28 @@ final class DataStore: ObservableObject {
             deletePlaceRule(id: rule.id)
         }
 
+        let sourceCustom = sourceStay.customName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? sourceRule?.name.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         var changed: [Stay] = []
         for var other in stays where other.id == sourceStay.id || other.location.distance(from: sourceCenter) <= sourceRadius {
+            if other.id != sourceStay.id,
+               let otherCustom = other.customName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+               otherCustom != sourceCustom, otherCustom != target.name {
+                continue
+            }
             other.customName = target.name
+            other.isUserLabeled = true
             other.latitude = target.latitude
             other.longitude = target.longitude
             if let cat = target.categoryRaw {
                 other.categoryRaw = cat
-                other.isLandmark = (cat == "sight")
+                other.isLandmark = (cat == "sight" || cat == "MKPOICategoryLandmark")
             }
             changed.append(other)
         }
         updateStaysBatch(changed)
         deduplicatePlaceRules(preferring: target.ruleID)
+        sanitizeOverlappingStays()
+        Task { await StintPhotoFetcher.shared.invalidateCaches() }
     }
 
     // MARK: - SQLite Helpers
@@ -1395,8 +2316,8 @@ final class DataStore: ObservableObject {
         INSERT OR REPLACE INTO stays
         (id, arrival, departure, latitude, longitude, sample_count, place_name, category_raw,
          street, city, region, country, country_code, is_landmark, tag_state_raw,
-         custom_name, note, source_raw, time_zone_id, mood_raw)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+         custom_name, note, source_raw, time_zone_id, mood_raw, district, is_user_labeled)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
@@ -1426,6 +2347,8 @@ final class DataStore: ObservableObject {
         bindOptionalText(stmt, 18, stay.sourceRaw)
         bindOptionalText(stmt, 19, stay.timeZoneID)
         bindOptionalText(stmt, 20, stay.moodRaw)
+        bindOptionalText(stmt, 21, stay.district)
+        sqlite3_bind_int(stmt, 22, stay.isUserLabeled ? 1 : 0)
         sqlite3_step(stmt)
     }
 
@@ -1478,7 +2401,7 @@ final class DataStore: ObservableObject {
         let sql = """
         SELECT id, arrival, departure, latitude, longitude, sample_count, place_name, category_raw,
                street, city, region, country, country_code, is_landmark, tag_state_raw,
-               custom_name, note, source_raw, time_zone_id, mood_raw
+               custom_name, note, source_raw, time_zone_id, mood_raw, district, is_user_labeled
         FROM stays ORDER BY arrival DESC;
         """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
@@ -1513,6 +2436,8 @@ final class DataStore: ObservableObject {
             stay.sourceRaw = columnText(stmt, 17)
             stay.timeZoneID = columnText(stmt, 18)
             stay.moodRaw = columnText(stmt, 19)
+            stay.district = columnText(stmt, 20)
+            stay.isUserLabeled = sqlite3_column_int(stmt, 21) != 0
             result.append(stay)
         }
         return result

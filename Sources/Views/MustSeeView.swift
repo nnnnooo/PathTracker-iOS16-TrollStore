@@ -99,6 +99,9 @@ struct MustSeeView: View {
         }
         .background(Color(.systemGroupedBackground))
         .navigationTitle("此生必去")
+        #if DEBUG
+        .debugPerfTrackPage("此生必去")
+        #endif
         .navigationBarTitleDisplayMode(.inline)
         .task(id: "\(store.stays.count)-\(userStore.revision)") {
             let staysSnapshot = store.stays
@@ -491,10 +494,7 @@ struct MustSeeView: View {
     }
 
     static func zhDate(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "yyyy年M月d日"
-        return f.string(from: date)
+        Formatters.string(date, format: "yyyy年M月d日")
     }
 
     static func ago(_ date: Date) -> String {
@@ -658,6 +658,7 @@ struct MustSeePlaceView: View {
         .background(Self.night.ignoresSafeArea())
         .environment(\.colorScheme, .dark)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .toolbarBackground(.hidden, for: .navigationBar)
         .toolbarColorScheme(.dark, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
@@ -1388,8 +1389,10 @@ private struct MustSeeFlyoverMap: UIViewRepresentable {
         func startOrbit(map: MKMapView, center: CLLocationCoordinate2D, distance: CLLocationDistance) {
             timer?.invalidate()
             heading = 20
+            // [第三轮修复] 切入后台或视图不在窗口上时跳过 12.5Hz 3D 卫星地图相机重算，避免锁屏/后台期间 GPU 与 CPU 空转耗电
             timer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self, weak map] _ in
                 guard let self, let map else { return }
+                guard UIApplication.shared.applicationState == .active, map.window != nil else { return }
                 self.heading = (self.heading + 0.16).truncatingRemainder(dividingBy: 360)
                 let cam = MKMapCamera(lookingAtCenter: center, fromDistance: distance, pitch: 64, heading: self.heading)
                 map.camera = cam
@@ -1399,6 +1402,10 @@ private struct MustSeeFlyoverMap: UIViewRepresentable {
         func stop() {
             timer?.invalidate()
             timer = nil
+        }
+
+        deinit {
+            timer?.invalidate()
         }
     }
 }
@@ -1442,6 +1449,13 @@ private struct MustSeeStarMap: UIViewRepresentable {
         map.showsCompass = false
         map.showsScale = false
         return map
+    }
+
+    static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
+        map.removeAnnotations(map.annotations)
+        map.removeOverlays(map.overlays)
+        map.delegate = nil
+        coordinator.lastSig = ""
     }
 
     func updateUIView(_ map: MKMapView, context: Context) {

@@ -28,6 +28,7 @@ struct PlacesManagementView: View {
         let name: String
         let categoryRaw: String?
         let isLandmark: Bool
+        let isUserLabeled: Bool
         let visitCount: Int
         let latestDate: Date
         let latestStay: Stay
@@ -56,8 +57,8 @@ struct PlacesManagementView: View {
         return items.filter { item in
             switch selectedFilter {
             case .all: break
-            case .labeled: if !item.hasExplicitCategory { return false }
-            case .unlabeled: if item.hasExplicitCategory { return false }
+            case .labeled: if !item.isUserLabeled { return false }
+            case .unlabeled: if item.isUserLabeled { return false }
             case .active: if !item.isActiveRule { return false }
             case .inactive: if !item.isInactiveRule { return false }
             }
@@ -85,6 +86,7 @@ struct PlacesManagementView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle("地点")
         .navigationBarTitleDisplayMode(.large)
+        .toolbar(.visible, for: .navigationBar)
         .searchable(text: $searchText, prompt: "搜索地点名称或街道")
         .sheet(item: $editingStay, onDismiss: {
             reloadTick += 1
@@ -359,6 +361,7 @@ struct PlacesManagementView: View {
             var lon: Double
             var categoryRaw: String?
             var isLandmark: Bool
+            var isUserLabeled: Bool
             var visitCount: Int
             var latestStay: Stay
             var rule: PlaceRule?
@@ -386,6 +389,7 @@ struct PlacesManagementView: View {
                 lon: rule.longitude,
                 categoryRaw: rule.categoryRaw ?? latest.categoryRaw,
                 isLandmark: rule.categoryRaw == "sight" || latest.isLandmark,
+                isUserLabeled: true,
                 visitCount: max(matching.count, 1),
                 latestStay: displayStay,
                 rule: rule
@@ -417,6 +421,7 @@ struct PlacesManagementView: View {
                     buckets[idx].categoryRaw = cat
                 }
                 if stay.isLandmark { buckets[idx].isLandmark = true }
+                if stay.isManuallyLabeled { buckets[idx].isUserLabeled = true }
             } else {
                 buckets.append(Bucket(
                     id: "stay_\(stay.id.uuidString)",
@@ -425,6 +430,7 @@ struct PlacesManagementView: View {
                     lon: stay.longitude,
                     categoryRaw: stay.categoryRaw,
                     isLandmark: stay.isLandmark,
+                    isUserLabeled: stay.isManuallyLabeled,
                     visitCount: 1,
                     latestStay: stay,
                     rule: nil
@@ -440,6 +446,7 @@ struct PlacesManagementView: View {
                     name: b.name,
                     categoryRaw: b.categoryRaw,
                     isLandmark: b.isLandmark,
+                    isUserLabeled: b.isUserLabeled,
                     visitCount: b.visitCount,
                     latestDate: b.latestStay.arrival,
                     latestStay: b.latestStay,
@@ -459,9 +466,7 @@ struct PlacesManagementView: View {
                   cal.isDate(date, inSameDayAs: twoDaysAgo) {
             return "前天"
         }
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = cal.component(.year, from: date) == cal.component(.year, from: Date()) ? "M月d日" : "yyyy年M月d日"
-        return f.string(from: date)
+        let fmt = cal.component(.year, from: date) == cal.component(.year, from: Date()) ? "M月d日" : "yyyy年M月d日"
+        return Formatters.string(date, format: fmt)
     }
 }

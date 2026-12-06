@@ -60,6 +60,7 @@ enum GPXExporter {
     /// 2. 非飞行模式下的断档补线直线（两点、距离 ≥ 800 米或全部点精度 ≥ 500 米）。
     /// 飞行轨迹正常保留，单独输出为独立的 trkseg。
     private static func isExportable(_ chunk: TrackChunk) -> Bool {
+        guard chunk.hasTrack else { return false }
         if chunk.mode == .subway { return false }
         if chunk.mode == .flying { return true }
         guard chunk.pointCount <= 2 else { return true }
@@ -93,7 +94,7 @@ enum GPXExporter {
 
         // 每段轨迹单独一个 <trk> + 单一 <trkseg>，绝不让不同段共用 trkseg，
         // 避免外部 App 在断档两端自动拉出直线。
-        for chunk in exportableChunks(chunks, excludeGapAndSubway: excludeGapAndSubway) {
+        for chunk in exportableChunks(chunks, excludeGapAndSubway: excludeGapAndSubway).sorted(by: { $0.startDate < $1.startDate }) {
             let segments = splitByPrivacy(points: chunk.points, privacyZones: privacyZones)
             for seg in segments where seg.count >= 2 {
                 xml += "\n  <trk><name>\(escape(chunk.mode.title))</name><trkseg>"
