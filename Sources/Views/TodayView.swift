@@ -1393,6 +1393,9 @@ private struct TimelineStayRow: View {
     @State private var photos: [PhotoPreviewItem] = []
     @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
     private var isHere: Bool { stay.departure == nil }
+    private var isInstantPhotoStay: Bool {
+        stay.isFromPhotos && (stay.departure.map { abs($0.timeIntervalSince(stay.arrival)) < 1 } ?? false)
+    }
     private var tint: Color { stay.categoryDisplayTint }
 
     private var kindLabel: String? {
@@ -1427,23 +1430,27 @@ private struct TimelineStayRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
-            // Left margin 24h times: departure (or "现在") in bold primary on top, arrival in gray caption below
+            // Left margin 24h times: departure (or "现在") in bold primary on top, arrival in gray caption below; single-photo stay shows only one timestamp
             VStack(alignment: .trailing, spacing: 1) {
-                if let dep = stay.departure {
-                    timeWithDayBadge(dep, font: .subheadline.weight(.semibold), color: .primary)
+                if isInstantPhotoStay {
+                    timeWithDayBadge(stay.arrival, font: .subheadline.weight(.semibold), color: .primary)
                 } else {
-                    Text("现在")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.primary)
-                        .fixedSize()
+                    if let dep = stay.departure {
+                        timeWithDayBadge(dep, font: .subheadline.weight(.semibold), color: .primary)
+                    } else {
+                        Text("现在")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .fixedSize()
+                    }
+                    timeWithDayBadge(stay.arrival, font: .caption, color: .secondary)
+                        .padding(.top, 2)
                 }
-                timeWithDayBadge(stay.arrival, font: .caption, color: .secondary)
-                    .padding(.top, 2)
             }
             .monospacedDigit()
             .lineLimit(1)
             .frame(width: TimelineRail.times, alignment: .trailing)
-            .padding(.top, 10)
+            .padding(.top, isInstantPhotoStay ? 16 : 10)
 
             // Center rail + node (with breathing room on both sides)
             ZStack(alignment: .top) {
@@ -1499,7 +1506,7 @@ private struct TimelineStayRow: View {
                                 Image(systemName: "eye.slash.fill").font(.caption2).foregroundColor(.secondary)
                             }
                             Spacer(minLength: 6)
-                            if !isHere && stay.tagState != .pending {
+                            if !isHere && !isInstantPhotoStay && stay.tagState != .pending {
                                 Text(Formatters.duration(stay.duration))
                                     .font(.footnote)
                                     .foregroundColor(.secondary)

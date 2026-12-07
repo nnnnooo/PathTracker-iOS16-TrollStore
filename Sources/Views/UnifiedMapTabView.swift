@@ -128,12 +128,14 @@ struct UnifiedMapTabView: View {
             .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.7))
             .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
 
-            HStack {
-                Spacer()
-                ProfileToolbarButton(showingSettings: $showingSettings, avatarSize: isLandscape ? 30 : 32)
-                    .padding(2)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .shadow(color: .black.opacity(0.12), radius: 5, y: 2)
+            if !isLandscape {
+                HStack {
+                    Spacer()
+                    ProfileToolbarButton(showingSettings: $showingSettings, avatarSize: 32)
+                        .padding(2)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .shadow(color: .black.opacity(0.12), radius: 5, y: 2)
+                }
             }
         }
         .padding(.horizontal, 12)
@@ -309,30 +311,13 @@ private struct RondPlacesMapContent: View {
 
             VStack(spacing: 8) {
                 HStack(alignment: .top, spacing: 8) {
-                    // Top-left count & quick filter strip (Rond-style)
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Text("\(filteredEntities.count) 个地点")
-                                .font(.caption.weight(.bold).monospacedDigit())
-                                .foregroundColor(.primary)
-                            if showTracksOverlay {
-                                Text("· 叠加轨迹")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundColor(.orange)
-                            }
-                        }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
-
-                        HStack(spacing: 4) {
-                            filterChip(.all, count: entities.count)
-                            filterChip(.unmarked, count: unmarkedCount)
-                            filterChip(.frequent, count: frequentCount)
-                        }
+                    HStack(spacing: 4) {
+                        filterChip(.all, count: entities.count)
+                        filterChip(.unmarked, count: unmarkedCount)
+                        filterChip(.frequent, count: frequentCount)
                     }
                     .padding(.leading, 12)
+                    .padding(.top, isLandscape ? 2 : 0)
 
                     Spacer(minLength: 4)
 
@@ -348,7 +333,7 @@ private struct RondPlacesMapContent: View {
                         .padding(.trailing, 12)
                     }
                 }
-                .padding(.top, isLandscape ? 46 : 56)
+                .padding(.top, isLandscape ? 6 : 56)
 
                 Spacer()
             }
@@ -400,7 +385,7 @@ private struct RondPlacesMapContent: View {
                 filter = item
             }
         } label: {
-            Text(item == .all ? item.title : "\(item.title) \(count)")
+            Text("\(item.title) \(count)")
                 .font(.caption2.weight(selected ? .bold : .semibold).monospacedDigit())
                 .foregroundColor(selected ? .white : .primary)
                 .padding(.horizontal, 9)
@@ -735,12 +720,16 @@ private struct ProjectedEntity {
 
 private protocol DiffablePlaceAnnotation: MKAnnotation {
     var diffKey: String { get }
+    var showLabel: Bool { get set }
+    var priorityScore: Int { get }
 }
 
 private final class PlaceEntityAnnotation: NSObject, DiffablePlaceAnnotation {
     let diffKey: String
     let entity: MapPlaceEntity
     let coordinate: CLLocationCoordinate2D
+    var showLabel: Bool = true
+    var priorityScore: Int { (entity.isMarked ? 10_000 : 0) + entity.visitCount }
     var title: String? { entity.name }
     var subtitle: String? { entity.displayCategoryTitle }
 
@@ -758,6 +747,8 @@ private final class GridClusterAnnotation: NSObject, DiffablePlaceAnnotation {
     let topEntity: MapPlaceEntity
     let dominantTint: UIColor
     let boundingRect: MKMapRect
+    var showLabel: Bool = true
+    var priorityScore: Int { 20_000 + count * 10 + (topEntity.isMarked ? 5 : 0) }
     var title: String? { topEntity.name }
     var subtitle: String? { "+还有\(max(1, count - 1))条" }
 
@@ -830,7 +821,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 context.coordinator.didFrameInitial = true
                 map.setVisibleMapRect(
                     context.coordinator.allBoundingRect,
-                    edgePadding: UIEdgeInsets(top: 110, left: 36, bottom: 80, right: 56),
+                    edgePadding: UIEdgeInsets(top: 64, left: 28, bottom: 48, right: 44),
                     animated: false
                 )
             }
@@ -851,7 +842,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             if !context.coordinator.allBoundingRect.isNull {
                 map.setVisibleMapRect(
                     context.coordinator.allBoundingRect,
-                    edgePadding: UIEdgeInsets(top: 110, left: 36, bottom: 80, right: 56),
+                    edgePadding: UIEdgeInsets(top: 64, left: 28, bottom: 48, right: 44),
                     animated: true
                 )
             }
@@ -974,13 +965,13 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             let lonSpan = (lons.last ?? 0) - (lons.first ?? 0)
 
             let framingPool: [ProjectedEntity]
-            if latSpan <= 65.0 && lonSpan <= 100.0 {
+            if latSpan <= 32.0 && lonSpan <= 50.0 {
                 framingPool = validForFraming
             } else {
                 let medLat = lats[lats.count / 2]
                 let medLon = lons[lons.count / 2]
                 let mainCluster = validForFraming.filter {
-                    abs($0.coordinate.latitude - medLat) <= 35.0 && abs($0.coordinate.longitude - medLon) <= 60.0
+                    abs($0.coordinate.latitude - medLat) <= 22.0 && abs($0.coordinate.longitude - medLon) <= 32.0
                 }
                 framingPool = mainCluster.isEmpty ? validForFraming : mainCluster
             }
@@ -1182,14 +1173,36 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 }
             }
 
-            // 增量 Diff：已存在的同 diffKey 标注原地不动，仅移除离开视野的、添加新进入视野的
+            // 屏幕空间标签碰撞剔除：高优先级（常去/已标记/聚合）优先保留文字，碰撞的重叠标注仅保留图标
+            let prioritized = desiredByKey.values.sorted { $0.priorityScore > $1.priorityScore }
+            var occupiedLabelRects: [CGRect] = []
+            occupiedLabelRects.reserveCapacity(prioritized.count)
+            for ann in prioritized {
+                let pt = mapView.convert(ann.coordinate, toPointTo: mapView)
+                let labelRect = CGRect(x: pt.x - 46, y: pt.y + 2, width: 92, height: 28)
+                let pinRect = CGRect(x: pt.x - 16, y: pt.y - 34, width: 32, height: 34)
+                let collides = occupiedLabelRects.contains { $0.intersects(labelRect) || $0.intersects(pinRect) }
+                ann.showLabel = !collides
+                occupiedLabelRects.append(pinRect)
+                if ann.showLabel {
+                    occupiedLabelRects.append(labelRect)
+                }
+            }
+
+            // 增量 Diff：已存在的同 diffKey 标注原地更新，仅移除离开视野的、添加新进入视野的
             var existingKeys = Set<String>()
             var toRemove: [MKAnnotation] = []
             for ann in mapView.annotations {
                 if ann is MKUserLocation { continue }
-                if let diffable = ann as? DiffablePlaceAnnotation {
-                    if desiredByKey[diffable.diffKey] != nil {
+                if var diffable = ann as? DiffablePlaceAnnotation {
+                    if let desired = desiredByKey[diffable.diffKey] {
                         existingKeys.insert(diffable.diffKey)
+                        if diffable.showLabel != desired.showLabel {
+                            diffable.showLabel = desired.showLabel
+                            if let view = mapView.view(for: diffable) {
+                                configureAnnotationView(view, for: diffable)
+                            }
+                        }
                     } else {
                         toRemove.append(ann)
                     }
@@ -1208,6 +1221,27 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             }
             if !toAdd.isEmpty {
                 mapView.addAnnotations(toAdd)
+            }
+        }
+
+        private func configureAnnotationView(_ view: MKAnnotationView, for annotation: DiffablePlaceAnnotation) {
+            if let cluster = annotation as? GridClusterAnnotation {
+                let subtitle = "\(cluster.topEntity.name)\n+还有\(max(1, cluster.count - 1))条"
+                let diameter: CGFloat = cluster.count >= 100 ? 38 : (cluster.count >= 10 ? 34 : 30)
+                let pointerH: CGFloat = 5
+                let topY: CGFloat = 2
+                let tipY = topY + diameter + pointerH
+                let img = clusterBadgeImage(count: cluster.count, tint: cluster.dominantTint, label: subtitle, showLabel: cluster.showLabel)
+                view.image = img
+                view.centerOffset = CGPoint(x: 0, y: img.size.height / 2 - tipY)
+            } else if let ann = annotation as? PlaceEntityAnnotation {
+                let diameter: CGFloat = 30
+                let pointerH: CGFloat = 5
+                let topY: CGFloat = 2
+                let tipY = topY + diameter + pointerH
+                let img = singlePinImage(for: ann.entity, showLabel: ann.showLabel)
+                view.image = img
+                view.centerOffset = CGPoint(x: 0, y: img.size.height / 2 - tipY)
             }
         }
 
@@ -1245,10 +1279,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 view.annotation = cluster
                 view.canShowCallout = false
                 view.displayPriority = .required
-
-                let subtitle = "\(cluster.topEntity.name)\n+还有\(max(1, cluster.count - 1))条"
-                view.image = clusterBadgeImage(count: cluster.count, tint: cluster.dominantTint, label: subtitle)
-                view.centerOffset = CGPoint(x: 0, y: 12)
+                configureAnnotationView(view, for: cluster)
                 return view
             }
 
@@ -1259,8 +1290,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 view.annotation = ann
                 view.canShowCallout = false
                 view.displayPriority = .required
-                view.image = singlePinImage(for: ann.entity)
-                view.centerOffset = CGPoint(x: 0, y: 12)
+                configureAnnotationView(view, for: ann)
                 return view
             }
 
@@ -1294,27 +1324,79 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             }
         }
 
-        private func singlePinImage(for entity: MapPlaceEntity) -> UIImage {
-            let shortName = String(entity.name.prefix(10))
-            let sub = entity.displayCategoryTitle
-            let key = "\(entity.displaySymbol)|\(entity.isMarked)|\(shortName)|\(sub)"
+        private func drawRondBubblePin(
+            in cg: CGContext,
+            circleRect: CGRect,
+            pointerHeight: CGFloat,
+            tint: UIColor
+        ) {
+            let tipPoint = CGPoint(x: circleRect.midX, y: circleRect.maxY + pointerHeight)
+            let leftAttach = CGPoint(x: circleRect.midX - 5.2, y: circleRect.maxY - 2.2)
+            let rightAttach = CGPoint(x: circleRect.midX + 5.2, y: circleRect.maxY - 2.2)
+
+            // 白色外轮廓 + 底部小指针气泡
+            let outerPath = UIBezierPath(ovalIn: circleRect)
+            let pointerPath = UIBezierPath()
+            pointerPath.move(to: leftAttach)
+            pointerPath.addLine(to: tipPoint)
+            pointerPath.addLine(to: rightAttach)
+            pointerPath.close()
+            outerPath.append(pointerPath)
+
+            cg.saveGState()
+            cg.setShadow(offset: CGSize(width: 0, height: 2), blur: 4.5, color: UIColor.black.withAlphaComponent(0.28).cgColor)
+            UIColor.white.setFill()
+            outerPath.fill()
+            cg.restoreGState()
+
+            // 内部渐变色圆面
+            let innerRect = circleRect.insetBy(dx: 2.2, dy: 2.2)
+            let innerPath = UIBezierPath(ovalIn: innerRect)
+            cg.saveGState()
+            innerPath.addClip()
+
+            var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            let topColor: UIColor
+            let bottomColor: UIColor
+            if tint.getHue(&h, saturation: &s, brightness: &b, alpha: &a) {
+                topColor = UIColor(hue: h, saturation: max(0, s * 0.82), brightness: min(1.0, b * 1.18), alpha: a)
+                bottomColor = UIColor(hue: h, saturation: min(1.0, s * 1.08), brightness: max(0.18, b * 0.78), alpha: a)
+            } else {
+                topColor = tint
+                bottomColor = tint.withAlphaComponent(0.85)
+            }
+
+            let colors = [topColor.cgColor, tint.cgColor, bottomColor.cgColor] as CFArray
+            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 0.52, 1.0]) {
+                cg.drawLinearGradient(
+                    gradient,
+                    start: CGPoint(x: innerRect.minX, y: innerRect.minY),
+                    end: CGPoint(x: innerRect.maxX, y: innerRect.maxY),
+                    options: []
+                )
+            } else {
+                tint.setFill()
+                innerPath.fill()
+            }
+            cg.restoreGState()
+        }
+
+        private func singlePinImage(for entity: MapPlaceEntity, showLabel: Bool) -> UIImage {
+            let shortName = showLabel ? String(entity.name.prefix(10)) : ""
+            let sub = showLabel ? entity.displayCategoryTitle : ""
+            let key = "\(entity.displaySymbol)|\(entity.isMarked)|\(showLabel)|\(shortName)|\(sub)"
             if let cached = singlePinCache[key] { return cached }
 
             let circleSize: CGFloat = 30
-            let maxLabelW: CGFloat = 104
-            let totalH: CGFloat = circleSize + 28
+            let pointerH: CGFloat = 5
+            let topY: CGFloat = 2
+            let maxLabelW: CGFloat = showLabel ? 104 : (circleSize + 10)
+            let totalH: CGFloat = showLabel ? (topY + circleSize + pointerH + 28) : (topY + circleSize + pointerH + 4)
             let img = UIGraphicsImageRenderer(size: CGSize(width: maxLabelW, height: totalH)).image { ctx in
                 let cg = ctx.cgContext
-                let circleRect = CGRect(x: (maxLabelW - circleSize) / 2, y: 2, width: circleSize, height: circleSize)
+                let circleRect = CGRect(x: (maxLabelW - circleSize) / 2, y: topY, width: circleSize, height: circleSize)
 
-                cg.saveGState()
-                cg.setShadow(offset: CGSize(width: 0, height: 2), blur: 4, color: UIColor.black.withAlphaComponent(0.28).cgColor)
-                UIColor.white.setFill()
-                UIBezierPath(ovalIn: circleRect).fill()
-                cg.restoreGState()
-
-                entity.displayTint.setFill()
-                UIBezierPath(ovalIn: circleRect.insetBy(dx: 2.2, dy: 2.2)).fill()
+                drawRondBubblePin(in: cg, circleRect: circleRect, pointerHeight: pointerH, tint: entity.displayTint)
 
                 if let sym = UIImage(
                     systemName: entity.displaySymbol,
@@ -1329,51 +1411,49 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                     ))
                 }
 
-                let para = NSMutableParagraphStyle()
-                para.alignment = .center
-                para.lineBreakMode = .byTruncatingTail
+                if showLabel {
+                    let para = NSMutableParagraphStyle()
+                    para.alignment = .center
+                    para.lineBreakMode = .byTruncatingTail
 
-                let titleAttr: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 10.5, weight: .semibold),
-                    .foregroundColor: UIColor.label,
-                    .strokeColor: UIColor.systemBackground.withAlphaComponent(0.92),
-                    .strokeWidth: -3.5,
-                    .paragraphStyle: para
-                ]
-                let subAttr: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 9.5, weight: .medium),
-                    .foregroundColor: UIColor.secondaryLabel,
-                    .strokeColor: UIColor.systemBackground.withAlphaComponent(0.92),
-                    .strokeWidth: -3.0,
-                    .paragraphStyle: para
-                ]
-                (shortName as NSString).draw(in: CGRect(x: 2, y: circleRect.maxY + 2, width: maxLabelW - 4, height: 13), withAttributes: titleAttr)
-                (sub as NSString).draw(in: CGRect(x: 2, y: circleRect.maxY + 14, width: maxLabelW - 4, height: 12), withAttributes: subAttr)
+                    let titleAttr: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.systemFont(ofSize: 10.5, weight: .semibold),
+                        .foregroundColor: UIColor.label,
+                        .strokeColor: UIColor.systemBackground.withAlphaComponent(0.92),
+                        .strokeWidth: -3.5,
+                        .paragraphStyle: para
+                    ]
+                    let subAttr: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.systemFont(ofSize: 9.5, weight: .medium),
+                        .foregroundColor: UIColor.secondaryLabel,
+                        .strokeColor: UIColor.systemBackground.withAlphaComponent(0.92),
+                        .strokeWidth: -3.0,
+                        .paragraphStyle: para
+                    ]
+                    let textTop = circleRect.maxY + pointerH + 1
+                    (shortName as NSString).draw(in: CGRect(x: 2, y: textTop, width: maxLabelW - 4, height: 13), withAttributes: titleAttr)
+                    (sub as NSString).draw(in: CGRect(x: 2, y: textTop + 12, width: maxLabelW - 4, height: 12), withAttributes: subAttr)
+                }
             }
-            if singlePinCache.count > 400 { singlePinCache.removeAll(keepingCapacity: true) }
+            if singlePinCache.count > 500 { singlePinCache.removeAll(keepingCapacity: true) }
             singlePinCache[key] = img
             return img
         }
 
-        private func clusterBadgeImage(count: Int, tint: UIColor, label: String) -> UIImage {
-            let key = "\(count)|\(tint.description)|\(label)"
+        private func clusterBadgeImage(count: Int, tint: UIColor, label: String, showLabel: Bool) -> UIImage {
+            let key = "\(count)|\(tint.description)|\(showLabel)|\(showLabel ? label : "")"
             if let cached = clusterCache[key] { return cached }
 
             let diameter: CGFloat = count >= 100 ? 38 : (count >= 10 ? 34 : 30)
-            let maxW: CGFloat = 114
-            let totalH: CGFloat = diameter + 30
+            let pointerH: CGFloat = 5
+            let topY: CGFloat = 2
+            let maxW: CGFloat = showLabel ? 114 : (diameter + 10)
+            let totalH: CGFloat = showLabel ? (topY + diameter + pointerH + 28) : (topY + diameter + pointerH + 4)
             let img = UIGraphicsImageRenderer(size: CGSize(width: maxW, height: totalH)).image { ctx in
                 let cg = ctx.cgContext
-                let circleRect = CGRect(x: (maxW - diameter) / 2, y: 2, width: diameter, height: diameter)
+                let circleRect = CGRect(x: (maxW - diameter) / 2, y: topY, width: diameter, height: diameter)
 
-                cg.saveGState()
-                cg.setShadow(offset: CGSize(width: 0, height: 2), blur: 5, color: UIColor.black.withAlphaComponent(0.32).cgColor)
-                UIColor.white.setFill()
-                UIBezierPath(ovalIn: circleRect).fill()
-                cg.restoreGState()
-
-                tint.setFill()
-                UIBezierPath(ovalIn: circleRect.insetBy(dx: 2.4, dy: 2.4)).fill()
+                drawRondBubblePin(in: cg, circleRect: circleRect, pointerHeight: pointerH, tint: tint)
 
                 let numStr = "\(count)" as NSString
                 let numAttr: [NSAttributedString.Key: Any] = [
@@ -1383,19 +1463,21 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 let ns = numStr.size(withAttributes: numAttr)
                 numStr.draw(at: CGPoint(x: circleRect.midX - ns.width / 2, y: circleRect.midY - ns.height / 2), withAttributes: numAttr)
 
-                let para = NSMutableParagraphStyle()
-                para.alignment = .center
-                para.lineBreakMode = .byTruncatingTail
-                let labelAttr: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 10, weight: .semibold),
-                    .foregroundColor: UIColor.label,
-                    .strokeColor: UIColor.systemBackground.withAlphaComponent(0.92),
-                    .strokeWidth: -3.2,
-                    .paragraphStyle: para
-                ]
-                (label as NSString).draw(in: CGRect(x: 2, y: circleRect.maxY + 2, width: maxW - 4, height: 26), withAttributes: labelAttr)
+                if showLabel {
+                    let para = NSMutableParagraphStyle()
+                    para.alignment = .center
+                    para.lineBreakMode = .byTruncatingTail
+                    let labelAttr: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.systemFont(ofSize: 10, weight: .semibold),
+                        .foregroundColor: UIColor.label,
+                        .strokeColor: UIColor.systemBackground.withAlphaComponent(0.92),
+                        .strokeWidth: -3.2,
+                        .paragraphStyle: para
+                    ]
+                    (label as NSString).draw(in: CGRect(x: 2, y: circleRect.maxY + pointerH + 1, width: maxW - 4, height: 26), withAttributes: labelAttr)
+                }
             }
-            if clusterCache.count > 200 { clusterCache.removeAll(keepingCapacity: true) }
+            if clusterCache.count > 250 { clusterCache.removeAll(keepingCapacity: true) }
             clusterCache[key] = img
             return img
         }

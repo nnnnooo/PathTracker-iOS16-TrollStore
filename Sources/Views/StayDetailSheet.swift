@@ -124,6 +124,7 @@ struct StayDetailSheet: View {
         let current = liveStay
         let rule = store.placeRule(for: current)
         let activeRadius = rule?.radius ?? 150
+        let showsRadiusCircle = !(current.isFromPhotos && rule == nil)
         let ruleIsActive = rule?.isActive ?? true
         let mapCenter = rule?.coordinate ?? current.coordinate
         let isPrivate = store.isCoordinatePrivate(current.coordinate)
@@ -131,7 +132,7 @@ struct StayDetailSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    rondMapHeader(current, centerCoordinate: mapCenter, radius: activeRadius, isActive: ruleIsActive)
+                    rondMapHeader(current, centerCoordinate: mapCenter, radius: activeRadius, showsRadius: showsRadiusCircle, isActive: ruleIsActive)
 
                     rondCoreEditableCard(current)
                         .padding(.horizontal, 16)
@@ -395,7 +396,7 @@ struct StayDetailSheet: View {
 
     // MARK: - Rond Top Map Header + Floating Category Badge
 
-    private func rondMapHeader(_ current: Stay, centerCoordinate: CLLocationCoordinate2D, radius: Double, isActive: Bool) -> some View {
+    private func rondMapHeader(_ current: Stay, centerCoordinate: CLLocationCoordinate2D, radius: Double, showsRadius: Bool, isActive: Bool) -> some View {
         ZStack(alignment: .bottomTrailing) {
             ZStack(alignment: .topTrailing) {
                 RondStayRadiusMapView(
@@ -403,6 +404,7 @@ struct StayDetailSheet: View {
                     title: current.displayName,
                     subtitle: Self.regionSubtitle(current),
                     radius: radius,
+                    showsRadius: showsRadius,
                     isActive: isActive,
                     driftPoints: [],
                     isInteractive: false
@@ -420,7 +422,7 @@ struct StayDetailSheet: View {
                     HStack(spacing: 4) {
                         Image(systemName: "scope")
                             .font(.caption2.weight(.semibold))
-                        Text("\(Int(radius.rounded()))米 · 调整")
+                        Text(showsRadius ? "\(Int(radius.rounded()))米 · 调整" : "调整位置")
                             .font(.caption2.weight(.semibold).monospacedDigit())
                     }
                     .foregroundColor(.primary.opacity(0.82))
@@ -3087,6 +3089,7 @@ private struct RondStayRadiusMapView: UIViewRepresentable {
     let title: String
     let subtitle: String
     let radius: Double
+    var showsRadius: Bool = true
     let isActive: Bool
     let driftPoints: [CLLocationCoordinate2D]
     let isInteractive: Bool
@@ -3116,19 +3119,22 @@ private struct RondStayRadiusMapView: UIViewRepresentable {
     func updateUIView(_ map: MKMapView, context: Context) {
         let centerOnMap = coordinate.onMap
         let centerKey = "\(centerOnMap.latitude)|\(centerOnMap.longitude)"
-        let sig = "\(centerKey)|\(title)|\(subtitle)|\(Int(radius))|\(isActive)|\(driftPoints.count)"
+        let sig = "\(centerKey)|\(title)|\(subtitle)|\(Int(radius))|\(showsRadius)|\(isActive)|\(driftPoints.count)"
         guard context.coordinator.lastSig != sig else { return }
         let wasSet = context.coordinator.hasSetRegion
-        let radiusChanged = context.coordinator.lastRadius != Int(radius)
+        let radiusChanged = context.coordinator.lastRadius != Int(radius) || context.coordinator.lastShowsRadius != showsRadius
         let coordChanged = context.coordinator.lastCenterKey != centerKey
         context.coordinator.lastSig = sig
         context.coordinator.lastRadius = Int(radius)
+        context.coordinator.lastShowsRadius = showsRadius
         context.coordinator.lastCenterKey = centerKey
 
         map.removeOverlays(map.overlays)
-        let circle = StyledRadiusCircle(center: centerOnMap, radius: radius)
-        circle.isActiveRule = isActive
-        map.addOverlay(circle)
+        if showsRadius {
+            let circle = StyledRadiusCircle(center: centerOnMap, radius: radius)
+            circle.isActiveRule = isActive
+            map.addOverlay(circle)
+        }
 
         if !driftPoints.isEmpty {
             let overlay = DriftPointsOverlay(centerGPS: coordinate, radius: radius, gpsPoints: driftPoints)
@@ -3146,7 +3152,7 @@ private struct RondStayRadiusMapView: UIViewRepresentable {
 
         if !wasSet || radiusChanged || coordChanged {
             context.coordinator.hasSetRegion = true
-            let spanMeters = max(180, radius * 3.4)
+            let spanMeters = showsRadius ? max(180, radius * 3.4) : 260
             let region = MKCoordinateRegion(
                 center: centerOnMap,
                 latitudinalMeters: spanMeters,
@@ -3159,6 +3165,7 @@ private struct RondStayRadiusMapView: UIViewRepresentable {
     final class Coordinator: NSObject, MKMapViewDelegate {
         var lastSig = ""
         var lastRadius = 0
+        var lastShowsRadius = true
         var lastCenterKey = ""
         var hasSetRegion = false
 

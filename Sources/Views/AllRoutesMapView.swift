@@ -304,6 +304,7 @@ struct AllRoutesMapScreen: View {
 
     @State private var span: RouteSpan = .all
     @State private var kind: RouteKind = .all
+    @State private var portraitFiltersExpanded = false
     private enum ActiveSheet: Identifiable {
         case placePicker
         case visitList(RoutePlace)
@@ -518,7 +519,7 @@ struct AllRoutesMapScreen: View {
         .overlay(alignment: .top) {
             topHeader
         }
-        .safeAreaInset(edge: .bottom) {
+        .overlay(alignment: .bottom) {
             if isLoaded {
                 if isLandscape {
                     landscapeBottomControls
@@ -611,7 +612,7 @@ struct AllRoutesMapScreen: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.top, embeddedInUnifiedMap ? (isLandscape ? 46 : 56) : 8)
+        .padding(.top, embeddedInUnifiedMap ? (isLandscape ? 6 : 56) : 8)
     }
 
     @ViewBuilder
@@ -941,88 +942,114 @@ struct AllRoutesMapScreen: View {
         .padding(.horizontal, 16)
     }
 
+    private var hasActiveRouteFilter: Bool {
+        selectedPlace != nil || span != .all || kind != .all
+    }
+
     private var bottomControls: some View {
-        VStack(spacing: 10) {
-            if !allPlaces.isEmpty {
-                placeFilterRow
-            }
+        let goldTint = RouteKind.all.tint
+        return VStack(spacing: 10) {
+            if portraitFiltersExpanded {
+                VStack(spacing: 10) {
+                    if !allPlaces.isEmpty {
+                        placeFilterRow
+                    }
 
-            spanPicker
+                    spanPicker
 
-            if availableKinds.count > 2 {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(availableKinds) { option in
-                            let selected = (kind == option)
-                            Button {
-                                Haptics.selection()
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    kind = option
+                    if availableKinds.count > 2 {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(availableKinds) { option in
+                                    let selected = (kind == option)
+                                    Button {
+                                        Haptics.selection()
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            kind = option
+                                        }
+                                    } label: {
+                                        Label(option.title, systemImage: option.symbol)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundColor(selected ? .black : ctrlPrimary)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 8)
+                                            .background(
+                                                selected ? AnyShapeStyle(option.tint) : AnyShapeStyle(.ultraThinMaterial),
+                                                in: Capsule()
+                                            )
+                                            .overlay(
+                                                Capsule().stroke(selected ? Color.clear : ctrlStroke, lineWidth: 0.7)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
                                 }
-                            } label: {
-                                Label(option.title, systemImage: option.symbol)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundColor(selected ? .black : ctrlPrimary)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 9)
-                                    .background(
-                                        selected ? AnyShapeStyle(option.tint) : AnyShapeStyle(.ultraThinMaterial),
-                                        in: Capsule()
-                                    )
-                                    .overlay(
-                                        Capsule().stroke(selected ? Color.clear : ctrlStroke, lineWidth: 0.7)
-                                    )
                             }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, 16)
                         }
                     }
-                    .padding(.horizontal, 16)
                 }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            HStack(alignment: .firstTextBaseline, spacing: 20) {
+            HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(totalDistanceText)
-                        .font(.title3.weight(.bold))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                    Text("走过")
-                        .font(.caption)
-                        .foregroundColor(ctrlSecondary)
-                }
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("\(daysCount)")
-                        .font(.title3.weight(.bold))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                    Text("天")
-                        .font(.caption)
-                        .foregroundColor(ctrlSecondary)
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text(totalDistanceText)
+                            .font(.headline.weight(.bold))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        Text("\(daysCount) 天")
+                            .font(.subheadline.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundColor(ctrlSecondary)
+                            .lineLimit(1)
+                    }
+                    if let rangeText {
+                        Text(selectedPlace.map { "\($0.name) · \(rangeText)" } ?? rangeText)
+                            .font(.caption)
+                            .foregroundColor(ctrlSecondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.78)
+                    }
                 }
 
                 Spacer(minLength: 4)
 
-                if let rangeText {
-                    Text(rangeText)
-                        .font(.footnote.weight(.medium))
-                        .foregroundColor(ctrlSecondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.78)
+                Button {
+                    Haptics.selection()
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+                        portraitFiltersExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: portraitFiltersExpanded ? "chevron.down" : "line.3.horizontal.decrease.circle")
+                            .font(.caption.weight(.bold))
+                        Text(portraitFiltersExpanded ? "收起" : (hasActiveRouteFilter ? "已筛选" : "筛选"))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundColor(hasActiveRouteFilter && !portraitFiltersExpanded ? .black : ctrlPrimary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(
+                        hasActiveRouteFilter && !portraitFiltersExpanded ? AnyShapeStyle(goldTint) : AnyShapeStyle(ctrlPillBg),
+                        in: Capsule()
+                    )
                 }
+                .buttonStyle(.plain)
             }
             .foregroundColor(ctrlPrimary)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
                     .stroke(ctrlStroke, lineWidth: 0.8)
             )
+            .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
             .padding(.horizontal, 16)
         }
-        .padding(.bottom, 8)
+        .padding(.bottom, 10)
     }
 
     private var spanPicker: some View {
@@ -1388,7 +1415,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         map.isPitchEnabled = false
         map.showsCompass = false
         map.showsScale = false
-        map.layoutMargins = UIEdgeInsets(top: 56, left: 8, bottom: 180, right: 8)
+        map.layoutMargins = .zero
         captureProxy.mapView = map
         if let initialRegion {
             map.setRegion(initialRegion, animated: false)
@@ -1486,7 +1513,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
                 drawnKey = nil
             }
 
-            let padding = UIEdgeInsets(top: 22, left: 26, bottom: 22, right: 26)
+            let padding = UIEdgeInsets(top: 56, left: 24, bottom: 68, right: 24)
             if !framed, !lines.isEmpty {
                 framed = true
                 map.setVisibleMapRect(fitsWhole ? Self.whole(lines) : Self.framing(lines), edgePadding: padding, animated: atHome)
@@ -1600,19 +1627,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         }
 
         private static func whole(_ lines: [AllRoutesMapScreen.AtlasLine]) -> MKMapRect {
-            let ground = lines.filter { $0.mode != .flying }
-            var rect = MKMapRect.null
-            for line in (ground.isEmpty ? lines : ground) {
-                for c in [
-                    CLLocationCoordinate2D(latitude: line.minLat, longitude: line.minLon),
-                    CLLocationCoordinate2D(latitude: line.maxLat, longitude: line.maxLon)
-                ] {
-                    rect = rect.union(MKMapRect(origin: MKMapPoint(c), size: MKMapSize(width: 0, height: 0)))
-                }
-            }
-            let minimum = 1_500 * MKMapPointsPerMeterAtLatitude(rect.origin.coordinate.latitude)
-            guard rect.width < minimum, rect.height < minimum else { return rect }
-            return MKMapRect(x: rect.midX - minimum / 2, y: rect.midY - minimum / 2, width: minimum, height: minimum)
+            return framing(lines)
         }
 
         private static func busiestPlace(_ lines: [AllRoutesMapScreen.AtlasLine]) -> MKMapRect {
@@ -1635,7 +1650,12 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
 
         private static func framing(_ lines: [AllRoutesMapScreen.AtlasLine]) -> MKMapRect {
             let ground = lines.filter { $0.mode != .flying }
-            let pool = ground.isEmpty ? lines : ground
+            let rawPool = ground.isEmpty ? lines : ground
+            let pool = rawPool.filter {
+                abs($0.minLat) <= 85 && abs($0.maxLat) <= 85
+                    && abs($0.minLon) <= 180 && abs($0.maxLon) <= 180
+                    && !(abs($0.minLat) < 0.5 && abs($0.minLon) < 0.5 && abs($0.maxLat) < 0.5 && abs($0.maxLon) < 0.5)
+            }
             guard !pool.isEmpty else { return MKMapRect.world }
 
             let allMinLat = pool.map(\.minLat).min() ?? 0
@@ -1645,7 +1665,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
 
             let target: [AllRoutesMapScreen.AtlasLine]
             let medLat: Double
-            if (allMaxLon - allMinLon) <= 120 && (allMaxLat - allMinLat) <= 70 {
+            if (allMaxLon - allMinLon) <= 50 && (allMaxLat - allMinLat) <= 32 {
                 target = pool
                 medLat = (allMinLat + allMaxLat) / 2
             } else {
@@ -1654,7 +1674,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
                 medLat = lats[lats.count / 2]
                 let medLon = lons[lons.count / 2]
                 let main = pool.filter {
-                    abs(($0.minLat + $0.maxLat) / 2 - medLat) < 40 && abs(($0.minLon + $0.maxLon) / 2 - medLon) < 70
+                    abs(($0.minLat + $0.maxLat) / 2 - medLat) <= 22 && abs(($0.minLon + $0.maxLon) / 2 - medLon) <= 32
                 }
                 target = main.isEmpty ? pool : main
             }

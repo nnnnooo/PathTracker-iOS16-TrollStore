@@ -1453,30 +1453,130 @@ final class DataStore: ObservableObject {
         var errorMessage: String?
     }
 
-    /// 异步覆盖恢复备份（带可视化进度回调，避免主线程无响应）
+    struct BackupSummary: Sendable {
+        let chunkCount: Int
+        let stayCount: Int
+        let tripCount: Int
+        let placeRuleCount: Int
+        let privacyZoneCount: Int
+        let hasChinaRegions: Bool
+        let hasPassportAndExtras: Bool
+        let earliestDate: Date?
+        let latestDate: Date?
+    }
+
+    nonisolated static func inspectBackupSummary(at url: URL) -> BackupSummary? {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return nil
+        }
+        defer { sqlite3_close(db) }
+
+        let chunkCount = queryTableCount(db: db, table: "track_chunks") ?? 0
+        let stayCount = queryTableCount(db: db, table: "stays") ?? 0
+        let tripCount = queryTableCount(db: db, table: "trips") ?? 0
+        let placeRuleCount = queryTableCount(db: db, table: "place_rules") ?? 0
+        let privacyZoneCount = queryTableCount(db: db, table: "privacy_zones") ?? 0
+
+        var hasChinaRegions = false
+        var hasPassportAndExtras = false
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT key FROM app_backup_state;", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let cStr = sqlite3_column_text(stmt, 0) {
+                    let k = String(cString: cStr)
+                    if k == "china_regions" { hasChinaRegions = true }
+                    if ["visas", "border_overrides", "must_see", "blind_box"].contains(k) {
+                        hasPassportAndExtras = true
+                    }
+                }
+            }
+        }
+        sqlite3_finalize(stmt)
+
+        func minMaxTimestamp(sql: String) -> (Date?, Date?) {
+            var s: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &s, nil) == SQLITE_OK else { return (nil, nil) }
+            defer { sqlite3_finalize(s) }
+            guard sqlite3_step(s) == SQLITE_ROW else { return (nil, nil) }
+            let lo = sqlite3_column_type(s, 0) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(s, 0))
+            let hi = sqlite3_column_type(s, 1) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(s, 1))
+            return (lo, hi)
+        }
+
+        let (cMin, cMax) = minMaxTimestamp(sql: "SELECT MIN(start_date), MAX(end_date) FROM track_chunks;")
+        let (sMin, sMax) = minMaxTimestamp(sql: "SELECT MIN(arrival), MAX(COALESCE(departure, arrival)) FROM stays;")
+        let (tMin, tMax) = minMaxTimestamp(sql: "SELECT MIN(start_date), MAX(COALESCE(end_date, start_date)) FROM trips;")
+        let earliest = [cMin, sMin, tMin].compactMap { $0 }.min()
+        let latest = [cMax, sMax, tMax].compactMap { $0 }.max()
+
+        return BackupSummary(
+            chunkCount: chunkCount,
+            stayCount: stayCount,
+            tripCount: tripCount,
+            placeRuleCount: placeRuleCount,
+            privacyZoneCount: privacyZoneCount,
+            hasChinaRegions: hasChinaRegions,
+            hasPassportAndExtras: hasPassportAndExtras,
+            earliestDate: earliest,
+            latestDate: latest
+        )
+    }
+
+    /// 异步覆盖恢复备份（支持按类别与时间段局部覆盖，或全库原子替换）
     func restoreBackupAsync(
         from sourceURL: URL,
+        scope: BackupScope = .all,
+        dateRange: ClosedRange<Date>? = nil,
         onProgress: @escaping @MainActor (Double, String) -> Void
     ) async -> (success: Bool, errorMessage: String?) {
-        onProgress(0.10, "正在校验备份数据库…")
-        await Task.yield()
-        try? await Task.sleep(nanoseconds: 60_000_000)
+        if scope == .all && dateRange == nil {
+            onProgress(0.10, "正在校验备份数据库…")
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 60_000_000)
 
-        onProgress(0.40, "正在替换并重载本地数据…")
-        await Task.yield()
+            onProgress(0.40, "正在替换并重载本地数据…")
+            await Task.yield()
 
-        let result = restoreBackup(from: sourceURL)
-        if result.success {
-            onProgress(1.0, "覆盖恢复完成")
+            let result = restoreBackup(from: sourceURL)
+            if result.success {
+                onProgress(1.0, "覆盖恢复完成")
+            }
+            return result
         }
-        return result
+
+        guard !scope.isEmpty else {
+            return (false, "请至少选择一项需要恢复的数据类别。")
+        }
+
+        onProgress(0.08, "正在清理所选范围内的旧数据…")
+        await Task.yield()
+        createAutoBackup(reason: .beforeRestore, skipIfEmpty: true)
+        _ = deleteData(scope: scope, dateRange: dateRange, skipAutoBackup: true)
+
+        let mergeRes = await mergeBackupAsync(
+            from: sourceURL,
+            scope: scope,
+            dateRange: dateRange
+        ) { prog, msg in
+            onProgress(0.15 + prog * 0.85, msg)
+        }
+        return (mergeRes.success, mergeRes.success ? nil : mergeRes.summary)
     }
 
     /// 异步合并恢复备份：后台线程读取解析源 SQLite，主线程分批写入并实时更新进度条
     func mergeBackupAsync(
         from sourceURL: URL,
+        scope: BackupScope = .all,
+        dateRange: ClosedRange<Date>? = nil,
         onProgress: @escaping @MainActor (Double, String) -> Void
     ) async -> (success: Bool, summary: String) {
+        guard !scope.isEmpty else {
+            return (false, "请至少选择一项需要恢复的数据类别。")
+        }
         onProgress(0.05, "正在读取备份文件…")
         await Task.yield()
 
@@ -1508,7 +1608,7 @@ final class DataStore: ObservableObject {
         let hasLocalOpenStay = stays.contains(where: { $0.departure == nil })
 
         // 1. 后台线程读取源 SQLite
-        let payload: ParsedBackupPayload = await Task.detached(priority: .userInitiated) {
+        var payload: ParsedBackupPayload = await Task.detached(priority: .userInitiated) {
             Self.readBackupPayloadForMerge(
                 tempURL: tempURL,
                 fallbackModified: fallbackModified,
@@ -1526,6 +1626,39 @@ final class DataStore: ObservableObject {
 
         if let err = payload.errorMessage {
             return (false, err)
+        }
+
+        if !scope.contains(.tracks) {
+            payload.chunks = []
+        } else if let range = dateRange {
+            payload.chunks = payload.chunks.filter { $0.endDate >= range.lowerBound && $0.startDate <= range.upperBound }
+        }
+
+        if !scope.contains(.stays) {
+            payload.stays = []
+        } else if let range = dateRange {
+            payload.stays = payload.stays.filter { ($0.departure ?? $0.arrival) >= range.lowerBound && $0.arrival <= range.upperBound }
+        }
+
+        if !scope.contains(.trips) {
+            payload.trips = []
+        } else if let range = dateRange {
+            payload.trips = payload.trips.filter { ($0.endDate ?? $0.startDate) >= range.lowerBound && $0.startDate <= range.upperBound }
+        }
+
+        if !scope.contains(.placesAndPrivacy) {
+            payload.privacyZones = []
+            payload.placeRules = []
+        }
+
+        if !scope.contains(.chinaRegions) {
+            payload.auxBlobs.removeValue(forKey: "china_regions")
+        }
+
+        if !scope.contains(.passportAndExtras) {
+            for key in ["visas", "border_overrides", "must_see", "blind_box", "place_category_prefs", "calendar_exported_ids", "anti_drift_config", "visit_rules", "deleted_photo_visits", "user_prefs"] {
+                payload.auxBlobs.removeValue(forKey: key)
+            }
         }
 
         // 写入主库前自动保存一份本地快照
@@ -2437,6 +2570,115 @@ final class DataStore: ObservableObject {
             ud.removeObject(forKey: key)
         }
         Task { await StintPhotoFetcher.shared.invalidateCaches() }
+    }
+
+    @discardableResult
+    func deleteData(
+        scope: BackupScope,
+        dateRange: ClosedRange<Date>? = nil,
+        skipAutoBackup: Bool = false
+    ) -> (chunks: Int, stays: Int, trips: Int) {
+        if scope == .all && dateRange == nil {
+            let counts = (chunks.count, stays.count, trips.count)
+            deleteAllData()
+            return counts
+        }
+        guard !scope.isEmpty else { return (0, 0, 0) }
+        if !skipAutoBackup {
+            createAutoBackup(reason: .beforeBatchDelete, skipIfEmpty: true)
+        }
+
+        var removedChunks = 0
+        var removedStays = 0
+        var removedTrips = 0
+
+        if scope.contains(.tracks) {
+            if let range = dateRange {
+                let startTS = range.lowerBound.timeIntervalSince1970
+                let endTS = range.upperBound.timeIntervalSince1970
+                execute("DELETE FROM track_chunks WHERE end_date >= \(startTS) AND start_date <= \(endTS);")
+                let before = chunks.count
+                chunks.removeAll { $0.endDate >= range.lowerBound && $0.startDate <= range.upperBound }
+                removedChunks = before - chunks.count
+            } else {
+                removedChunks = chunks.count
+                execute("DELETE FROM track_chunks;")
+                chunks = []
+            }
+            cachedDayChunks.removeAll()
+        }
+
+        if scope.contains(.stays) {
+            if let range = dateRange {
+                let startTS = range.lowerBound.timeIntervalSince1970
+                let endTS = range.upperBound.timeIntervalSince1970
+                execute("DELETE FROM stays WHERE COALESCE(departure, arrival) >= \(startTS) AND arrival <= \(endTS);")
+                let before = stays.count
+                stays.removeAll { ($0.departure ?? $0.arrival) >= range.lowerBound && $0.arrival <= range.upperBound }
+                removedStays = before - stays.count
+            } else {
+                removedStays = stays.count
+                execute("DELETE FROM stays;")
+                DeletedPhotoVisits.clear()
+                stays = []
+            }
+            cachedDayStays.removeAll()
+        }
+
+        if scope.contains(.trips) {
+            if let range = dateRange {
+                let startTS = range.lowerBound.timeIntervalSince1970
+                let endTS = range.upperBound.timeIntervalSince1970
+                execute("DELETE FROM trips WHERE COALESCE(end_date, start_date) >= \(startTS) AND start_date <= \(endTS);")
+                let before = trips.count
+                trips.removeAll { ($0.endDate ?? $0.startDate) >= range.lowerBound && $0.startDate <= range.upperBound }
+                removedTrips = before - trips.count
+            } else {
+                removedTrips = trips.count
+                execute("DELETE FROM trips;")
+                trips = []
+            }
+        }
+
+        if scope.contains(.placesAndPrivacy) {
+            execute("DELETE FROM place_rules;")
+            execute("DELETE FROM privacy_zones;")
+            placeRules = []
+            privacyZones = []
+        }
+
+        if scope.contains(.chinaRegions) {
+            execute("DELETE FROM app_backup_state WHERE key = 'china_regions';")
+            ChinaRegionsStore.shared.clearAll()
+        }
+
+        if scope.contains(.passportAndExtras) {
+            execute("DELETE FROM app_backup_state WHERE key IN ('visas','border_overrides','must_see','blind_box','place_category_prefs','calendar_exported_ids','anti_drift_config','visit_rules','deleted_photo_visits','user_prefs');")
+            VisaStore.shared.replaceAll([])
+            BorderStampOverrides.save(BorderStampOverridePayload())
+            BorderStampOverrideStore.shared.bump()
+            MustSeeUserStore.shared.clearAll()
+            BlindBoxStore.shared.replaceAll([])
+            CalendarExportService.shared.restoreFromBackup([], merge: false)
+            PlaceCategoryPreferences.shared.resetAll()
+            ProfileAvatarStore.shared.removeAvatar()
+            let ud = UserDefaults.standard
+            for key in [
+                "wt16.profile.name",
+                "wt16.profile.subtitle",
+                "wt16.profile.nationality",
+                "wt16.passport.theme",
+                "wt16.trips.dismissedDiscovered",
+                "wt16.journey.route"
+            ] {
+                ud.removeObject(forKey: key)
+            }
+        }
+
+        if scope.contains(.stays) || scope.contains(.tracks) {
+            Task { await StintPhotoFetcher.shared.invalidateCaches() }
+        }
+        return (removedChunks, removedStays, removedTrips)
     }
 
     // MARK: - Queries

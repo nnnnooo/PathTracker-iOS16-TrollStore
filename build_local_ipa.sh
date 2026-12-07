@@ -5,7 +5,7 @@ SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 REPO_ROOT="$( cd "$SCRIPT_DIR/.." && pwd )"
 BUNDLE_ID="${BUNDLE_ID:-com.waytrace.ios16}"
 APP_NAME="${APP_NAME:-漫迹16}"
-APP_VERSION="${APP_VERSION:-1.9.4}"
+APP_VERSION="${APP_VERSION:-1.9.5}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(date +%y%m%d%H%M)}"
 if [ -z "${IPA_NAME:-}" ]; then
     if [[ "$BUNDLE_ID" == *.test ]]; then

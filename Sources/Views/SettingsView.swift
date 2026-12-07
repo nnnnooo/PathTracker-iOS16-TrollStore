@@ -55,6 +55,7 @@ struct SettingsView: View {
         case addVisit
         case backupExport
         case gpxExport
+        case selectiveDelete
         case picker(ImportKind)
         case restoreMode(RestoreModeRequest)
         case share(ShareFileItem)
@@ -70,6 +71,7 @@ struct SettingsView: View {
             case .addVisit: return "addVisit"
             case .backupExport: return "backupExport"
             case .gpxExport: return "gpxExport"
+            case .selectiveDelete: return "selectiveDelete"
             case .picker(let kind): return "picker.\(kind.id)"
             case .restoreMode(let req): return "restoreMode.\(req.id.uuidString)"
             case .share(let item): return "share.\(item.id.uuidString)"
@@ -169,24 +171,42 @@ struct SettingsView: View {
                             activeSheet = nil
                         }
                     )
+                case .selectiveDelete:
+                    SelectiveDeleteSheet { scope, dateRange in
+                        if scope.contains(.stays) {
+                            tagger.cancelAll()
+                        }
+                        if scope == .all && dateRange == nil {
+                            retagged = false
+                            store.deleteAllData()
+                            engine.reloadAfterClear()
+                            alertMessage = "已清空全部本机数据（清空前已自动创建本地快照）。"
+                        } else {
+                            let removed = store.deleteData(scope: scope, dateRange: dateRange)
+                            engine.reloadAfterRestore()
+                            alertMessage = "已删除所选数据（清理 \(removed.chunks) 段轨迹、\(removed.stays) 个地点、\(removed.trips) 段旅程）。"
+                        }
+                        Haptics.success()
+                    }
                 case .restoreMode(let request):
                     BackupRestoreModeSheet(
+                        fileURL: request.fileURL,
                         fileName: request.originalName,
                         fileSize: request.fileSize,
                         chunkCount: store.chunks.count,
                         stayCount: store.stays.count,
-                        onMerge: {
+                        onMerge: { scope, dateRange in
                             activeSheet = nil
                             Task { @MainActor in
                                 await PresentationScheduler.waitUntilIdle()
-                                await runMergeRestore(from: request.fileURL, cleanupAfter: true)
+                                await runMergeRestore(from: request.fileURL, scope: scope, dateRange: dateRange, cleanupAfter: true)
                             }
                         },
-                        onOverwrite: {
+                        onOverwrite: { scope, dateRange in
                             activeSheet = nil
                             Task { @MainActor in
                                 await PresentationScheduler.waitUntilIdle()
-                                await runOverwriteRestore(from: request.fileURL, cleanupAfter: true)
+                                await runOverwriteRestore(from: request.fileURL, scope: scope, dateRange: dateRange, cleanupAfter: true)
                             }
                         },
                         onCancel: {
@@ -697,12 +717,12 @@ struct SettingsView: View {
 
             Section {
                 Button(role: .destructive) {
-                    activeDialog = .clearConfirm
+                    activeSheet = .selectiveDelete
                 } label: {
-                    SettingsRowLabel(title: "删除所有数据", symbol: "trash.fill", color: .red, titleColor: .red)
+                    SettingsRowLabel(title: "删除数据…", symbol: "trash.fill", color: .red, titleColor: .red)
                 }
             } footer: {
-                Text("清空本机全部轨迹、地点、旅程和隐私区域，操作不可恢复。")
+                Text("支持按类别与时间范围选择性删除，也可一键清空全部数据；删除前会自动创建本地安全快照。")
             }
         }
         .navigationTitle("备份与恢复")
@@ -1525,14 +1545,14 @@ struct SettingsView: View {
 
 
 
-    private func runMergeRestore(from url: URL, cleanupAfter: Bool = false) async {
+    private func runMergeRestore(from url: URL, scope: DataStore.BackupScope = .all, dateRange: ClosedRange<Date>? = nil, cleanupAfter: Bool = false) async {
         guard blockingTaskTitle == nil else { return }
         defer { if cleanupAfter { try? FileManager.default.removeItem(at: url) } }
         Haptics.selection()
         blockingTaskTitle = "正在合并恢复备份"
         blockingTaskProgress = 0.05
         blockingTaskDetail = "正在准备读取备份文件…"
-        let res = await store.mergeBackupAsync(from: url) { prog, msg in
+        let res = await store.mergeBackupAsync(from: url, scope: scope, dateRange: dateRange) { prog, msg in
             blockingTaskProgress = prog
             blockingTaskDetail = msg
         }
@@ -1549,14 +1569,14 @@ struct SettingsView: View {
         alertMessage = res.summary
     }
 
-    private func runOverwriteRestore(from url: URL, cleanupAfter: Bool = false) async {
+    private func runOverwriteRestore(from url: URL, scope: DataStore.BackupScope = .all, dateRange: ClosedRange<Date>? = nil, cleanupAfter: Bool = false) async {
         guard blockingTaskTitle == nil else { return }
         defer { if cleanupAfter { try? FileManager.default.removeItem(at: url) } }
         Haptics.selection()
         blockingTaskTitle = "正在覆盖恢复备份"
         blockingTaskProgress = 0.08
         blockingTaskDetail = "正在校验备份文件…"
-        let res = await store.restoreBackupAsync(from: url) { prog, msg in
+        let res = await store.restoreBackupAsync(from: url, scope: scope, dateRange: dateRange) { prog, msg in
             blockingTaskProgress = prog
             blockingTaskDetail = msg
         }
@@ -1935,103 +1955,195 @@ private struct FailedStayRow: View {
 }
 
 private struct BackupRestoreModeSheet: View {
+    let fileURL: URL
     let fileName: String
     let fileSize: Int64?
     let chunkCount: Int
     let stayCount: Int
-    let onMerge: () -> Void
-    let onOverwrite: () -> Void
+    let onMerge: (DataStore.BackupScope, ClosedRange<Date>?) -> Void
+    let onOverwrite: (DataStore.BackupScope, ClosedRange<Date>?) -> Void
     let onCancel: () -> Void
 
     @State private var didChoose = false
+    @State private var summary: DataStore.BackupSummary?
+    @State private var showScopeFilter = false
+    @State private var includeTracks = true
+    @State private var includeStays = true
+    @State private var includeTrips = true
+    @State private var includeChinaRegions = true
+    @State private var includePlacesAndPrivacy = true
+    @State private var includePassportAndExtras = true
+    @State private var preset: TransferDatePreset = .all
+    @State private var customStart: Date = Date()
+    @State private var customEnd: Date = Date()
 
     private var formattedSize: String? {
         guard let fileSize, fileSize > 0 else { return nil }
         return ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
     }
 
+    private var selectedScope: DataStore.BackupScope {
+        var scope: DataStore.BackupScope = []
+        if includeTracks { scope.insert(.tracks) }
+        if includeStays { scope.insert(.stays) }
+        if includeTrips { scope.insert(.trips) }
+        if includeChinaRegions { scope.insert(.chinaRegions) }
+        if includePlacesAndPrivacy { scope.insert(.placesAndPrivacy) }
+        if includePassportAndExtras { scope.insert(.passportAndExtras) }
+        return scope
+    }
+
+    private var activeDateRange: ClosedRange<Date>? {
+        preset.resolvedRange(customStart: customStart, customEnd: customEnd)
+    }
+
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
-                VStack(spacing: 8) {
-                    Image(systemName: "externaldrive.badge.timemachine")
-                        .font(.system(size: 36, weight: .semibold))
-                        .foregroundColor(.teal)
-                    Text("选择备份恢复方式")
-                        .font(.title3.bold())
-                    Text(formattedSize.map { "\(fileName)（\($0)）" } ?? fileName)
-                        .font(.caption.monospacedDigit())
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text("当前设备已有 \(chunkCount) 段轨迹与 \(stayCount) 条到访记录。推荐使用「合并恢复」，避免覆盖今天刚记录的轨迹。")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.top, 2)
-                }
-                .padding(.top, 8)
-
-                VStack(spacing: 10) {
-                    Button {
-                        didChoose = true
-                        onMerge()
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "arrow.triangle.merge")
-                                .font(.title3.weight(.semibold))
-                                .foregroundColor(.white)
-                                .frame(width: 34)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("合并恢复（推荐）")
-                                    .font(.headline)
-                                    .foregroundColor(.white)
-                                Text("保留本机今日与已有记录，增量合并备份内容")
-                                    .font(.caption)
-                                    .foregroundColor(.white.opacity(0.86))
-                            }
-                            Spacer()
+            ScrollView {
+                VStack(spacing: 16) {
+                    VStack(spacing: 8) {
+                        Image(systemName: "externaldrive.badge.timemachine")
+                            .font(.system(size: 36, weight: .semibold))
+                            .foregroundColor(.teal)
+                        Text("选择备份恢复方式")
+                            .font(.title3.bold())
+                        Text(formattedSize.map { "\(fileName)（\($0)）" } ?? fileName)
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if let summary {
+                            Text("备份包含 \(summary.chunkCount) 段轨迹、\(summary.stayCount) 个地点、\(summary.tripCount) 段旅程（\(TransferDatePreset.formatSpan(summary.earliestDate, summary.latestDate))）")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 13)
-                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        Text("当前设备已有 \(chunkCount) 段轨迹与 \(stayCount) 条到访记录。推荐使用「合并恢复」，避免覆盖今天刚记录的轨迹。")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 2)
                     }
-                    .buttonStyle(.plain)
+                    .padding(.top, 8)
 
-                    Button {
-                        didChoose = true
-                        onOverwrite()
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "arrow.counterclockwise.circle.fill")
-                                .font(.title3.weight(.semibold))
-                                .foregroundColor(.red)
-                                .frame(width: 34)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("完全覆盖恢复")
-                                    .font(.headline)
+                    VStack(spacing: 10) {
+                        Button {
+                            didChoose = true
+                            onMerge(selectedScope, activeDateRange)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "arrow.triangle.merge")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundColor(.white)
+                                    .frame(width: 34)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("合并恢复（推荐）")
+                                        .font(.headline)
+                                        .foregroundColor(.white)
+                                    Text("保留本机今日与已有记录，增量合并所选备份内容")
+                                        .font(.caption)
+                                        .foregroundColor(.white.opacity(0.88))
+                                        .multilineTextAlignment(.leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 4)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
+                            .background(selectedScope.isEmpty ? Color.gray : Color.accentColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(selectedScope.isEmpty)
+
+                        Button {
+                            didChoose = true
+                            onOverwrite(selectedScope, activeDateRange)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "arrow.counterclockwise.circle.fill")
+                                    .font(.title3.weight(.semibold))
                                     .foregroundColor(.red)
-                                Text("清空本机所有数据并完全替换为备份文件")
+                                    .frame(width: 34)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(selectedScope == .all && activeDateRange == nil ? "完全覆盖恢复" : "局部覆盖恢复（替换所选范围）")
+                                        .font(.headline)
+                                        .foregroundColor(.red)
+                                    Text(selectedScope == .all && activeDateRange == nil ? "清空本机所有数据并完全替换为备份文件" : "先清理本机所选类别与时间段的数据，再写入备份对应内容")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                        .multilineTextAlignment(.leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 4)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .stroke(Color.red.opacity(0.28), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(selectedScope.isEmpty)
+                    }
+
+                    VStack(spacing: 0) {
+                        Button {
+                            Haptics.selection()
+                            withAnimation(.easeInOut(duration: 0.2)) { showScopeFilter.toggle() }
+                        } label: {
+                            HStack {
+                                Label("筛选恢复类别与时间", systemImage: "line.3.horizontal.decrease.circle")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                Text(selectedScope == .all && activeDateRange == nil ? "全部" : selectedScope.shortLabel)
                                     .font(.caption)
                                     .foregroundColor(.secondary)
+                                Image(systemName: "chevron.down")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.secondary)
+                                    .rotationEffect(.degrees(showScopeFilter ? 180 : 0))
                             }
-                            Spacer()
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 13)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .stroke(Color.red.opacity(0.28), lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
+                        .buttonStyle(.plain)
 
-                Spacer(minLength: 0)
+                        if showScopeFilter {
+                            Divider().padding(.leading, 14)
+                            VStack(spacing: 10) {
+                                Toggle("轨迹片段", isOn: $includeTracks)
+                                Toggle("停留点位", isOn: $includeStays)
+                                Toggle("旅程与记录", isOn: $includeTrips)
+                                Toggle("中国省市县点亮", isOn: $includeChinaRegions)
+                                Toggle("地点规则与隐私区域", isOn: $includePlacesAndPrivacy)
+                                Toggle("护照、签证、此生必去与偏好", isOn: $includePassportAndExtras)
+
+                                if selectedScope.hasTimeFilteredData {
+                                    Divider()
+                                    TransferDateRangeRows(
+                                        preset: $preset,
+                                        customStart: $customStart,
+                                        customEnd: $customEnd,
+                                        defaultStart: summary?.earliestDate ?? Date(),
+                                        defaultEnd: summary?.latestDate ?? Date()
+                                    )
+                                }
+                            }
+                            .font(.subheadline)
+                            .padding(14)
+                        }
+                    }
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 20)
             }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 16)
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -2041,13 +2153,22 @@ private struct BackupRestoreModeSheet: View {
                     }
                 }
             }
+            .task {
+                let url = fileURL
+                let loaded = await Task.detached(priority: .userInitiated) {
+                    DataStore.inspectBackupSummary(at: url)
+                }.value
+                summary = loaded
+                if let lo = loaded?.earliestDate { customStart = lo }
+                if let hi = loaded?.latestDate { customEnd = hi }
+            }
             .onDisappear {
                 if !didChoose {
                     onCancel()
                 }
             }
         }
-        .presentationDetents([.height(350)])
+        .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }
 }
@@ -4094,6 +4215,7 @@ private struct AmapPOISettingsView: View {
 
     @State private var includePhotoStays = false
     @State private var onlyMissingPlaceName = false
+    @State private var onlySystemFailed = false
     @State private var showBatchConfirm = false
     @State private var batchResult: PlaceTagger.AmapBatchRefreshResult?
 
@@ -4108,7 +4230,8 @@ private struct AmapPOISettingsView: View {
     private var candidateCount: Int {
         tagger.amapRefreshCandidates(
             includePhotoStays: includePhotoStays,
-            onlyMissingPlaceName: onlyMissingPlaceName
+            onlyMissingPlaceName: onlyMissingPlaceName,
+            onlySystemFailed: onlySystemFailed
         ).count
     }
 
@@ -4218,6 +4341,12 @@ private struct AmapPOISettingsView: View {
                 .disabled(tagger.isAmapBatchRefreshing)
                 .onChange(of: onlyMissingPlaceName) { _ in Haptics.selection() }
 
+                Toggle(isOn: $onlySystemFailed) {
+                    SettingsRowLabel(title: "仅识别系统识别失败的地点", symbol: "exclamationmark.triangle.fill", color: .red)
+                }
+                .disabled(tagger.isAmapBatchRefreshing)
+                .onChange(of: onlySystemFailed) { _ in Haptics.selection() }
+
                 if tagger.isAmapBatchRefreshing {
                     VStack(alignment: .leading, spacing: 8) {
                         if let prog = tagger.amapBatchProgress, prog.total > 0 {
@@ -4304,10 +4433,12 @@ private struct AmapPOISettingsView: View {
                 batchResult = nil
                 let includePhotos = includePhotoStays
                 let onlyMissing = onlyMissingPlaceName
+                let onlyFailed = onlySystemFailed
                 Task {
                     let res = await tagger.batchRefreshChinaStaysWithAmap(
                         includePhotoStays: includePhotos,
-                        onlyMissingPlaceName: onlyMissing
+                        onlyMissingPlaceName: onlyMissing,
+                        onlySystemFailed: onlyFailed
                     )
                     await MainActor.run {
                         batchResult = res

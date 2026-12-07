@@ -600,7 +600,7 @@ enum PhotoFootprints {
         let newStays = found.2.map { visit in
             Stay(
                 arrival: visit.start,
-                departure: max(visit.end, visit.start.addingTimeInterval(60)),
+                departure: visit.shots <= 1 ? visit.start : max(visit.end, visit.start.addingTimeInterval(60)),
                 coordinate: visit.coordinate,
                 sampleCount: visit.shots,
                 sourceRaw: source
@@ -679,7 +679,7 @@ enum PhotoFootprints {
         let newStays = freshVisits.map { visit in
             Stay(
                 arrival: visit.start,
-                departure: max(visit.end, visit.start.addingTimeInterval(60)),
+                departure: visit.shots <= 1 ? visit.start : max(visit.end, visit.start.addingTimeInterval(60)),
                 coordinate: visit.coordinate,
                 sampleCount: visit.shots,
                 sourceRaw: source
