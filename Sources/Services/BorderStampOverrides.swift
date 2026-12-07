@@ -68,14 +68,13 @@ enum BorderStampOverrides {
         }
     }
 
-    /// 合并恢复护照印章调整（同步备份中的修改、隐藏与手动印章）
+    /// 合并恢复护照印章调整（尊重本机已有的用户编辑与隐藏状态，仅补充本机缺失项）
     static func merge(_ incoming: BorderStampOverridePayload) {
         var current = load()
-        current.hiddenAutoIDs.formUnion(incoming.hiddenAutoIDs)
-        for (id, rec) in incoming.editedAuto {
+        for (id, rec) in incoming.editedAuto where current.editedAuto[id] == nil && !current.hiddenAutoIDs.contains(id) {
             current.editedAuto[id] = rec
-            current.hiddenAutoIDs.remove(id)
         }
+        current.hiddenAutoIDs.formUnion(incoming.hiddenAutoIDs.filter { current.editedAuto[$0] == nil })
         var existingManualIDs = Set(current.manualStamps.map(\.id))
         for stamp in incoming.manualStamps where existingManualIDs.insert(stamp.id).inserted {
             current.manualStamps.append(stamp)

@@ -1468,6 +1468,13 @@ final class DataStore: ObservableObject {
     nonisolated static func inspectBackupSummary(at url: URL) -> BackupSummary? {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return nil }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        let header = (try? handle.read(upToCount: 16)) ?? Data()
+        try? handle.close()
+        guard header == Data("SQLite format 3\0".utf8) else { return nil }
+
         var db: OpaquePointer?
         guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
             if let db { sqlite3_close(db) }
@@ -1475,8 +1482,27 @@ final class DataStore: ObservableObject {
         }
         defer { sqlite3_close(db) }
 
-        let chunkCount = queryTableCount(db: db, table: "track_chunks") ?? 0
-        let stayCount = queryTableCount(db: db, table: "stays") ?? 0
+        var tableNames = Set<String>()
+        var tblStmt: OpaquePointer?
+        if sqlite3_prepare_v2(
+            db,
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('track_chunks','stays');",
+            -1,
+            &tblStmt,
+            nil
+        ) == SQLITE_OK {
+            while sqlite3_step(tblStmt) == SQLITE_ROW {
+                if let cStr = sqlite3_column_text(tblStmt, 0) {
+                    tableNames.insert(String(cString: cStr))
+                }
+            }
+        }
+        sqlite3_finalize(tblStmt)
+        guard tableNames.contains("track_chunks"), tableNames.contains("stays"),
+              let chunkCount = queryTableCount(db: db, table: "track_chunks"),
+              let stayCount = queryTableCount(db: db, table: "stays") else {
+            return nil
+        }
         let tripCount = queryTableCount(db: db, table: "trips") ?? 0
         let placeRuleCount = queryTableCount(db: db, table: "place_rules") ?? 0
         let privacyZoneCount = queryTableCount(db: db, table: "privacy_zones") ?? 0
@@ -1552,19 +1578,33 @@ final class DataStore: ObservableObject {
             return (false, "请至少选择一项需要恢复的数据类别。")
         }
 
-        onProgress(0.08, "正在清理所选范围内的旧数据…")
+        // 必须先拷贝并校验解析备份文件，确认有效后再动本地数据，防止损坏或无权限文件导致误删
+        let prepared = await prepareFilteredBackupPayload(
+            from: sourceURL,
+            scope: scope,
+            dateRange: dateRange,
+            overwriteSelectedScope: true,
+            onProgress: onProgress
+        )
+        guard let payload = prepared.payload else {
+            return (false, prepared.errorMessage ?? "备份文件校验或读取失败，原本地数据完好无损。")
+        }
+
+        onProgress(0.42, "正在创建恢复前快照并清理所选旧数据…")
         await Task.yield()
         createAutoBackup(reason: .beforeRestore, skipIfEmpty: true)
         _ = deleteData(scope: scope, dateRange: dateRange, skipAutoBackup: true)
 
-        let mergeRes = await mergeBackupAsync(
-            from: sourceURL,
-            scope: scope,
-            dateRange: dateRange
-        ) { prog, msg in
-            onProgress(0.15 + prog * 0.85, msg)
-        }
-        return (mergeRes.success, mergeRes.success ? nil : mergeRes.summary)
+        let postDeleteChunkIDs = Set(chunks.map(\.id))
+        let postDeleteStayIDs = Set(stays.map(\.id))
+        let outcome = await applyBackupPayload(
+            payload,
+            existingChunkIDs: postDeleteChunkIDs,
+            existingStayIDs: postDeleteStayIDs,
+            mergeAuxState: true,
+            onProgress: onProgress
+        )
+        return (true, outcome.summary)
     }
 
     /// 异步合并恢复备份：后台线程读取解析源 SQLite，主线程分批写入并实时更新进度条
@@ -1577,6 +1617,40 @@ final class DataStore: ObservableObject {
         guard !scope.isEmpty else {
             return (false, "请至少选择一项需要恢复的数据类别。")
         }
+
+        let prepared = await prepareFilteredBackupPayload(
+            from: sourceURL,
+            scope: scope,
+            dateRange: dateRange,
+            overwriteSelectedScope: false,
+            onProgress: onProgress
+        )
+        guard let payload = prepared.payload else {
+            return (false, prepared.errorMessage ?? "无法读取所选备份文件。")
+        }
+
+        // 写入主库前自动保存一份本地快照
+        onProgress(0.42, "正在创建恢复前自动快照…")
+        await Task.yield()
+        createAutoBackup(reason: .beforeMerge, skipIfEmpty: true)
+
+        let outcome = await applyBackupPayload(
+            payload,
+            existingChunkIDs: prepared.existingChunkIDs,
+            existingStayIDs: prepared.existingStayIDs,
+            mergeAuxState: true,
+            onProgress: onProgress
+        )
+        return (true, outcome.summary)
+    }
+
+    private func prepareFilteredBackupPayload(
+        from sourceURL: URL,
+        scope: BackupScope,
+        dateRange: ClosedRange<Date>?,
+        overwriteSelectedScope: Bool,
+        onProgress: @escaping @MainActor (Double, String) -> Void
+    ) async -> (payload: ParsedBackupPayload?, existingChunkIDs: Set<UUID>, existingStayIDs: Set<UUID>, errorMessage: String?) {
         onProgress(0.05, "正在读取备份文件…")
         await Task.yield()
 
@@ -1588,7 +1662,7 @@ final class DataStore: ObservableObject {
             try fm.copyItem(at: sourceURL, to: tempURL)
         } catch {
             if accessed { sourceURL.stopAccessingSecurityScopedResource() }
-            return (false, "无法读取所选备份文件：\(error.localizedDescription)")
+            return (nil, [], [], "无法读取所选备份文件：\(error.localizedDescription)")
         }
         let fallbackModified = (try? sourceURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
         if accessed { sourceURL.stopAccessingSecurityScopedResource() }
@@ -1599,15 +1673,34 @@ final class DataStore: ObservableObject {
             try? fm.removeItem(atPath: tempURL.path + "-shm")
         }
 
-        let existingChunkIDs = Set(chunks.map(\.id))
-        let existingStayIDs = Set(stays.map(\.id))
-        let existingTripIDs = Set(trips.map(\.id))
-        let existingZoneIDs = Set(privacyZones.map(\.id))
-        let existingRuleIDs = Set(placeRules.map(\.id))
-        let localEventStarts: [Date] = stays.map(\.arrival) + chunks.map(\.startDate)
-        let hasLocalOpenStay = stays.contains(where: { $0.departure == nil })
+        let willDeleteChunk: (TrackChunk) -> Bool = { chunk in
+            guard overwriteSelectedScope, scope.contains(.tracks) else { return false }
+            guard let range = dateRange else { return true }
+            return chunk.endDate >= range.lowerBound && chunk.startDate <= range.upperBound
+        }
+        let willDeleteStay: (Stay) -> Bool = { stay in
+            guard overwriteSelectedScope, scope.contains(.stays) else { return false }
+            guard let range = dateRange else { return true }
+            guard let dep = stay.departure else { return false }
+            return dep >= range.lowerBound && stay.arrival <= range.upperBound
+        }
+        let willDeleteTrip: (Trip) -> Bool = { trip in
+            guard overwriteSelectedScope, scope.contains(.trips) else { return false }
+            guard let range = dateRange else { return true }
+            return (trip.endDate ?? trip.startDate) >= range.lowerBound && trip.startDate <= range.upperBound
+        }
 
-        // 1. 后台线程读取源 SQLite
+        let remainingChunks = chunks.filter { !willDeleteChunk($0) }
+        let remainingStays = stays.filter { !willDeleteStay($0) }
+        let existingChunkIDs = Set(remainingChunks.map(\.id))
+        let existingStayIDs = Set(remainingStays.map(\.id))
+        let existingTripIDs = Set(trips.filter { !willDeleteTrip($0) }.map(\.id))
+        let existingZoneIDs = (overwriteSelectedScope && scope.contains(.placesAndPrivacy)) ? Set<UUID>() : Set(privacyZones.map(\.id))
+        let existingRuleIDs = (overwriteSelectedScope && scope.contains(.placesAndPrivacy)) ? Set<UUID>() : Set(placeRules.map(\.id))
+        let localEventStarts: [Date] = remainingStays.map(\.arrival) + remainingChunks.map(\.startDate)
+        let hasLocalOpenStay = remainingStays.contains(where: { $0.departure == nil })
+
+        // 1. 后台线程校验并读取源 SQLite
         var payload: ParsedBackupPayload = await Task.detached(priority: .userInitiated) {
             Self.readBackupPayloadForMerge(
                 tempURL: tempURL,
@@ -1625,7 +1718,7 @@ final class DataStore: ObservableObject {
         }.value
 
         if let err = payload.errorMessage {
-            return (false, err)
+            return (nil, existingChunkIDs, existingStayIDs, err)
         }
 
         if !scope.contains(.tracks) {
@@ -1661,10 +1754,16 @@ final class DataStore: ObservableObject {
             }
         }
 
-        // 写入主库前自动保存一份本地快照
-        onProgress(0.42, "正在创建恢复前自动快照…")
-        await Task.yield()
-        createAutoBackup(reason: .beforeMerge, skipIfEmpty: true)
+        return (payload, existingChunkIDs, existingStayIDs, nil)
+    }
+
+    private func applyBackupPayload(
+        _ payload: ParsedBackupPayload,
+        existingChunkIDs: Set<UUID>,
+        existingStayIDs: Set<UUID>,
+        mergeAuxState: Bool,
+        onProgress: @escaping @MainActor (Double, String) -> Void
+    ) async -> (summary: String, Void) {
 
         // 2. 分批写入轨迹切片
         if !payload.chunks.isEmpty {
@@ -1755,10 +1854,10 @@ final class DataStore: ObservableObject {
 
         onProgress(0.96, "正在同步省市县与辅助数据…")
         await Task.yield()
-        let extras = restoreAuxiliaryStateFromBlobs(payload.auxBlobs, merge: true)
+        let extras = restoreAuxiliaryStateFromBlobs(payload.auxBlobs, merge: mergeAuxState)
         onProgress(1.0, "合并恢复完成")
         let extraText = extras.isEmpty ? "" : "，并恢复了 \(extras.joined(separator: "、"))"
-        return (true, "合并恢复完成：保留了本机已有记录，新增 \(payload.chunks.count) 段轨迹、\(payload.stays.count) 个地点、\(payload.trips.count) 段旅程\(extraText)。")
+        return ("合并恢复完成：保留了本机已有记录，新增 \(payload.chunks.count) 段轨迹、\(payload.stays.count) 个地点、\(payload.trips.count) 段旅程\(extraText)。", ())
     }
 
     private func restoreAuxiliaryStateFromBlobs(_ blobs: [String: Data], merge: Bool) -> [String] {
@@ -2588,21 +2687,73 @@ final class DataStore: ObservableObject {
             createAutoBackup(reason: .beforeBatchDelete, skipIfEmpty: true)
         }
 
+        var sqlStatements: [String] = []
+
+        if scope.contains(.tracks) {
+            if let range = dateRange {
+                let startTS = range.lowerBound.timeIntervalSince1970
+                let endTS = range.upperBound.timeIntervalSince1970
+                sqlStatements.append("DELETE FROM track_chunks WHERE end_date >= \(startTS) AND start_date <= \(endTS);")
+            } else {
+                sqlStatements.append("DELETE FROM track_chunks;")
+            }
+        }
+
+        if scope.contains(.stays) {
+            if let range = dateRange {
+                let startTS = range.lowerBound.timeIntervalSince1970
+                let endTS = range.upperBound.timeIntervalSince1970
+                // 仅删除已结束的停留，保护正在进行中的 openStay（departure IS NULL）
+                sqlStatements.append("DELETE FROM stays WHERE departure IS NOT NULL AND departure >= \(startTS) AND arrival <= \(endTS);")
+            } else {
+                sqlStatements.append("DELETE FROM stays;")
+            }
+        }
+
+        if scope.contains(.trips) {
+            if let range = dateRange {
+                let startTS = range.lowerBound.timeIntervalSince1970
+                let endTS = range.upperBound.timeIntervalSince1970
+                sqlStatements.append("DELETE FROM trips WHERE COALESCE(end_date, start_date) >= \(startTS) AND start_date <= \(endTS);")
+            } else {
+                sqlStatements.append("DELETE FROM trips;")
+            }
+        }
+
+        if scope.contains(.placesAndPrivacy) {
+            sqlStatements.append("DELETE FROM place_rules;")
+            sqlStatements.append("DELETE FROM privacy_zones;")
+        }
+
+        if scope.contains(.chinaRegions) {
+            sqlStatements.append("DELETE FROM app_backup_state WHERE key = 'china_regions';")
+        }
+
+        if scope.contains(.passportAndExtras) {
+            sqlStatements.append("DELETE FROM app_backup_state WHERE key IN ('visas','border_overrides','must_see','blind_box','place_category_prefs','calendar_exported_ids','anti_drift_config','visit_rules','deleted_photo_visits','user_prefs');")
+        }
+
+        let txCommitted = runTransaction { db in
+            for sql in sqlStatements {
+                if sqlite3_exec(db, sql, nil, nil, nil) != SQLITE_OK {
+                    return false
+                }
+            }
+            return true
+        }
+        guard txCommitted else { return (0, 0, 0) }
+
         var removedChunks = 0
         var removedStays = 0
         var removedTrips = 0
 
         if scope.contains(.tracks) {
             if let range = dateRange {
-                let startTS = range.lowerBound.timeIntervalSince1970
-                let endTS = range.upperBound.timeIntervalSince1970
-                execute("DELETE FROM track_chunks WHERE end_date >= \(startTS) AND start_date <= \(endTS);")
                 let before = chunks.count
                 chunks.removeAll { $0.endDate >= range.lowerBound && $0.startDate <= range.upperBound }
                 removedChunks = before - chunks.count
             } else {
                 removedChunks = chunks.count
-                execute("DELETE FROM track_chunks;")
                 chunks = []
             }
             cachedDayChunks.removeAll()
@@ -2610,15 +2761,14 @@ final class DataStore: ObservableObject {
 
         if scope.contains(.stays) {
             if let range = dateRange {
-                let startTS = range.lowerBound.timeIntervalSince1970
-                let endTS = range.upperBound.timeIntervalSince1970
-                execute("DELETE FROM stays WHERE COALESCE(departure, arrival) >= \(startTS) AND arrival <= \(endTS);")
                 let before = stays.count
-                stays.removeAll { ($0.departure ?? $0.arrival) >= range.lowerBound && $0.arrival <= range.upperBound }
+                stays.removeAll {
+                    guard let dep = $0.departure else { return false }
+                    return dep >= range.lowerBound && $0.arrival <= range.upperBound
+                }
                 removedStays = before - stays.count
             } else {
                 removedStays = stays.count
-                execute("DELETE FROM stays;")
                 DeletedPhotoVisits.clear()
                 stays = []
             }
@@ -2627,33 +2777,25 @@ final class DataStore: ObservableObject {
 
         if scope.contains(.trips) {
             if let range = dateRange {
-                let startTS = range.lowerBound.timeIntervalSince1970
-                let endTS = range.upperBound.timeIntervalSince1970
-                execute("DELETE FROM trips WHERE COALESCE(end_date, start_date) >= \(startTS) AND start_date <= \(endTS);")
                 let before = trips.count
                 trips.removeAll { ($0.endDate ?? $0.startDate) >= range.lowerBound && $0.startDate <= range.upperBound }
                 removedTrips = before - trips.count
             } else {
                 removedTrips = trips.count
-                execute("DELETE FROM trips;")
                 trips = []
             }
         }
 
         if scope.contains(.placesAndPrivacy) {
-            execute("DELETE FROM place_rules;")
-            execute("DELETE FROM privacy_zones;")
             placeRules = []
             privacyZones = []
         }
 
         if scope.contains(.chinaRegions) {
-            execute("DELETE FROM app_backup_state WHERE key = 'china_regions';")
             ChinaRegionsStore.shared.clearAll()
         }
 
         if scope.contains(.passportAndExtras) {
-            execute("DELETE FROM app_backup_state WHERE key IN ('visas','border_overrides','must_see','blind_box','place_category_prefs','calendar_exported_ids','anti_drift_config','visit_rules','deleted_photo_visits','user_prefs');")
             VisaStore.shared.replaceAll([])
             BorderStampOverrides.save(BorderStampOverridePayload())
             BorderStampOverrideStore.shared.bump()

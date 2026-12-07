@@ -68,3 +68,6 @@ build/
 
 # WorkBuddy 本地工作记录与记忆文件（仅本机，绝不提交）
 .workbuddy/
+
+# 自动生成的 Xcode 工程目录（本地构建使用 build_local_ipa.sh 动态编译 Sources/）
+Waytrace16.xcodeproj/
