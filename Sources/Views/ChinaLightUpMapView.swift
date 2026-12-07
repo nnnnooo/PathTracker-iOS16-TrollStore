@@ -1531,6 +1531,7 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ map: SafeChinaMapView, coordinator: Coordinator) {
+        coordinator.isDismantled = true
         map.onLayout = nil
         map.delegate = nil
         coordinator.latestSnapshot = ChinaRenderSnapshot(features: [], provinceBaseFeatures: [], worldBorderRings: [], litKeys: [], highlightedID: nil, level: .city, mapStyle: .standard, isEditing: false, isDark: false)
@@ -1539,6 +1540,7 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
 
     final class Coordinator: NSObject, MKMapViewDelegate {
         var parent: ChinaRegionsMKMapView
+        var isDismantled = false
         let vectorOverlay = ChinaVectorOverlayView()
         var latestSnapshot = ChinaRenderSnapshot(features: [], provinceBaseFeatures: [], worldBorderRings: [], litKeys: [], highlightedID: nil, level: .city, mapStyle: .standard, isEditing: false, isDark: false)
         var lastRevision = -1
@@ -1560,8 +1562,12 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
 
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
             redrawVectorOverlay(on: mapView)
-            if mapView.bounds.width > 10 && mapView.bounds.height > 10 {
-                parent.onRegionChanged?(mapView.region)
+            if !isDismantled, mapView.bounds.width > 10 && mapView.bounds.height > 10 {
+                let region = mapView.region
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.isDismantled else { return }
+                    self.parent.onRegionChanged?(region)
+                }
             }
         }
 
