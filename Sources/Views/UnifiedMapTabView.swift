@@ -120,10 +120,10 @@ struct UnifiedMapTabView: View {
                         }
                     } label: {
                         Text(item.title)
-                            .font(.subheadline.weight(active ? .bold : .semibold))
+                            .font(isLandscape ? .footnote.weight(active ? .bold : .semibold) : .subheadline.weight(active ? .bold : .semibold))
                             .foregroundColor(active ? .white : .primary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
+                            .padding(.horizontal, isLandscape ? 11 : 14)
+                            .padding(.vertical, isLandscape ? 6 : 7)
                             .background {
                                 if active {
                                     Capsule().fill(Color.accentColor)
@@ -138,6 +138,7 @@ struct UnifiedMapTabView: View {
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.7))
             .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
+            .frame(maxWidth: .infinity, alignment: .center)
 
             if !isLandscape {
                 HStack {
@@ -295,6 +296,7 @@ private struct RondPlacesMapContent: View {
                 entities: filteredEntities,
                 trackLines: showTracksOverlay ? cachedTrackLines : [],
                 mapStyle: mapStyle,
+                isLandscape: isLandscape,
                 initialRegion: sharedRegion,
                 recenterToken: recenterToken,
                 locateUserToken: locateUserToken,
@@ -310,7 +312,7 @@ private struct RondPlacesMapContent: View {
                     activeSheet = .placeRule(entity)
                 }
             )
-            .ignoresSafeArea(edges: isLandscape ? .all : .top)
+            .ignoresSafeArea(edges: .all)
 
             if isLoading && entities.isEmpty {
                 ProgressView("整理地点中…")
@@ -333,8 +335,8 @@ private struct RondPlacesMapContent: View {
                     Spacer(minLength: 4)
 
                     if isLandscape {
-                        HStack(spacing: 8) {
-                            placesActionButtons(size: 34)
+                        HStack(spacing: 6) {
+                            placesActionButtons(size: 30)
                         }
                         .padding(.trailing, 12)
                     } else {
@@ -350,7 +352,7 @@ private struct RondPlacesMapContent: View {
             }
             .environment(\.colorScheme, (mapStyle == .night || mapStyle == .satellite || mapStyle == .hybrid) ? .dark : .light)
         }
-        .task(id: "\(store.stays.count)|\(store.placeRules.count)|\(store.stays.first?.displayName ?? "")|\(store.stays.first?.categoryRaw ?? "")") {
+        .task(id: store.placesRevision) {
             await rebuildEntities()
         }
         .task(id: "\(showTracksOverlay)|\(store.chunks.count)") {
@@ -537,7 +539,7 @@ private struct RondPlacesMapContent: View {
     }
 
     private func rebuildEntities() async {
-        let sig = "\(store.stays.count)|\(store.placeRules.count)|\(store.stays.first?.id.uuidString ?? "")|\(store.stays.first?.displayName ?? "")|\(store.stays.first?.categoryRaw ?? "")"
+        let sig = "\(store.placesRevision)|\(store.stays.count)|\(store.placeRules.count)"
         if PlacesEntityCache.signature == sig && !PlacesEntityCache.entities.isEmpty {
             entities = PlacesEntityCache.entities
             isLoading = false
@@ -784,6 +786,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
     let entities: [MapPlaceEntity]
     let trackLines: [PlacesTrackLine]
     let mapStyle: PlacesBaseMapStyle
+    let isLandscape: Bool
     let initialRegion: MKCoordinateRegion?
     let recenterToken: Int
     let locateUserToken: Int
@@ -803,6 +806,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         map.showsScale = false
         map.isPitchEnabled = false
         map.showsUserLocation = true
+        map.layoutMargins = .zero
         applyStyle(mapStyle, to: map)
         captureProxy.mapView = map
 
@@ -822,8 +826,17 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         context.coordinator.onRegionChanged = onRegionChanged
         context.coordinator.onSelectEntity = onSelectEntity
 
+        let overviewPadding = isLandscape
+            ? UIEdgeInsets(top: 56, left: 28, bottom: 24, right: 28)
+            : UIEdgeInsets(top: 112, left: 28, bottom: 96, right: 64)
+
         // 1. Pre-project entities once per data signature and cluster only visible viewport (O(N), zero flicker diff)
-        let sig = "\(entities.count)|\(entities.first?.id ?? "")|\(entities.last?.id ?? "")|\(entities.reduce(0) { $0 &+ $1.visitCount })"
+        let coordAndMetaHash = entities.reduce(0) { acc, e in
+            let latKey = Int((e.coordinate.latitude * 100_000).rounded())
+            let lonKey = Int((e.coordinate.longitude * 100_000).rounded())
+            return acc &+ latKey &* 31 &+ lonKey &+ e.visitCount &+ (e.isMarked ? 7 : 0)
+        }
+        let sig = "\(entities.count)|\(entities.first?.id ?? "")|\(entities.last?.id ?? "")|\(coordAndMetaHash)"
         if context.coordinator.lastEntitySig != sig {
             context.coordinator.lastEntitySig = sig
             context.coordinator.setEntities(entities)
@@ -832,7 +845,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 context.coordinator.didFrameInitial = true
                 map.setVisibleMapRect(
                     context.coordinator.allBoundingRect,
-                    edgePadding: UIEdgeInsets(top: 64, left: 28, bottom: 48, right: 44),
+                    edgePadding: overviewPadding,
                     animated: false
                 )
             }
@@ -853,7 +866,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             if !context.coordinator.allBoundingRect.isNull {
                 map.setVisibleMapRect(
                     context.coordinator.allBoundingRect,
-                    edgePadding: UIEdgeInsets(top: 64, left: 28, bottom: 48, right: 44),
+                    edgePadding: overviewPadding,
                     animated: true
                 )
             }
