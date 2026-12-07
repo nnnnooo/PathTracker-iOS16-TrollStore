@@ -243,7 +243,7 @@ struct PhotoBatchGeotagView: View {
             }
             Button("取消", role: .cancel) { pendingUndoBatch = nil }
         } message: { batch in
-            Text("将清除「\(batch.placeName)」批次写入的定位\(batch.wroteEXIF ? "并复原原片 EXIF" : "")。")
+            Text("将清除「\(batch.placeName)」批次写入的定位\(batch.wroteEXIF ? "；撤销 EXIF 写入会复原至原片（若此前有调色或裁剪等编辑也会一并复原）" : "")。")
         }
         .overlay {
             if isUndoing {
@@ -636,30 +636,93 @@ private struct UnlocatedPhotoGridCell: View {
         }
     }
 
-    private static func loadThumb(assetID: String) async -> UIImage? {
-        await withCheckedContinuation { continuation in
-            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil)
-            guard let asset = fetched.firstObject else {
-                continuation.resume(returning: nil)
+    private final class OnceResumeBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<UIImage?, Never>?
+        private var requestID: PHImageRequestID = PHInvalidImageRequestID
+        private var isFinished = false
+
+        func attach(continuation: CheckedContinuation<UIImage?, Never>) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if isFinished { return false }
+            self.continuation = continuation
+            return true
+        }
+
+        func setRequestID(_ id: PHImageRequestID) {
+            lock.lock()
+            let shouldCancel = isFinished
+            requestID = id
+            lock.unlock()
+            if shouldCancel && id != PHInvalidImageRequestID {
+                PHImageManager.default().cancelImageRequest(id)
+            }
+        }
+
+        func resumeOnce(_ image: UIImage?) {
+            lock.lock()
+            guard !isFinished else {
+                lock.unlock()
                 return
             }
-            let opts = PHImageRequestOptions()
-            opts.deliveryMode = .opportunistic
-            opts.resizeMode = .fast
-            opts.isNetworkAccessAllowed = true
-            var resumed = false
-            PHImageManager.default().requestImage(
-                for: asset,
-                targetSize: CGSize(width: 180, height: 180),
-                contentMode: .aspectFill,
-                options: opts
-            ) { img, info in
-                let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                if !resumed && (!isDegraded || img != nil) {
-                    resumed = true
-                    continuation.resume(returning: img)
-                }
+            isFinished = true
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(returning: image)
+        }
+
+        func cancel() {
+            lock.lock()
+            let id = requestID
+            let cont = continuation
+            isFinished = true
+            continuation = nil
+            lock.unlock()
+            if id != PHInvalidImageRequestID {
+                PHImageManager.default().cancelImageRequest(id)
             }
+            cont?.resume(returning: nil)
+        }
+    }
+
+    private static func loadThumb(assetID: String) async -> UIImage? {
+        let box = OnceResumeBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard box.attach(continuation: continuation) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil)
+                guard let asset = fetched.firstObject else {
+                    box.resumeOnce(nil)
+                    return
+                }
+                let opts = PHImageRequestOptions()
+                opts.deliveryMode = .opportunistic
+                opts.resizeMode = .fast
+                opts.isNetworkAccessAllowed = true
+                let reqID = PHImageManager.default().requestImage(
+                    for: asset,
+                    targetSize: CGSize(width: 180, height: 180),
+                    contentMode: .aspectFill,
+                    options: opts
+                ) { img, info in
+                    let cancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                    let hasError = (info?[PHImageErrorKey] != nil)
+                    let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                    if cancelled || hasError {
+                        box.resumeOnce(nil)
+                    } else if img != nil || !isDegraded {
+                        box.resumeOnce(img)
+                    }
+                }
+                box.setRequestID(reqID)
+            }
+        } onCancel: {
+            box.cancel()
         }
     }
 }
@@ -683,6 +746,8 @@ private struct BatchGeotagMapPickerSheet: View {
     @State private var resolvedPlaceName: String = "拖动地图选择位置"
     @State private var resolvedAddress: String = ""
     @State private var isGeocoding = false
+    @State private var geocoder = CLGeocoder()
+    @State private var geocodeSeq: Int = 0
 
     @State private var writeToEXIF = true
     @State private var autoImportToWaytrace = true
@@ -795,6 +860,10 @@ private struct BatchGeotagMapPickerSheet: View {
                     await performSearch(query: q)
                 }
             }
+            .onDisappear {
+                searchTask?.cancel()
+                geocoder.cancelGeocode()
+            }
         }
     }
 
@@ -905,7 +974,7 @@ private struct BatchGeotagMapPickerSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("直接写入照片 EXIF（推荐）")
                         .font(.subheadline.weight(.medium))
-                    Text("导出到电脑或第三方软件也永久保留定位，支持一键撤销复原原片")
+                    Text("导出到电脑或第三方软件也永久保留定位；实况照片自动降级仅写相册位置，撤销 EXIF 写入会复原至原片")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
@@ -954,13 +1023,20 @@ private struct BatchGeotagMapPickerSheet: View {
     }
 
     private func lookupAddress(forMapCoordinate mapCoord: CLLocationCoordinate2D) {
+        let wgs = mapCoord.asGPS
+        guard CLLocationCoordinate2DIsValid(wgs), wgs.latitude.isFinite, wgs.longitude.isFinite else {
+            return
+        }
+        geocodeSeq += 1
+        let requestSeq = geocodeSeq
         isGeocoding = true
-        let geocoder = CLGeocoder()
+        geocoder.cancelGeocode()
         geocoder.reverseGeocodeLocation(
-            CLLocation(latitude: mapCoord.latitude, longitude: mapCoord.longitude),
+            CLLocation(latitude: wgs.latitude, longitude: wgs.longitude),
             preferredLocale: Locale(identifier: "zh_CN")
         ) { placemarks, _ in
             Task { @MainActor in
+                guard requestSeq == geocodeSeq else { return }
                 isGeocoding = false
                 if let p = placemarks?.first {
                     let name = p.name?.nilIfEmpty ?? p.thoroughfare?.nilIfEmpty ?? p.locality?.nilIfEmpty ?? "所选位置"
@@ -1023,6 +1099,10 @@ private struct CrosshairMapPickerView: UIViewRepresentable {
         Coordinator(onRegionChanged: onRegionChanged, onSelectPOI: onSelectPOI)
     }
 
+    private static func isValidCoord(_ c: CLLocationCoordinate2D) -> Bool {
+        CLLocationCoordinate2DIsValid(c) && c.latitude.isFinite && c.longitude.isFinite
+    }
+
     func makeUIView(context: Context) -> MKMapView {
         let map = MKMapView()
         let config = MKStandardMapConfiguration(elevationStyle: .flat)
@@ -1034,17 +1114,21 @@ private struct CrosshairMapPickerView: UIViewRepresentable {
         map.delegate = context.coordinator
 
         let center = initialGPSCoordinate.onMap
-        let region = MKCoordinateRegion(center: center, latitudinalMeters: 1_200, longitudinalMeters: 1_200)
-        map.setRegion(region, animated: false)
+        if Self.isValidCoord(center) {
+            let region = MKCoordinateRegion(center: center, latitudinalMeters: 1_200, longitudinalMeters: 1_200)
+            map.setRegion(region, animated: false)
+        }
         return map
     }
 
     func updateUIView(_ map: MKMapView, context: Context) {
         if let target = focusMapCoordinate {
-            let cur = map.centerCoordinate
-            if abs(cur.latitude - target.latitude) > 0.00002 || abs(cur.longitude - target.longitude) > 0.00002 {
-                let span = MKCoordinateSpan(latitudeDelta: 0.004, longitudeDelta: 0.004)
-                map.setRegion(MKCoordinateRegion(center: target, span: span), animated: true)
+            if Self.isValidCoord(target) {
+                let cur = map.centerCoordinate
+                if abs(cur.latitude - target.latitude) > 0.00002 || abs(cur.longitude - target.longitude) > 0.00002 {
+                    let span = MKCoordinateSpan(latitudeDelta: 0.004, longitudeDelta: 0.004)
+                    map.setRegion(MKCoordinateRegion(center: target, span: span), animated: true)
+                }
             }
             DispatchQueue.main.async {
                 focusMapCoordinate = nil
@@ -1053,6 +1137,7 @@ private struct CrosshairMapPickerView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
+        coordinator.cancelPendingDebounce()
         map.removeOverlays(map.overlays)
         map.removeAnnotations(map.annotations)
         map.delegate = nil
@@ -1071,8 +1156,14 @@ private struct CrosshairMapPickerView: UIViewRepresentable {
             self.onSelectPOI = onSelectPOI
         }
 
+        func cancelPendingDebounce() {
+            debounceWork?.cancel()
+            debounceWork = nil
+        }
+
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
             let center = mapView.centerCoordinate
+            guard CrosshairMapPickerView.isValidCoord(center) else { return }
             debounceWork?.cancel()
             let work = DispatchWorkItem { [weak self] in
                 self?.onRegionChanged(center)
@@ -1138,7 +1229,7 @@ private struct GeotagUndoHistorySheet: View {
                             .padding(.vertical, 2)
                         }
                     } footer: {
-                        Text("撤销会清除所选批次的照片位置；若写入了 EXIF，会调用系统相册无损复原原片。")
+                        Text("撤销会清除所选批次的照片位置；撤销 EXIF 写入会复原至原片（若此前有调色或裁剪等编辑也会一并复原）。")
                     }
                 }
             }

@@ -156,41 +156,97 @@ enum PhotoBatchGeotagger {
     }
 
     private static func readCameraModel(for asset: PHAsset, allowNetwork: Bool) -> String {
-        let options = PHImageRequestOptions()
-        options.isSynchronous = true
-        options.isNetworkAccessAllowed = allowNetwork
-        options.deliveryMode = .highQualityFormat
-        options.version = .original
+        autoreleasepool {
+            let options = PHImageRequestOptions()
+            options.isSynchronous = true
+            options.isNetworkAccessAllowed = allowNetwork
+            options.deliveryMode = .highQualityFormat
+            options.version = .original
 
-        var result = iCloudSentinel
-        PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
-            guard let data,
-                  let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
-                result = iCloudSentinel
-                return
+            var result = iCloudSentinel
+            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+                guard let data,
+                      let source = CGImageSourceCreateWithData(data as CFData, nil),
+                      let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+                    result = iCloudSentinel
+                    return
+                }
+
+                let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+                let rawMake = (tiff?[kCGImagePropertyTIFFMake] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let rawModel = (tiff?[kCGImagePropertyTIFFModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+                if rawModel.isEmpty && rawMake.isEmpty {
+                    result = noCameraSentinel
+                } else if rawModel.isEmpty {
+                    result = rawMake
+                } else if rawMake.isEmpty
+                            || rawMake.caseInsensitiveCompare("Apple") == .orderedSame
+                            || rawModel.lowercased().hasPrefix(rawMake.lowercased()) {
+                    result = rawModel
+                } else {
+                    result = "\(rawMake) \(rawModel)"
+                }
             }
-
-            let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
-            let rawMake = (tiff?[kCGImagePropertyTIFFMake] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let rawModel = (tiff?[kCGImagePropertyTIFFModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-            if rawModel.isEmpty && rawMake.isEmpty {
-                result = noCameraSentinel
-            } else if rawModel.isEmpty {
-                result = rawMake
-            } else if rawMake.isEmpty
-                        || rawMake.caseInsensitiveCompare("Apple") == .orderedSame
-                        || rawModel.lowercased().hasPrefix(rawMake.lowercased()) {
-                result = rawModel
-            } else {
-                result = "\(rawMake) \(rawModel)"
-            }
+            return result
         }
-        return result
     }
 
     // MARK: - 3. 批量写入标准 WGS-84 坐标（可选直接写入照片文件 EXIF，支持一键撤销）
+
+    private static let commitBatchSize = 25
+    private static let editingInputTimeoutSeconds: TimeInterval = 15
+
+    private final class EditingInputOnceBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<PHContentEditingInput?, Never>?
+        private var requestID: PHContentEditingInputRequestID = 0
+        private var finished = false
+
+        init(continuation: CheckedContinuation<PHContentEditingInput?, Never>) {
+            self.continuation = continuation
+        }
+
+        func setRequestID(_ id: PHContentEditingInputRequestID, on asset: PHAsset) {
+            lock.lock()
+            let alreadyFinished = finished
+            requestID = id
+            lock.unlock()
+            if alreadyFinished && id != 0 {
+                asset.cancelContentEditingInputRequest(id)
+            }
+        }
+
+        func resumeOnce(_ value: PHContentEditingInput?) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(returning: value)
+        }
+
+        func timeoutAndCancel(on asset: PHAsset) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            let id = requestID
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            if id != 0 {
+                asset.cancelContentEditingInputRequest(id)
+            }
+            cont?.resume(returning: nil)
+        }
+    }
 
     static func makeEXIFGPSDictionary(coordinate: CLLocationCoordinate2D, timestamp: Date) -> [CFString: Any] {
         let latRef = coordinate.latitude >= 0 ? "N" : "S"
@@ -226,7 +282,10 @@ enum PhotoBatchGeotagger {
         writeToEXIF: Bool,
         onProgress: @escaping @Sendable (_ progress: Double, _ detail: String) -> Void
     ) async -> WriteResult {
-        guard !assetIDs.isEmpty, CLLocationCoordinate2DIsValid(wgs84Coordinate) else {
+        guard !assetIDs.isEmpty,
+              CLLocationCoordinate2DIsValid(wgs84Coordinate),
+              wgs84Coordinate.latitude.isFinite,
+              wgs84Coordinate.longitude.isFinite else {
             return WriteResult(
                 totalSelected: 0,
                 succeeded: 0,
@@ -261,53 +320,85 @@ enum PhotoBatchGeotagger {
             let editingOutput: PHContentEditingOutput?
         }
 
-        var prepared: [PreparedAsset] = []
-        prepared.reserveCapacity(assets.count)
+        let total = assets.count
+        let chunkSize = commitBatchSize
+        let totalChunks = (total + chunkSize - 1) / chunkSize
+
+        var succeededIDs: [String] = []
+        succeededIDs.reserveCapacity(total)
         var exifIDs: [String] = []
         var fallbackCount = 0
+        var firstErrorMessage: String?
 
-        if writeToEXIF {
-            let total = assets.count
-            for (idx, asset) in assets.enumerated() {
-                onProgress(
-                    0.05 + 0.70 * (Double(idx) / Double(max(1, total))),
-                    "正在写入照片 EXIF（\(idx + 1)/\(total)）…"
-                )
-                if let output = await prepareEXIFEditingOutput(
-                    for: asset,
-                    wgs84Coordinate: wgs84Coordinate,
-                    placeName: placeName
-                ) {
-                    prepared.append(PreparedAsset(asset: asset, editingOutput: output))
-                    exifIDs.append(asset.localIdentifier)
-                } else {
-                    prepared.append(PreparedAsset(asset: asset, editingOutput: nil))
-                    fallbackCount += 1
+        for chunkIndex in 0..<totalChunks {
+            let start = chunkIndex * chunkSize
+            let end = min(start + chunkSize, total)
+            let slice = Array(assets[start..<end])
+
+            var prepared: [PreparedAsset] = []
+            prepared.reserveCapacity(slice.count)
+            var chunkExifIDs: [String] = []
+            var chunkFallback = 0
+
+            if writeToEXIF {
+                for (offset, asset) in slice.enumerated() {
+                    let globalIdx = start + offset
+                    let frac = 0.05 + 0.85 * (Double(globalIdx) / Double(max(1, total)))
+                    onProgress(frac, "正在写入照片 EXIF（\(globalIdx + 1)/\(total)）…")
+
+                    if let output = await prepareEXIFEditingOutput(
+                        for: asset,
+                        wgs84Coordinate: wgs84Coordinate,
+                        placeName: placeName
+                    ) {
+                        prepared.append(PreparedAsset(asset: asset, editingOutput: output))
+                        chunkExifIDs.append(asset.localIdentifier)
+                    } else {
+                        prepared.append(PreparedAsset(asset: asset, editingOutput: nil))
+                        chunkFallback += 1
+                    }
                 }
+            } else {
+                prepared = slice.map { PreparedAsset(asset: $0, editingOutput: nil) }
             }
-        } else {
-            prepared = assets.map { PreparedAsset(asset: $0, editingOutput: nil) }
+
+            let commitFrac = 0.05 + 0.90 * (Double(end) / Double(max(1, total)))
+            let commitLabel = totalChunks > 1
+                ? "正在保存第 \(chunkIndex + 1)/\(totalChunks) 批（\(end)/\(total) 张）…"
+                : "正在保存到系统相册（\(prepared.count) 张）…"
+            onProgress(commitFrac, commitLabel)
+
+            do {
+                let batchToCommit = prepared
+                try await PHPhotoLibrary.shared().performChanges {
+                    for item in batchToCommit {
+                        let req = PHAssetChangeRequest(for: item.asset)
+                        if let output = item.editingOutput {
+                            req.contentEditingOutput = output
+                        }
+                        req.location = CLLocation(
+                            coordinate: wgs84Coordinate,
+                            altitude: 0,
+                            horizontalAccuracy: 5,
+                            verticalAccuracy: -1,
+                            timestamp: item.asset.creationDate ?? Date()
+                        )
+                    }
+                }
+                succeededIDs.append(contentsOf: slice.map(\.localIdentifier))
+                exifIDs.append(contentsOf: chunkExifIDs)
+                fallbackCount += chunkFallback
+            } catch {
+                if firstErrorMessage == nil {
+                    firstErrorMessage = "写入系统相册失败：\(error.localizedDescription)"
+                }
+                break
+            }
+            // 本批提交后立即释放临时 PHContentEditingOutput 引用，避免大批量占满临时磁盘
+            prepared.removeAll(keepingCapacity: false)
         }
 
-        onProgress(0.82, "正在保存到系统相册（\(prepared.count) 张）…")
-
-        do {
-            try await PHPhotoLibrary.shared().performChanges {
-                for item in prepared {
-                    let req = PHAssetChangeRequest(for: item.asset)
-                    if let output = item.editingOutput {
-                        req.contentEditingOutput = output
-                    }
-                    req.location = CLLocation(
-                        coordinate: wgs84Coordinate,
-                        altitude: 0,
-                        horizontalAccuracy: 5,
-                        verticalAccuracy: -1,
-                        timestamp: item.asset.creationDate ?? Date()
-                    )
-                }
-            }
-        } catch {
+        if succeededIDs.isEmpty {
             return WriteResult(
                 totalSelected: assetIDs.count,
                 succeeded: 0,
@@ -315,7 +406,7 @@ enum PhotoBatchGeotagger {
                 metadataOnlyFallback: 0,
                 failed: assetIDs.count,
                 batch: nil,
-                errorMessage: "写入系统相册失败：\(error.localizedDescription)"
+                errorMessage: firstErrorMessage ?? "写入系统相册失败。"
             )
         }
 
@@ -325,7 +416,7 @@ enum PhotoBatchGeotagger {
             placeName: placeName,
             latitude: wgs84Coordinate.latitude,
             longitude: wgs84Coordinate.longitude,
-            assetIdentifiers: prepared.map(\.asset.localIdentifier),
+            assetIdentifiers: succeededIDs,
             exifWrittenIdentifiers: exifIDs,
             wroteEXIF: !exifIDs.isEmpty
         )
@@ -334,33 +425,45 @@ enum PhotoBatchGeotagger {
 
         return WriteResult(
             totalSelected: assetIDs.count,
-            succeeded: prepared.count,
+            succeeded: succeededIDs.count,
             exifWritten: exifIDs.count,
             metadataOnlyFallback: writeToEXIF ? fallbackCount : 0,
-            failed: max(0, assetIDs.count - prepared.count),
+            failed: max(0, assetIDs.count - succeededIDs.count),
             batch: batch,
-            errorMessage: nil
+            errorMessage: firstErrorMessage
         )
     }
+
+    private static let supportedDestinationTypes: Set<String> = {
+        let arr = (CGImageDestinationCopyTypeIdentifiers() as? [String]) ?? []
+        return Set(arr)
+    }()
 
     private static func prepareEXIFEditingOutput(
         for asset: PHAsset,
         wgs84Coordinate: CLLocationCoordinate2D,
         placeName: String
     ) async -> PHContentEditingOutput? {
-        guard asset.mediaType == .image, asset.canPerform(.content) else { return nil }
+        // 对实况照片（Live Photo）谨慎处理：避免静态图重写丢失动态视频成分，自动降级为仅更新相册位置属性
+        guard asset.mediaType == .image,
+              !asset.mediaSubtypes.contains(.photoLive),
+              asset.canPerform(.content) else {
+            return nil
+        }
 
         let input: PHContentEditingInput? = await withCheckedContinuation { continuation in
+            let box = EditingInputOnceBox(continuation: continuation)
             let opts = PHContentEditingInputRequestOptions()
             opts.isNetworkAccessAllowed = true
             opts.canHandleAdjustmentData = { data in
                 data.formatIdentifier == Self.adjustmentFormatID
             }
-            var resumed = false
-            asset.requestContentEditingInput(with: opts) { editingInput, _ in
-                guard !resumed else { return }
-                resumed = true
-                continuation.resume(returning: editingInput)
+            let reqID = asset.requestContentEditingInput(with: opts) { editingInput, _ in
+                box.resumeOnce(editingInput)
+            }
+            box.setRequestID(reqID, on: asset)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + editingInputTimeoutSeconds) {
+                box.timeoutAndCancel(on: asset)
             }
         }
 
@@ -371,18 +474,30 @@ enum PhotoBatchGeotagger {
         let gpsDict = makeEXIFGPSDictionary(coordinate: wgs84Coordinate, timestamp: timestamp)
 
         let wroteFile = await Task.detached(priority: .userInitiated) { () -> Bool in
-            guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil) else { return false }
-            let destType = UTType.jpeg.identifier as CFString
-            guard let dest = CGImageDestinationCreateWithURL(output.renderedContentURL as CFURL, destType, 1, nil) else {
-                return false
+            autoreleasepool {
+                guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil) else { return false }
+
+                let sourceTypeStr = CGImageSourceGetType(source) as String?
+                let preferredType: CFString = {
+                    if let s = sourceTypeStr, supportedDestinationTypes.contains(s) {
+                        return s as CFString
+                    }
+                    return UTType.jpeg.identifier as CFString
+                }()
+
+                var dest = CGImageDestinationCreateWithURL(output.renderedContentURL as CFURL, preferredType, 1, nil)
+                if dest == nil && (preferredType as String) != UTType.jpeg.identifier {
+                    dest = CGImageDestinationCreateWithURL(output.renderedContentURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
+                }
+                guard let dest else { return false }
+
+                var mergedProps = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
+                mergedProps[kCGImagePropertyGPSDictionary] = gpsDict
+                mergedProps[kCGImageDestinationLossyCompressionQuality] = 0.96
+
+                CGImageDestinationAddImageFromSource(dest, source, 0, mergedProps as CFDictionary)
+                return CGImageDestinationFinalize(dest)
             }
-
-            var mergedProps = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
-            mergedProps[kCGImagePropertyGPSDictionary] = gpsDict
-            mergedProps[kCGImageDestinationLossyCompressionQuality] = 0.96
-
-            CGImageDestinationAddImageFromSource(dest, source, 0, mergedProps as CFDictionary)
-            return CGImageDestinationFinalize(dest)
         }.value
 
         guard wroteFile else { return nil }
