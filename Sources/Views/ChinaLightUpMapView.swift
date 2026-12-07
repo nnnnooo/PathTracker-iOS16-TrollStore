@@ -319,7 +319,7 @@ struct ChinaLightUpSection: View {
 
             VStack(spacing: 8) {
                 // Top Control Area: Left Stats/Status + Right Action Buttons (Horizontal in Landscape Fullscreen)
-                HStack(alignment: .top, spacing: 8) {
+                HStack(alignment: isLandscapeFullScreen ? .center : .top, spacing: 8) {
                     VStack(alignment: .leading, spacing: 8) {
                         if fullScreen {
                             VStack(alignment: .leading, spacing: 2) {
@@ -359,8 +359,9 @@ struct ChinaLightUpSection: View {
 
                     if isLandscapeFullScreen {
                         HStack(spacing: 6) {
-                            mapActionButtons(fullScreen: fullScreen, hudAccent: hudAccent, buttonSize: 30, closeLast: true)
+                            mapActionButtons(fullScreen: fullScreen, hudAccent: hudAccent, buttonSize: 32, closeLast: true)
                         }
+                        .frame(height: 34)
                         .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
                         .padding(.trailing, 12)
                     } else {

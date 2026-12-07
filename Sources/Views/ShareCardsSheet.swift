@@ -37,7 +37,7 @@ struct ShareCardsPicker: View {
         GeometryReader { geo in
             let isLandscapeViewport = geo.size.width > geo.size.height
             let horizontalPad: CGFloat = choosing ? (isLandscapeViewport ? 48 : 32) : (isLandscapeViewport ? 36 : 24)
-            let reservedBottom: CGFloat = (choosing ? 124 : 84) + (note?.isEmpty == false ? 28 : 0) + 28
+            let reservedBottom: CGFloat = (choosing ? 128 : 88) + (note?.isEmpty == false ? 28 : 0) + 28
             let maxCardHeight = max(140, geo.size.height - reservedBottom)
             let maxCardWidth = max(180, geo.size.width - horizontalPad * 2)
             let aspectFitHeight = maxCardWidth / activeImageAspect
@@ -48,8 +48,9 @@ struct ShareCardsPicker: View {
                 return min(maxCardHeight, max(160, aspectFitHeight))
             }()
 
-            VStack(spacing: isLandscapeViewport ? 12 : 16) {
-                Spacer(minLength: isLandscapeViewport ? 6 : 12)
+            VStack(spacing: isLandscapeViewport ? 10 : 12) {
+                Spacer(minLength: isLandscapeViewport ? 4 : 8)
+                    .frame(maxHeight: isLandscapeViewport ? 12 : 20)
 
                 if choosing {
                     TabView(selection: $currentID) {
@@ -103,10 +104,7 @@ struct ShareCardsPicker: View {
                     }
                 }
 
-                if !isLandscapeViewport {
-                    Spacer(minLength: 4)
-                        .frame(maxHeight: 16)
-                }
+                Spacer(minLength: isLandscapeViewport ? 10 : 20)
 
                 Button {
                     guard !chosenCards.isEmpty else { return }
@@ -137,7 +135,8 @@ struct ShareCardsPicker: View {
                         .foregroundColor(.white.opacity(0.55))
                 }
 
-                Spacer(minLength: isLandscapeViewport ? 8 : 16)
+                Spacer(minLength: isLandscapeViewport ? 6 : 14)
+                    .frame(maxHeight: isLandscapeViewport ? 14 : 24)
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
