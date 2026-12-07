@@ -1475,21 +1475,51 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         private var framed = false
         private var atHome = false
         private var lastRecenterToken = 0
-        private var drawnKey: String?
+        private var drawnDetail: AllRoutesMapScreen.AtlasLine.Detail?
+        private var drawnIsLightMap: Bool?
+        private var drawnKind: AllRoutesMapScreen.RouteKind?
+        private var drawnBox: (minLat: Double, maxLat: Double, minLon: Double, maxLon: Double)?
+        private var redrawGeneration: Int = 0
         private var countryCache: [String: [MKOverlay]] = [:]
+        private var memoryWarningObserver: NSObjectProtocol?
         var onRegionChanged: ((MKCoordinateRegion) -> Void)?
         var isDismantled = false
         // 单层 halo + core（共 2 层叠加，相比原先 4x2+1=9 层全球瓦片缓存内存直降 ~80%）
         private static let layers = 1
+
+        override init() {
+            super.init()
+            memoryWarningObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.countryCache.removeAll()
+            }
+        }
+
+        deinit {
+            if let memoryWarningObserver {
+                NotificationCenter.default.removeObserver(memoryWarningObserver)
+            }
+        }
 
         func markExternallyFramed() {
             framed = true
         }
 
         func cleanup() {
+            redrawGeneration += 1
             lines = []
             countryCache = [:]
-            drawnKey = nil
+            drawnDetail = nil
+            drawnIsLightMap = nil
+            drawnKind = nil
+            drawnBox = nil
+            if let memoryWarningObserver {
+                NotificationCenter.default.removeObserver(memoryWarningObserver)
+                self.memoryWarningObserver = nil
+            }
         }
 
         func update(_ map: MKMapView, lines: [AllRoutesMapScreen.AtlasLine], kind: AllRoutesMapScreen.RouteKind,
@@ -1509,8 +1539,12 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
             self.isLightMap = isLightMap
             self.focus = focus
             if changed {
+                redrawGeneration += 1
                 countryCache = [:]
-                drawnKey = nil
+                drawnDetail = nil
+                drawnIsLightMap = nil
+                drawnKind = nil
+                drawnBox = nil
             }
 
             let padding = UIEdgeInsets(top: 56, left: 24, bottom: 68, right: 24)
@@ -1547,35 +1581,96 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
 
         private func redraw(_ map: MKMapView) {
             let det = detail(for: map)
-            var box: (minLat: Double, maxLat: Double, minLon: Double, maxLon: Double)?
-            var key = "\(det.rawValue)|\(isLightMap)"
-            if det != .country {
-                let region = map.region
-                let step = max(0.005, region.span.latitudeDelta)
-                let lat = (region.center.latitude / step).rounded() * step
-                let lon = (region.center.longitude / step).rounded() * step
-                box = (lat - step * 1.6, lat + step * 1.6,
-                       lon - region.span.longitudeDelta * 1.6, lon + region.span.longitudeDelta * 1.6)
-                key += "|\(lat)|\(lon)|\(step)"
-            }
-            guard key != drawnKey else { return }
-            drawnKey = key
+            let currentKind = kind
+            let currentIsLight = isLightMap
 
-            let overlays: [MKOverlay]
-            if det == .country, let cached = countryCache[key] {
-                overlays = cached
-            } else {
-                let visible: [AllRoutesMapScreen.AtlasLine]
-                if let b = box {
-                    visible = lines.filter { $0.maxLat >= b.minLat && $0.minLat <= b.maxLat && $0.maxLon >= b.minLon && $0.minLon <= b.maxLon }
-                } else {
-                    visible = lines
+            if det == .country {
+                if drawnDetail == .country, drawnIsLightMap == currentIsLight, drawnKind == currentKind {
+                    return
                 }
-                let level: AllRoutesMapScreen.AtlasLine.Detail = (det == .street && visible.count > 3_000) ? .city : det
-                overlays = Self.buildOverlays(visible, detail: level, kind: kind, isLightMap: isLightMap)
-                if det == .country { countryCache[key] = overlays }
+                drawnDetail = .country
+                drawnIsLightMap = currentIsLight
+                drawnKind = currentKind
+                drawnBox = nil
+
+                let cacheKey = "country|\(currentIsLight)|\(currentKind.rawValue)"
+                if let cached = countryCache[cacheKey] {
+                    applyOverlays(cached, to: map)
+                    return
+                }
+                let snapshot = lines
+                if snapshot.count > 200 {
+                    redrawGeneration += 1
+                    let gen = redrawGeneration
+                    DispatchQueue.global(qos: .userInitiated).async { [weak self, weak map] in
+                        let overlays = Self.buildOverlays(snapshot, detail: .country, kind: currentKind, isLightMap: currentIsLight)
+                        DispatchQueue.main.async {
+                            guard let self, let map, !self.isDismantled, self.redrawGeneration == gen else { return }
+                            self.countryCache[cacheKey] = overlays
+                            self.applyOverlays(overlays, to: map)
+                        }
+                    }
+                } else {
+                    let overlays = Self.buildOverlays(snapshot, detail: .country, kind: currentKind, isLightMap: currentIsLight)
+                    countryCache[cacheKey] = overlays
+                    applyOverlays(overlays, to: map)
+                }
+                return
             }
 
+            let region = map.region
+            let halfLat = max(0.002, region.span.latitudeDelta * 0.55)
+            let halfLon = max(0.002, region.span.longitudeDelta * 0.55)
+            let visMinLat = region.center.latitude - halfLat
+            let visMaxLat = region.center.latitude + halfLat
+            let visMinLon = region.center.longitude - halfLon
+            let visMaxLon = region.center.longitude + halfLon
+
+            if drawnDetail == det,
+               drawnIsLightMap == currentIsLight,
+               drawnKind == currentKind,
+               let box = drawnBox,
+               visMinLat >= box.minLat, visMaxLat <= box.maxLat,
+               visMinLon >= box.minLon, visMaxLon <= box.maxLon {
+                return
+            }
+
+            // 以 2.8 倍视口作为缓冲包围盒，常规平移和小幅缩放不再重建覆盖层，避免频繁丢弃 MapKit 瓦片缓存
+            let bufLat = max(0.01, region.span.latitudeDelta * 1.4)
+            let bufLon = max(0.01, region.span.longitudeDelta * 1.4)
+            let box = (
+                minLat: region.center.latitude - bufLat,
+                maxLat: region.center.latitude + bufLat,
+                minLon: region.center.longitude - bufLon,
+                maxLon: region.center.longitude + bufLon
+            )
+            drawnDetail = det
+            drawnIsLightMap = currentIsLight
+            drawnKind = currentKind
+            drawnBox = box
+
+            let visible = lines.filter {
+                $0.maxLat >= box.minLat && $0.minLat <= box.maxLat &&
+                $0.maxLon >= box.minLon && $0.minLon <= box.maxLon
+            }
+            let level: AllRoutesMapScreen.AtlasLine.Detail = (det == .street && visible.count > 3_000) ? .city : det
+            if visible.count > 200 {
+                redrawGeneration += 1
+                let gen = redrawGeneration
+                DispatchQueue.global(qos: .userInitiated).async { [weak self, weak map] in
+                    let overlays = Self.buildOverlays(visible, detail: level, kind: currentKind, isLightMap: currentIsLight)
+                    DispatchQueue.main.async {
+                        guard let self, let map, !self.isDismantled, self.redrawGeneration == gen else { return }
+                        self.applyOverlays(overlays, to: map)
+                    }
+                }
+            } else {
+                let overlays = Self.buildOverlays(visible, detail: level, kind: currentKind, isLightMap: currentIsLight)
+                applyOverlays(overlays, to: map)
+            }
+        }
+
+        private func applyOverlays(_ overlays: [MKOverlay], to map: MKMapView) {
             // 先移除旧覆盖层再添加新覆盖层，避免缩放/平移时新旧两套瓦片缓存同时驻留导致内存翻倍
             let old = map.overlays
             if !old.isEmpty {
