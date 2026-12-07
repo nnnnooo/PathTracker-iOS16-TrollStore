@@ -14,11 +14,49 @@ enum PhotoBatchGeotagger {
     private static let undoHistoryKey = "wt16.photos.geotag.undoHistory.v1"
     private static let maxUndoBatches = 10
 
-    struct UnlocatedPhotoItem: Identifiable, Hashable, Sendable {
+    struct UnlocatedPhotoItem: Identifiable, Hashable, Codable, Sendable {
         let id: String // PHAsset.localIdentifier
         let creationDate: Date
         let isScreenshot: Bool
         var cameraModel: String? // nil=未扫描, ""=无相机信息, "__icloud__"=iCloud未下载, 其余=相机型号
+    }
+
+    struct ScanCache: Codable, Sendable {
+        let excludeScreenshots: Bool
+        let updatedAt: Date
+        let items: [UnlocatedPhotoItem]
+        let cameraModels: [String: String]
+    }
+
+    private static func cacheFileURL(excludeScreenshots: Bool) -> URL {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let suffix = excludeScreenshots ? "noshot" : "all"
+        return dir.appendingPathComponent("wt16_unlocated_geotag_cache_\(suffix)_v1.json")
+    }
+
+    static func loadScanCache(excludeScreenshots: Bool) -> ScanCache? {
+        let url = cacheFileURL(excludeScreenshots: excludeScreenshots)
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(ScanCache.self, from: data) else {
+            return nil
+        }
+        return decoded
+    }
+
+    static func saveScanCache(excludeScreenshots: Bool, items: [UnlocatedPhotoItem], cameraModels: [String: String]) {
+        let payload = ScanCache(
+            excludeScreenshots: excludeScreenshots,
+            updatedAt: Date(),
+            items: items,
+            cameraModels: cameraModels
+        )
+        let url = cacheFileURL(excludeScreenshots: excludeScreenshots)
+        DispatchQueue.global(qos: .utility).async {
+            if let data = try? JSONEncoder().encode(payload) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
     }
 
     enum CameraFilter: Hashable, Identifiable {
@@ -175,40 +213,60 @@ enum PhotoBatchGeotagger {
         }.value
     }
 
+    private static func extractCameraModel(from data: Data) -> String {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return noCameraSentinel
+        }
+        let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        let rawMake = (tiff?[kCGImagePropertyTIFFMake] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawModel = (tiff?[kCGImagePropertyTIFFModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if rawModel.isEmpty && rawMake.isEmpty {
+            return noCameraSentinel
+        } else if rawModel.isEmpty {
+            return rawMake
+        } else if rawMake.isEmpty
+                    || rawMake.caseInsensitiveCompare("Apple") == .orderedSame
+                    || rawModel.lowercased().hasPrefix(rawMake.lowercased()) {
+            return rawModel
+        } else {
+            return "\(rawMake) \(rawModel)"
+        }
+    }
+
     private static func readCameraModel(for asset: PHAsset, allowNetwork: Bool) -> String {
         autoreleasepool {
-            let options = PHImageRequestOptions()
-            options.isSynchronous = true
-            options.isNetworkAccessAllowed = allowNetwork
-            options.deliveryMode = .highQualityFormat
-            options.version = .original
+            // 1. 优先读取本地已有的优化副本（version = .current, deliveryMode = .fastFormat），
+            //    开启「优化 iPhone 储存空间」时也能零下载直接读到 EXIF 机型
+            let fastOpts = PHImageRequestOptions()
+            fastOpts.isSynchronous = true
+            fastOpts.isNetworkAccessAllowed = false
+            fastOpts.deliveryMode = .fastFormat
+            fastOpts.version = .current
 
-            var result = iCloudSentinel
-            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
-                guard let data,
-                      let source = CGImageSourceCreateWithData(data as CFData, nil),
-                      let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
-                    result = iCloudSentinel
-                    return
-                }
-
-                let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
-                let rawMake = (tiff?[kCGImagePropertyTIFFMake] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let rawModel = (tiff?[kCGImagePropertyTIFFModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-                if rawModel.isEmpty && rawMake.isEmpty {
-                    result = noCameraSentinel
-                } else if rawModel.isEmpty {
-                    result = rawMake
-                } else if rawMake.isEmpty
-                            || rawMake.caseInsensitiveCompare("Apple") == .orderedSame
-                            || rawModel.lowercased().hasPrefix(rawMake.lowercased()) {
-                    result = rawModel
-                } else {
-                    result = "\(rawMake) \(rawModel)"
-                }
+            var foundData: Data?
+            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: fastOpts) { data, _, _, _ in
+                foundData = data
             }
-            return result
+            if let data = foundData {
+                return extractCameraModel(from: data)
+            }
+
+            // 2. 本地无优化副本时，若允许联网再从 iCloud 拉取；否则回退检查本地原图
+            let origOpts = PHImageRequestOptions()
+            origOpts.isSynchronous = true
+            origOpts.isNetworkAccessAllowed = allowNetwork
+            origOpts.deliveryMode = .fastFormat
+            origOpts.version = .original
+
+            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: origOpts) { data, _, _, _ in
+                foundData = data
+            }
+            if let data = foundData {
+                return extractCameraModel(from: data)
+            }
+            return iCloudSentinel
         }
     }
 
@@ -409,10 +467,35 @@ enum PhotoBatchGeotagger {
                 exifIDs.append(contentsOf: chunkExifIDs)
                 fallbackCount += chunkFallback
             } catch {
-                if firstErrorMessage == nil {
-                    firstErrorMessage = "写入系统相册失败：\(error.localizedDescription)"
+                // 若含 EXIF 的整批提交被系统相册拒绝（例如特殊格式触发 PHPhotosError 3302），自动降级为仅写入相册位置属性重试，确保定位写入成功
+                if writeToEXIF && !chunkExifIDs.isEmpty {
+                    do {
+                        try await PHPhotoLibrary.shared().performChanges {
+                            for asset in slice {
+                                let req = PHAssetChangeRequest(for: asset)
+                                req.location = CLLocation(
+                                    coordinate: wgs84Coordinate,
+                                    altitude: 0,
+                                    horizontalAccuracy: 5,
+                                    verticalAccuracy: -1,
+                                    timestamp: asset.creationDate ?? Date()
+                                )
+                            }
+                        }
+                        succeededIDs.append(contentsOf: slice.map(\.localIdentifier))
+                        fallbackCount += slice.count
+                    } catch let retryErr {
+                        if firstErrorMessage == nil {
+                            firstErrorMessage = "写入系统相册失败：\(retryErr.localizedDescription)"
+                        }
+                        break
+                    }
+                } else {
+                    if firstErrorMessage == nil {
+                        firstErrorMessage = "写入系统相册失败：\(error.localizedDescription)"
+                    }
+                    break
                 }
-                break
             }
             // 本批提交后立即释放临时 PHContentEditingOutput 引用，避免大批量占满临时磁盘
             prepared.removeAll(keepingCapacity: false)
@@ -454,11 +537,6 @@ enum PhotoBatchGeotagger {
         )
     }
 
-    private static let supportedDestinationTypes: Set<String> = {
-        let arr = (CGImageDestinationCopyTypeIdentifiers() as? [String]) ?? []
-        return Set(arr)
-    }()
-
     private static func prepareEXIFEditingOutput(
         for asset: PHAsset,
         wgs84Coordinate: CLLocationCoordinate2D,
@@ -497,25 +575,27 @@ enum PhotoBatchGeotagger {
             autoreleasepool {
                 guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil) else { return false }
 
-                let sourceTypeStr = CGImageSourceGetType(source) as String?
-                let preferredType: CFString = {
-                    if let s = sourceTypeStr, supportedDestinationTypes.contains(s) {
-                        return s as CFString
-                    }
-                    return UTType.jpeg.identifier as CFString
-                }()
-
-                var dest = CGImageDestinationCreateWithURL(output.renderedContentURL as CFURL, preferredType, 1, nil)
-                if dest == nil && (preferredType as String) != UTType.jpeg.identifier {
-                    dest = CGImageDestinationCreateWithURL(output.renderedContentURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
+                // iOS 16 的 PHContentEditingOutput.renderedContentURL 固定要求 JPEG 格式，
+                // 写入 HEIC/PNG 字节流会被 PhotoKit 校验直接拒绝并报 PHPhotosErrorDomain 3302
+                let jpegType = UTType.jpeg.identifier as CFString
+                guard let dest = CGImageDestinationCreateWithURL(output.renderedContentURL as CFURL, jpegType, 1, nil) else {
+                    return false
                 }
-                guard let dest else { return false }
 
                 var mergedProps = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
                 mergedProps[kCGImagePropertyGPSDictionary] = gpsDict
-                mergedProps[kCGImageDestinationLossyCompressionQuality] = 0.96
+                mergedProps[kCGImageDestinationLossyCompressionQuality] = 0.95
 
-                CGImageDestinationAddImageFromSource(dest, source, 0, mergedProps as CFDictionary)
+                let sourceTypeStr = CGImageSourceGetType(source) as String?
+                if sourceTypeStr == UTType.jpeg.identifier {
+                    // 源图本身是 JPEG 时直接无损拷贝码流并注入 GPS EXIF
+                    CGImageDestinationAddImageFromSource(dest, source, 0, mergedProps as CFDictionary)
+                } else if let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+                    // 源图是 HEIC/PNG 等非 JPEG 格式时转为标准 JPEG 写入 renderedContentURL
+                    CGImageDestinationAddImage(dest, cgImage, mergedProps as CFDictionary)
+                } else {
+                    return false
+                }
                 return CGImageDestinationFinalize(dest)
             }
         }.value
