@@ -48,12 +48,23 @@ enum PlacesBaseMapStyle: String, CaseIterable, Identifiable {
     }
 }
 
+private final class SharedMapRegionBox {
+    var region: MKCoordinateRegion?
+}
+
 struct UnifiedMapTabView: View {
     @Binding var showingSettings: Bool
     @AppStorage("wt16.map.lastMode") private var modeRaw: String = UnifiedMapMode.regions.rawValue
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
-    @State private var sharedRegion: MKCoordinateRegion?
+    @State private var sharedRegionBox = SharedMapRegionBox()
+
+    private var sharedRegionBinding: Binding<MKCoordinateRegion?> {
+        Binding(
+            get: { sharedRegionBox.region },
+            set: { sharedRegionBox.region = $0 }
+        )
+    }
 
     private var mode: UnifiedMapMode {
         UnifiedMapMode(rawValue: modeRaw) ?? .regions
@@ -73,14 +84,14 @@ struct UnifiedMapTabView: View {
                             isFullScreen: .constant(true),
                             hideChrome: .constant(isLandscape),
                             embeddedInUnifiedMap: true,
-                            sharedRegion: $sharedRegion
+                            sharedRegion: sharedRegionBinding
                         )
                     case .places:
-                        RondPlacesMapContent(sharedRegion: $sharedRegion)
+                        RondPlacesMapContent(sharedRegion: sharedRegionBinding)
                     case .routes:
                         AllRoutesMapScreen(
                             embeddedInUnifiedMap: true,
-                            sharedRegion: $sharedRegion
+                            sharedRegion: sharedRegionBinding
                         )
                     }
                 }
