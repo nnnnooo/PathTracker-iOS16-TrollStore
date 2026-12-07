@@ -129,16 +129,18 @@ private struct GPSSignalPopoverContent: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(.secondary)
                     Text(accuracyMetersText)
-                        .font(.system(size: 24, weight: .bold, design: .rounded))
+                        .font(.system(size: 23, weight: .bold, design: .rounded))
                         .monospacedDigit()
                         .foregroundColor(.primary)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.75)
+                        .minimumScaleFactor(0.65)
+                        .fixedSize(horizontal: true, vertical: false)
                     Text("米")
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
                 }
-                .frame(minWidth: 54)
+                .frame(minWidth: 62)
+                .fixedSize(horizontal: true, vertical: false)
 
                 Divider()
                     .frame(height: 54)
@@ -148,6 +150,8 @@ private struct GPSSignalPopoverContent: View {
                         Text(statusTitle)
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(.white)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(barColor, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -171,11 +175,14 @@ private struct GPSSignalPopoverContent: View {
                                     }
                                     Text(probing ? "检测中" : "测信号")
                                         .font(.system(size: 11, weight: .semibold))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                 }
                                 .foregroundColor(.blue)
-                                .padding(.horizontal, 7)
+                                .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
                                 .background(Color.blue.opacity(0.12), in: Capsule())
+                                .fixedSize(horizontal: true, vertical: false)
                             }
                             .buttonStyle(.plain)
                             .disabled(probing)
@@ -238,7 +245,7 @@ private struct GPSSignalPopoverContent: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .frame(width: 268, alignment: .leading)
+        .frame(width: 286, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
     }
 }
@@ -246,6 +253,16 @@ private struct GPSSignalPopoverContent: View {
 /// Tracks popover disappearance regardless of whether dismissal was interactive or programmatic.
 private final class PopoverHostingController<Content: View>: UIHostingController<Content> {
     var onDisappear: (() -> Void)?
+    var fixedPopoverWidth: CGFloat = 286
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let fitted = sizeThatFits(in: CGSize(width: fixedPopoverWidth, height: CGFloat.greatestFiniteMagnitude))
+        let target = CGSize(width: fixedPopoverWidth, height: max(44, ceil(fitted.height)))
+        if abs(preferredContentSize.width - target.width) > 1 || abs(preferredContentSize.height - target.height) > 1 {
+            preferredContentSize = target
+        }
+    }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
@@ -280,6 +297,8 @@ private final class PopoverPresenter: NSObject, UIPopoverPresentationControllerD
             guard let self, self.requestID == currentID, let anchor, anchor.window != nil, let presenter else { return }
             guard !presenter.isBeingDismissed, !presenter.isBeingPresented, presenter.transitionCoordinator == nil, presenter.presentedViewController == nil else { return }
             let host = PopoverHostingController(rootView: content)
+            host.fixedPopoverWidth = width
+            host.sizingOptions = [.preferredContentSize]
             host.modalPresentationStyle = .popover
             host.view.backgroundColor = .clear
             let fitted = host.sizeThatFits(in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))

@@ -358,8 +358,8 @@ struct ChinaLightUpSection: View {
                     Spacer(minLength: 4)
 
                     if isLandscapeFullScreen {
-                        HStack(spacing: 8) {
-                            mapActionButtons(fullScreen: fullScreen, hudAccent: hudAccent, buttonSize: 34, closeLast: true)
+                        HStack(spacing: 6) {
+                            mapActionButtons(fullScreen: fullScreen, hudAccent: hudAccent, buttonSize: 30, closeLast: true)
                         }
                         .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
                         .padding(.trailing, 12)

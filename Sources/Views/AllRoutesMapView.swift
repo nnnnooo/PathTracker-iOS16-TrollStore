@@ -593,8 +593,8 @@ struct AllRoutesMapScreen: View {
             }
             Spacer()
             if isLandscape {
-                HStack(spacing: 8) {
-                    routesActionButtons(size: 34)
+                HStack(spacing: 6) {
+                    routesActionButtons(size: 30)
                 }
             } else {
                 VStack(spacing: 8) {
@@ -948,9 +948,9 @@ struct AllRoutesMapScreen: View {
 
     private var bottomControls: some View {
         let goldTint = RouteKind.all.tint
-        return VStack(spacing: 10) {
+        return VStack(spacing: 8) {
             if portraitFiltersExpanded {
-                VStack(spacing: 10) {
+                VStack(spacing: 8) {
                     if !allPlaces.isEmpty {
                         placeFilterRow
                     }
@@ -959,7 +959,7 @@ struct AllRoutesMapScreen: View {
 
                     if availableKinds.count > 2 {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
+                            HStack(spacing: 6) {
                                 ForEach(availableKinds) { option in
                                     let selected = (kind == option)
                                     Button {
@@ -969,10 +969,11 @@ struct AllRoutesMapScreen: View {
                                         }
                                     } label: {
                                         Label(option.title, systemImage: option.symbol)
-                                            .font(.subheadline.weight(.semibold))
+                                            .font(.footnote.weight(.semibold))
                                             .foregroundColor(selected ? .black : ctrlPrimary)
-                                            .padding(.horizontal, 14)
-                                            .padding(.vertical, 8)
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 6)
                                             .background(
                                                 selected ? AnyShapeStyle(option.tint) : AnyShapeStyle(.ultraThinMaterial),
                                                 in: Capsule()
@@ -980,28 +981,27 @@ struct AllRoutesMapScreen: View {
                                             .overlay(
                                                 Capsule().stroke(selected ? Color.clear : ctrlStroke, lineWidth: 0.7)
                                             )
+                                            .contentShape(Capsule())
                                     }
                                     .buttonStyle(.plain)
+                                    .contentShape(Capsule())
                                 }
                             }
                             .padding(.horizontal, 16)
                         }
                     }
                 }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
             HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
                         Text(totalDistanceText)
-                            .font(.headline.weight(.bold))
-                            .monospacedDigit()
+                            .font(.system(size: 16, weight: .bold).monospacedDigit())
                             .lineLimit(1)
-                            .minimumScaleFactor(0.75)
                         Text("\(daysCount) 天")
-                            .font(.subheadline.weight(.semibold))
-                            .monospacedDigit()
+                            .font(.system(size: 16, weight: .bold).monospacedDigit())
                             .foregroundColor(ctrlSecondary)
                             .lineLimit(1)
                     }
@@ -1018,7 +1018,7 @@ struct AllRoutesMapScreen: View {
 
                 Button {
                     Haptics.selection()
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
                         portraitFiltersExpanded.toggle()
                     }
                 } label: {
@@ -1027,17 +1027,21 @@ struct AllRoutesMapScreen: View {
                             .font(.caption.weight(.bold))
                         Text(portraitFiltersExpanded ? "收起" : (hasActiveRouteFilter ? "已筛选" : "筛选"))
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
                     }
                     .foregroundColor(hasActiveRouteFilter && !portraitFiltersExpanded ? .black : ctrlPrimary)
-                    .padding(.horizontal, 12)
+                    .frame(minWidth: 68)
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 7)
                     .background(
                         hasActiveRouteFilter && !portraitFiltersExpanded ? AnyShapeStyle(goldTint) : AnyShapeStyle(ctrlPillBg),
                         in: Capsule()
                     )
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
+            .animation(nil, value: portraitFiltersExpanded)
             .foregroundColor(ctrlPrimary)
             .padding(.horizontal, 16)
             .padding(.vertical, 11)
@@ -1077,12 +1081,12 @@ struct AllRoutesMapScreen: View {
                     }
                 } label: {
                     Text(option.title)
-                        .font(.subheadline.weight(.semibold))
+                        .font(.footnote.weight(.semibold))
                         .foregroundColor(selected ? .black : ctrlPrimary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
+                        .padding(.vertical, 8)
                         .background {
                             if selected { Capsule().fill(goldTint) }
                         }
@@ -1120,26 +1124,26 @@ struct AllRoutesMapScreen: View {
                         Text(menuTitle)
                             .monospacedDigit()
                             .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .minimumScaleFactor(0.85)
                     }
                     Image(systemName: isCustomOrPast ? "chevron.up.chevron.down" : "calendar")
-                        .font(isCustomOrPast ? .caption2.weight(.bold) : .subheadline.weight(.semibold))
+                        .font(isCustomOrPast ? .caption2.weight(.bold) : .footnote.weight(.semibold))
                 }
-                .font(.subheadline.weight(.semibold))
+                .font(.footnote.weight(.semibold))
                 .foregroundColor(isCustomOrPast ? .black : ctrlPrimary)
                 .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 9)
+                .padding(.horizontal, isCustomOrPast ? 9 : 10)
+                .padding(.vertical, 8)
                 .background {
                     if isCustomOrPast { Capsule().fill(goldTint) }
                 }
                 .contentShape(Capsule())
             }
-            .layoutPriority(2)
+            .layoutPriority(1)
         }
         .padding(4)
         .background(.ultraThinMaterial, in: Capsule())
+        .clipShape(Capsule())
         .overlay(Capsule().stroke(ctrlStroke, lineWidth: 0.8))
         .padding(.horizontal, 16)
     }

@@ -37,7 +37,7 @@ struct ShareCardsPicker: View {
         GeometryReader { geo in
             let isLandscapeViewport = geo.size.width > geo.size.height
             let horizontalPad: CGFloat = choosing ? (isLandscapeViewport ? 48 : 32) : (isLandscapeViewport ? 36 : 24)
-            let reservedBottom: CGFloat = (choosing ? 116 : 68) + (note?.isEmpty == false ? 28 : 0) + 28
+            let reservedBottom: CGFloat = (choosing ? 124 : 84) + (note?.isEmpty == false ? 28 : 0) + 28
             let maxCardHeight = max(140, geo.size.height - reservedBottom)
             let maxCardWidth = max(180, geo.size.width - horizontalPad * 2)
             let aspectFitHeight = maxCardWidth / activeImageAspect
@@ -49,7 +49,7 @@ struct ShareCardsPicker: View {
             }()
 
             VStack(spacing: isLandscapeViewport ? 12 : 16) {
-                Spacer(minLength: 0)
+                Spacer(minLength: isLandscapeViewport ? 6 : 12)
 
                 if choosing {
                     TabView(selection: $currentID) {
@@ -103,6 +103,11 @@ struct ShareCardsPicker: View {
                     }
                 }
 
+                if !isLandscapeViewport {
+                    Spacer(minLength: 4)
+                        .frame(maxHeight: 16)
+                }
+
                 Button {
                     guard !chosenCards.isEmpty else { return }
                     Haptics.medium()
@@ -132,7 +137,7 @@ struct ShareCardsPicker: View {
                         .foregroundColor(.white.opacity(0.55))
                 }
 
-                Spacer(minLength: 0)
+                Spacer(minLength: isLandscapeViewport ? 8 : 16)
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }

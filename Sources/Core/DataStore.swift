@@ -10,14 +10,20 @@ final class DataStore: ObservableObject {
         didSet { cachedDayChunks.removeAll(keepingCapacity: true) }
     }
     @Published private(set) var stays: [Stay] = [] {
-        didSet { cachedDayStays.removeAll(keepingCapacity: true) }
+        didSet {
+            cachedDayStays.removeAll(keepingCapacity: true)
+            placesRevision &+= 1
+        }
     }
     @Published private(set) var trips: [Trip] = []
 
     private var cachedDayChunks: [Date: [TrackChunk]] = [:]
     private var cachedDayStays: [Date: [Stay]] = [:]
     @Published private(set) var privacyZones: [PrivacyZone] = []
-    @Published private(set) var placeRules: [PlaceRule] = []
+    @Published private(set) var placeRules: [PlaceRule] = [] {
+        didSet { placesRevision &+= 1 }
+    }
+    @Published private(set) var placesRevision: Int = 0
 
     private var db: OpaquePointer?
     let dbURL: URL
