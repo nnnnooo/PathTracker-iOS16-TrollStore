@@ -87,41 +87,52 @@ enum PhotoBatchGeotagger {
             options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
             options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
             let fetched = PHAsset.fetchAssets(with: options)
+            let totalCount = fetched.count
 
             var items: [UnlocatedPhotoItem] = []
-            items.reserveCapacity(min(fetched.count, 4096))
+            items.reserveCapacity(min(totalCount, 4096))
 
-            for idx in 0..<fetched.count {
-                let asset = fetched.object(at: idx)
-                let isShot = asset.mediaSubtypes.contains(.photoScreenshot)
-                if excludeScreenshots && isShot { continue }
+            // 每 500 张释放一次 autoreleasepool，避免 5 万张大相册遍历产生临时 Obj-C 对象峰值
+            let strideSize = 500
+            var start = 0
+            while start < totalCount {
+                if Task.isCancelled { return items }
+                let end = min(start + strideSize, totalCount)
+                autoreleasepool {
+                    for idx in start..<end {
+                        let asset = fetched.object(at: idx)
+                        let isShot = asset.mediaSubtypes.contains(.photoScreenshot)
+                        if excludeScreenshots && isShot { continue }
 
-                if let loc = asset.location,
-                   CLLocationCoordinate2DIsValid(loc.coordinate),
-                   (abs(loc.coordinate.latitude) > 0.0001 || abs(loc.coordinate.longitude) > 0.0001) {
-                    continue
+                        if let loc = asset.location,
+                           CLLocationCoordinate2DIsValid(loc.coordinate),
+                           (abs(loc.coordinate.latitude) > 0.0001 || abs(loc.coordinate.longitude) > 0.0001) {
+                            continue
+                        }
+
+                        items.append(UnlocatedPhotoItem(
+                            id: asset.localIdentifier,
+                            creationDate: asset.creationDate ?? asset.modificationDate ?? Date.distantPast,
+                            isScreenshot: isShot,
+                            cameraModel: nil
+                        ))
+                    }
                 }
-
-                items.append(UnlocatedPhotoItem(
-                    id: asset.localIdentifier,
-                    creationDate: asset.creationDate ?? asset.modificationDate ?? Date.distantPast,
-                    isScreenshot: isShot,
-                    cameraModel: nil
-                ))
+                start = end
             }
             return items
         }.value
     }
 
-    // MARK: - 2. 仅对无定位照片读取 EXIF 相机型号（零像素解码）
+    // MARK: - 2. 仅对无定位照片读取 EXIF 相机型号（节流 + 严格背压，避免主线程拥堵）
 
     static func scanCameraModels(
         assetIDs: [String],
         allowNetwork: Bool,
-        onBatchUpdate: @escaping @Sendable (_ done: Int, _ total: Int, _ partial: [String: String]) -> Void
+        onBatchUpdate: @escaping @Sendable (_ done: Int, _ total: Int, _ partial: [String: String]) async -> Void
     ) async {
         guard !assetIDs.isEmpty else {
-            onBatchUpdate(0, 0, [:])
+            await onBatchUpdate(0, 0, [:])
             return
         }
 
@@ -136,7 +147,8 @@ enum PhotoBatchGeotagger {
 
             let total = assetIDs.count
             var partial: [String: String] = [:]
-            partial.reserveCapacity(32)
+            partial.reserveCapacity(64)
+            var lastEmitUptime = ProcessInfo.processInfo.systemUptime
 
             for (index, id) in assetIDs.enumerated() {
                 if Task.isCancelled { return }
@@ -146,10 +158,18 @@ enum PhotoBatchGeotagger {
                     partial[id] = noCameraSentinel
                 }
 
-                if partial.count >= 25 || index == total - 1 {
+                // 每 20 张礼让 5ms，避免后台全量读盘把系统 assetsd 缩略图加载通道堵死
+                if index > 0 && index % 20 == 0 {
+                    try? await Task.sleep(nanoseconds: 5_000_000)
+                }
+
+                let now = ProcessInfo.processInfo.systemUptime
+                let isLast = (index == total - 1)
+                if isLast || (partial.count >= 40 && (now - lastEmitUptime) >= 0.4) {
                     let snapshot = partial
                     partial.removeAll(keepingCapacity: true)
-                    onBatchUpdate(index + 1, total, snapshot)
+                    lastEmitUptime = now
+                    await onBatchUpdate(index + 1, total, snapshot)
                 }
             }
         }.value
