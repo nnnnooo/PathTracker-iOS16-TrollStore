@@ -1,6 +1,7 @@
 import Foundation
 import CoreLocation
 import Photos
+import ImageIO
 
 enum PhotoFootprints {
     static let source = "photos"
@@ -125,15 +126,65 @@ enum PhotoFootprints {
             || (location.verticalAccuracy < 0 && abs(location.altitude) < 0.001 && location.speed < 0 && location.course < 0)
     }
 
-    /// 将 PHAsset.location 归一化为 WGS-84 坐标：
-    /// 中国大陆用户在系统「照片」App 手动为无定位照片「调整位置」时，系统写入的常是高德 GCJ-02 坐标
-    /// （特征：horizontalAccuracy <= 0 或无海拔/垂直精度/速度元数据），若直接当 WGS-84 入库会被地图二次偏移约 500 米。
-    static func normalizedGPSCoordinate(from location: CLLocation) -> CLLocationCoordinate2D {
-        let coord = location.coordinate
-        if isLikelyManuallyAssignedLocation(location) && ChinaCoordinates.isInMainland(coord) {
-            return coord.asGPS
+    enum ExifGPSStatus: Sendable {
+        case hasOriginalGPS     // 原图 EXIF 自带 GPSLatitude/GPSLongitude（正常相机/设备 WGS-84，绝非手动补定位）
+        case missingOriginalGPS // 原图 EXIF 无 GPS，但 PHAsset.location 有坐标（铁证：系统相册手动添加位置）
+        case unavailable        // 视频或仅存 iCloud 未缓存本地，无法读取原图 EXIF
+    }
+
+    /// 零网络、不解码像素，仅读取本地原图文件头 EXIF 判断是否自带原始 GPS。
+    static func inspectLocalOriginalExifGPS(for asset: PHAsset) -> ExifGPSStatus {
+        guard asset.mediaType == .image else { return .unavailable }
+        let options = PHImageRequestOptions()
+        options.isSynchronous = true
+        options.isNetworkAccessAllowed = false
+        options.deliveryMode = .highQualityFormat
+        options.version = .original
+
+        var status: ExifGPSStatus = .unavailable
+        PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+            guard let data,
+                  let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+                status = .unavailable
+                return
+            }
+            if let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any],
+               gps[kCGImagePropertyGPSLatitude] != nil,
+               gps[kCGImagePropertyGPSLongitude] != nil {
+                status = .hasOriginalGPS
+            } else {
+                status = .missingOriginalGPS
+            }
         }
-        return coord
+        return status
+    }
+
+    /// 将 PHAsset.location 归一化为 WGS-84 坐标：
+    /// 结合「CLLocation 缺少 GPS 元数据 + 原图 EXIF 无 GPS（或拍摄后超过 1 小时才被修改）」双重确认，
+    /// 仅对系统「照片」手动添加的中国大陆 GCJ-02 位置做反解，绝不误伤老款手机/相机/安卓自带 WGS-84 照片。
+    static func normalizedGPSCoordinate(from asset: PHAsset, location: CLLocation) -> CLLocationCoordinate2D {
+        let coord = location.coordinate
+        guard isLikelyManuallyAssignedLocation(location) && ChinaCoordinates.isInMainland(coord) else {
+            return coord
+        }
+        switch inspectLocalOriginalExifGPS(for: asset) {
+        case .hasOriginalGPS:
+            return coord
+        case .missingOriginalGPS:
+            return coord.asGPS
+        case .unavailable:
+            if let cDate = asset.creationDate, let mDate = asset.modificationDate,
+               mDate.timeIntervalSince(cDate) > 3600 {
+                return coord.asGPS
+            }
+            return coord
+        }
+    }
+
+    enum ManualFixEvidence: String, Sendable {
+        case confirmedNoExifGPS // 原图 EXIF 无 GPS，铁证为手动补定位（默认勾选）
+        case iCloudUnverified   // 原图在 iCloud 未缓存本地且拍摄后被修改过（默认不勾选，供人工确认）
     }
 
     struct ManualLocationFixCandidate: Identifiable, Sendable {
@@ -142,6 +193,9 @@ enum PhotoFootprints {
         let correctedCoordinate: CLLocationCoordinate2D
         let offsetMeters: Double
         let matchedPhotoCount: Int
+        let sampleAssetIdentifier: String?
+        let latestModificationDate: Date?
+        let evidence: ManualFixEvidence
     }
 
     struct ManualLocationFixResult: Sendable {
@@ -150,8 +204,8 @@ enum PhotoFootprints {
         let queuedRetagCount: Int
     }
 
-    /// 扫描现有相册停留记录，精准匹配“中国大陆 + 手动补定位 + 仍停留在未纠偏 GCJ-02 坐标”的偏移记录。
-    /// 双重幂等校验（紧贴 rawGCJ ≤ 150m 且远离 fixedWGS ≥ 250m），绝不误伤正常相机照片或已纠偏记录。
+    /// 扫描现有相册停留记录，结合「原图 EXIF 无 GPS 铁证 + 双重坐标幂等校验 + 照片修改时间」
+    /// 精准定位系统相册手动补定位导致的 GCJ-02 偏移记录，彻底排除正常老设备/相机/微信原图。
     @MainActor
     static func findManualLocationFixCandidates(
         in store: DataStore,
@@ -165,8 +219,10 @@ enum PhotoFootprints {
         }
         guard !targetStays.isEmpty else { return [] }
 
-        struct ManualShot: Sendable {
+        struct PreShot {
+            let asset: PHAsset
             let date: Date
+            let modDate: Date?
             let rawLat: Double
             let rawLon: Double
             let fixedLat: Double
@@ -184,7 +240,7 @@ enum PhotoFootprints {
             let assets = PHAsset.fetchAssets(with: options)
             let totalAssets = assets.count
 
-            var manualShots: [ManualShot] = []
+            var preShots: [PreShot] = []
             for idx in 0..<totalAssets {
                 if idx % 500 == 0 { progress(idx, totalAssets) }
                 let asset = assets.object(at: idx)
@@ -199,8 +255,10 @@ enum PhotoFootprints {
                 }
                 let raw = loc.coordinate
                 let fixed = raw.asGPS
-                manualShots.append(ManualShot(
+                preShots.append(PreShot(
+                    asset: asset,
                     date: date,
+                    modDate: asset.modificationDate,
                     rawLat: raw.latitude,
                     rawLon: raw.longitude,
                     fixedLat: fixed.latitude,
@@ -208,52 +266,91 @@ enum PhotoFootprints {
                 ))
             }
             progress(totalAssets, totalAssets)
-            guard !manualShots.isEmpty else { return [] }
+            guard !preShots.isEmpty else { return [] }
 
             var candidates: [ManualLocationFixCandidate] = []
             for stay in targetStays {
                 let from = stay.arrival.addingTimeInterval(-60)
                 let to = max(stay.departure ?? stay.arrival, stay.arrival).addingTimeInterval(60)
                 var low = 0
-                var high = manualShots.count
+                var high = preShots.count
                 while low < high {
                     let mid = (low + high) / 2
-                    if manualShots[mid].date < from { low = mid + 1 } else { high = mid }
+                    if preShots[mid].date < from { low = mid + 1 } else { high = mid }
                 }
 
                 let stayLoc = CLLocation(latitude: stay.latitude, longitude: stay.longitude)
-                var sumLat = 0.0
-                var sumLon = 0.0
-                var matchCount = 0
+                var matched: [PreShot] = []
                 var i = low
-                while i < manualShots.count, manualShots[i].date <= to {
-                    let s = manualShots[i]
+                while i < preShots.count, preShots[i].date <= to {
+                    let s = preShots[i]
                     let distToRaw = CLLocation(latitude: s.rawLat, longitude: s.rawLon).distance(from: stayLoc)
                     let distToFixed = CLLocation(latitude: s.fixedLat, longitude: s.fixedLon).distance(from: stayLoc)
                     if distToRaw <= 150 && distToFixed >= 250 {
-                        sumLat += s.fixedLat
-                        sumLon += s.fixedLon
-                        matchCount += 1
+                        matched.append(s)
                     }
                     i += 1
                 }
+                guard !matched.isEmpty else { continue }
 
-                guard matchCount > 0 else { continue }
+                // 第二重铁证：检查命中照片的本地原图 EXIF 是否真的没有原始 GPS（最多抽检 3 张）
+                var hasAnyOriginalGPS = false
+                var hasConfirmedMissingGPS = false
+                for sample in matched.prefix(3) {
+                    switch inspectLocalOriginalExifGPS(for: sample.asset) {
+                    case .hasOriginalGPS:
+                        hasAnyOriginalGPS = true
+                    case .missingOriginalGPS:
+                        hasConfirmedMissingGPS = true
+                    case .unavailable:
+                        break
+                    }
+                    if hasAnyOriginalGPS || hasConfirmedMissingGPS { break }
+                }
+
+                // 只要原图 EXIF 里有 GPS，就是正常带定位照片（老款手机/相机/安卓等），直接排除！
+                if hasAnyOriginalGPS { continue }
+
+                let latestMod = matched.compactMap(\.modDate).max()
+                let evidence: ManualFixEvidence
+                if hasConfirmedMissingGPS {
+                    evidence = .confirmedNoExifGPS
+                } else {
+                    // 仅存 iCloud 无法读原图 EXIF 时，要求 modificationDate 明显晚于拍摄时间（> 1 小时）才纳入待确认列表
+                    let wasEditedLater = matched.contains { s in
+                        guard let m = s.modDate else { return false }
+                        return m.timeIntervalSince(s.date) > 3600
+                    }
+                    guard wasEditedLater else { continue }
+                    evidence = .iCloudUnverified
+                }
+
+                let sumLat = matched.reduce(0.0) { $0 + $1.fixedLat }
+                let sumLon = matched.reduce(0.0) { $0 + $1.fixedLon }
                 let corrected = CLLocationCoordinate2D(
-                    latitude: sumLat / Double(matchCount),
-                    longitude: sumLon / Double(matchCount)
+                    latitude: sumLat / Double(matched.count),
+                    longitude: sumLon / Double(matched.count)
                 )
                 let offset = stayLoc.distance(from: CLLocation(latitude: corrected.latitude, longitude: corrected.longitude))
                 guard offset >= 200 && offset <= 1_200 else { continue }
+
                 candidates.append(ManualLocationFixCandidate(
                     id: stay.id,
                     stay: stay,
                     correctedCoordinate: corrected,
                     offsetMeters: offset,
-                    matchedPhotoCount: matchCount
+                    matchedPhotoCount: matched.count,
+                    sampleAssetIdentifier: matched.first?.asset.localIdentifier,
+                    latestModificationDate: latestMod,
+                    evidence: evidence
                 ))
             }
-            return candidates.sorted { $0.stay.arrival > $1.stay.arrival }
+            return candidates.sorted {
+                let m1 = $0.latestModificationDate ?? $0.stay.arrival
+                let m2 = $1.latestModificationDate ?? $1.stay.arrival
+                if m1 != m2 { return m1 > m2 }
+                return $0.stay.arrival > $1.stay.arrival
+            }
         }.value
     }
 
@@ -324,7 +421,7 @@ enum PhotoFootprints {
             if let location = asset.location, let date = asset.creationDate,
                CLLocationCoordinate2DIsValid(location.coordinate),
                location.coordinate.latitude != 0 || location.coordinate.longitude != 0 {
-                let normalized = normalizedGPSCoordinate(from: location)
+                let normalized = normalizedGPSCoordinate(from: asset, location: location)
                 shots.append(Shot(date: date, latitude: normalized.latitude, longitude: normalized.longitude))
             }
             if index % 400 == 0 { progress(index, assets.count) }
@@ -492,7 +589,7 @@ enum PhotoFootprints {
                 if let location = asset.location, let date = asset.creationDate,
                    CLLocationCoordinate2DIsValid(location.coordinate),
                    location.coordinate.latitude != 0 || location.coordinate.longitude != 0 {
-                    let normalized = normalizedGPSCoordinate(from: location)
+                    let normalized = normalizedGPSCoordinate(from: asset, location: location)
                     shots.append(Shot(date: date, latitude: normalized.latitude, longitude: normalized.longitude))
                 }
             }
