@@ -312,7 +312,7 @@ private struct RondPlacesMapContent: View {
                     activeSheet = .placeRule(entity)
                 }
             )
-            .ignoresSafeArea(edges: .all)
+            .ignoresSafeArea(edges: isLandscape ? .all : .top)
 
             if isLoading && entities.isEmpty {
                 ProgressView("整理地点中…")
@@ -323,21 +323,22 @@ private struct RondPlacesMapContent: View {
             }
 
             VStack(spacing: 8) {
-                HStack(alignment: .top, spacing: 8) {
+                HStack(alignment: isLandscape ? .center : .top, spacing: 8) {
                     HStack(spacing: 4) {
                         filterChip(.all, count: entities.count)
                         filterChip(.unmarked, count: unmarkedCount)
                         filterChip(.frequent, count: frequentCount)
                     }
+                    .frame(minHeight: isLandscape ? 34 : 0)
                     .padding(.leading, 12)
-                    .padding(.top, isLandscape ? 2 : 0)
 
                     Spacer(minLength: 4)
 
                     if isLandscape {
                         HStack(spacing: 6) {
-                            placesActionButtons(size: 30)
+                            placesActionButtons(size: 32)
                         }
+                        .frame(height: 34)
                         .padding(.trailing, 12)
                     } else {
                         VStack(spacing: 8) {
@@ -827,8 +828,8 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         context.coordinator.onSelectEntity = onSelectEntity
 
         let overviewPadding = isLandscape
-            ? UIEdgeInsets(top: 56, left: 28, bottom: 24, right: 28)
-            : UIEdgeInsets(top: 112, left: 28, bottom: 96, right: 64)
+            ? UIEdgeInsets(top: 76, left: 60, bottom: 24, right: 60)
+            : UIEdgeInsets(top: 156, left: 28, bottom: 28, right: 64)
 
         // 1. Pre-project entities once per data signature and cluster only visible viewport (O(N), zero flicker diff)
         let coordAndMetaHash = entities.reduce(0) { acc, e in
