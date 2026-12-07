@@ -221,10 +221,10 @@ struct SettingsView: View {
                         }
                     }
                 case .photoFixPreview(let candidates):
-                    PhotoManualLocationFixPreviewSheet(candidates: candidates) { selectedCandidates, retagUnlabeled in
+                    PhotoManualLocationFixPreviewSheet(candidates: candidates) { result in
                         activeSheet = nil
                         PresentationScheduler.afterDismiss {
-                            commitPhotoManualLocationFix(candidates: selectedCandidates, retagUnlabeled: retagUnlabeled)
+                            presentPhotoManualLocationFixResult(result)
                         }
                     }
                 }
@@ -1047,11 +1047,7 @@ struct SettingsView: View {
         }
     }
 
-    private func commitPhotoManualLocationFix(
-        candidates: [PhotoFootprints.ManualLocationFixCandidate],
-        retagUnlabeled: Bool
-    ) {
-        let res = PhotoFootprints.applyManualLocationFixes(candidates, retagUnlabeled: retagUnlabeled, in: store)
+    private func presentPhotoManualLocationFixResult(_ res: PhotoFootprints.ManualLocationFixResult) {
         if res.queuedRetagCount > 0 {
             tagger.enqueue()
         }
@@ -1921,20 +1917,31 @@ private struct PhotoManualLocationFixPreviewSheet: View {
         var id: String { rawValue }
     }
 
+    enum SortOrder: String, CaseIterable, Identifiable {
+        case byModificationDate = "按修改时间"
+        case byShotDate = "按拍摄时间"
+        var id: String { rawValue }
+    }
+
     let candidates: [PhotoFootprints.ManualLocationFixCandidate]
-    let onConfirm: ([PhotoFootprints.ManualLocationFixCandidate], Bool) -> Void
+    let onCompleted: (PhotoFootprints.ManualLocationFixResult) -> Void
+    @EnvironmentObject private var store: DataStore
     @Environment(\.dismiss) private var dismiss
 
     @State private var filter: ModTimeFilter
+    @State private var sortOrder: SortOrder = .byModificationDate
     @State private var selectedIDs: Set<UUID>
     @State private var retagUnlabeled = true
+    @State private var isApplying = false
+    @State private var applyProgress: Double = 0
+    @State private var applyStatusText: String = ""
 
     init(
         candidates: [PhotoFootprints.ManualLocationFixCandidate],
-        onConfirm: @escaping ([PhotoFootprints.ManualLocationFixCandidate], Bool) -> Void
+        onCompleted: @escaping (PhotoFootprints.ManualLocationFixResult) -> Void
     ) {
         self.candidates = candidates
-        self.onConfirm = onConfirm
+        self.onCompleted = onCompleted
         let cutoff30 = Date().addingTimeInterval(-30 * 86_400)
         let hasRecent30 = candidates.contains { ($0.latestModificationDate ?? .distantPast) >= cutoff30 }
         let initialFilter: ModTimeFilter = hasRecent30 ? .recent30Days : .all
@@ -1952,15 +1959,27 @@ private struct PhotoManualLocationFixPreviewSheet: View {
 
     private var filteredCandidates: [PhotoFootprints.ManualLocationFixCandidate] {
         let now = Date()
+        let base: [PhotoFootprints.ManualLocationFixCandidate]
         switch filter {
         case .recent7Days:
             let cutoff = now.addingTimeInterval(-7 * 86_400)
-            return candidates.filter { ($0.latestModificationDate ?? .distantPast) >= cutoff }
+            base = candidates.filter { ($0.latestModificationDate ?? .distantPast) >= cutoff }
         case .recent30Days:
             let cutoff = now.addingTimeInterval(-30 * 86_400)
-            return candidates.filter { ($0.latestModificationDate ?? .distantPast) >= cutoff }
+            base = candidates.filter { ($0.latestModificationDate ?? .distantPast) >= cutoff }
         case .all:
-            return candidates
+            base = candidates
+        }
+        switch sortOrder {
+        case .byModificationDate:
+            return base.sorted {
+                let m1 = $0.latestModificationDate ?? $0.stay.arrival
+                let m2 = $1.latestModificationDate ?? $1.stay.arrival
+                if m1 != m2 { return m1 > m2 }
+                return $0.stay.arrival > $1.stay.arrival
+            }
+        case .byShotDate:
+            return base.sorted { $0.stay.arrival > $1.stay.arrival }
         }
     }
 
@@ -1983,6 +2002,13 @@ private struct PhotoManualLocationFixPreviewSheet: View {
 
                     Picker("按照片修改时间筛选", selection: $filter) {
                         ForEach(ModTimeFilter.allCases) { item in
+                            Text(item.rawValue).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Picker("排序方式", selection: $sortOrder) {
+                        ForEach(SortOrder.allCases) { item in
                             Text(item.rawValue).tag(item)
                         }
                     }
@@ -2019,7 +2045,7 @@ private struct PhotoManualLocationFixPreviewSheet: View {
                     Text("开启后仅重识别本次修正的无自定义名称记录；已手动改名的记录与本地常用地点规则均会保留。")
                 }
 
-                Section("待纠偏清单（按修改时间倒序 · 点击勾选）") {
+                Section("待纠偏清单（\(sortOrder.rawValue)倒序 · 点击勾选）") {
                     if filteredCandidates.isEmpty {
                         Text("该修改时间范围内没有匹配记录，可切换上方筛选查看「最近30天」或「全部」。")
                             .font(.caption)
@@ -2041,20 +2067,76 @@ private struct PhotoManualLocationFixPreviewSheet: View {
                     }
                 }
             }
+            .disabled(isApplying)
+            .overlay {
+                if isApplying {
+                    ZStack {
+                        Color.black.opacity(0.32).ignoresSafeArea()
+                        VStack(spacing: 14) {
+                            ProgressView()
+                                .controlSize(.large)
+                            Text("正在纠偏相册坐标")
+                                .font(.headline)
+                            VStack(spacing: 6) {
+                                ProgressView(value: min(1.0, max(0.0, applyProgress)), total: 1.0)
+                                    .tint(.accentColor)
+                                Text("\(Int((min(1.0, max(0.0, applyProgress)) * 100).rounded()))%")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundColor(.secondary)
+                            }
+                            if !applyStatusText.isEmpty {
+                                Text(applyStatusText)
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                                    .multilineTextAlignment(.center)
+                            }
+                        }
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 22)
+                        .frame(maxWidth: 280)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .shadow(color: .black.opacity(0.18), radius: 18, y: 8)
+                    }
+                }
+            }
             .navigationTitle("相册坐标纠偏预览")
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(isApplying)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
+                        .disabled(isApplying)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("纠偏(\(selectedVisibleCandidates.count))") {
-                        onConfirm(selectedVisibleCandidates, retagUnlabeled)
+                        startApply()
                     }
                     .fontWeight(.semibold)
-                    .disabled(selectedVisibleCandidates.isEmpty)
+                    .disabled(isApplying || selectedVisibleCandidates.isEmpty)
                 }
             }
+        }
+    }
+
+    private func startApply() {
+        let targets = selectedVisibleCandidates
+        guard !isApplying, !targets.isEmpty else { return }
+        Haptics.selection()
+        isApplying = true
+        applyProgress = 0.05
+        applyStatusText = "正在准备纠偏 \(targets.count) 条记录…"
+        Task { @MainActor in
+            let res = await PhotoFootprints.applyManualLocationFixesAsync(
+                targets,
+                retagUnlabeled: retagUnlabeled,
+                in: store
+            ) { prog, msg in
+                applyProgress = prog
+                applyStatusText = msg
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            isApplying = false
+            onCompleted(res)
         }
     }
 }

@@ -359,6 +359,74 @@ enum PhotoFootprints {
         }.value
     }
 
+    /// 异步带进度原地修正命中的相册手动定位停留记录：
+    /// 先创建防丢快照，再分批计算并写入经纬度，避免点击后主线程瞬间卡顿无反馈。
+    @MainActor
+    static func applyManualLocationFixesAsync(
+        _ candidates: [ManualLocationFixCandidate],
+        retagUnlabeled: Bool,
+        in store: DataStore,
+        onProgress: @escaping @MainActor (Double, String) -> Void
+    ) async -> ManualLocationFixResult {
+        guard !candidates.isEmpty else {
+            return ManualLocationFixResult(fixedCount: 0, appliedRuleCount: 0, queuedRetagCount: 0)
+        }
+
+        onProgress(0.08, "正在创建防丢快照…")
+        await Task.yield()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        store.createAutoBackup(reason: .beforePhotoFix, skipIfEmpty: true)
+        onProgress(0.28, "快照已就绪，正在整理坐标…")
+        await Task.yield()
+
+        let stayByID = Dictionary(uniqueKeysWithValues: store.stays.map { ($0.id, $0) })
+        var updatedStays: [Stay] = []
+        updatedStays.reserveCapacity(candidates.count)
+        var appliedRuleCount = 0
+        var queuedRetagCount = 0
+        let total = candidates.count
+
+        for (idx, item) in candidates.enumerated() {
+            guard var stay = stayByID[item.id] else { continue }
+            stay.latitude = item.correctedCoordinate.latitude
+            stay.longitude = item.correctedCoordinate.longitude
+
+            let hasCustomName = stay.customName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            if !hasCustomName {
+                if let rule = store.activePlaceRule(containing: stay.location) {
+                    store.applyKnownName(to: &stay, preferredRule: rule)
+                    appliedRuleCount += 1
+                } else if retagUnlabeled {
+                    stay.placeName = nil
+                    stay.street = nil
+                    stay.tagState = .pending
+                    queuedRetagCount += 1
+                }
+            }
+            updatedStays.append(stay)
+
+            if idx % 20 == 19 || idx == total - 1 {
+                let frac = 0.28 + 0.56 * (Double(idx + 1) / Double(total))
+                onProgress(frac, "正在准备写入（\(idx + 1)/\(total)）…")
+                await Task.yield()
+            }
+        }
+
+        if !updatedStays.isEmpty {
+            onProgress(0.88, "正在批量写入数据库（\(updatedStays.count) 条）…")
+            await Task.yield()
+            store.updateStaysBatch(updatedStays)
+        }
+
+        onProgress(1.0, "纠偏完成")
+        return ManualLocationFixResult(
+            fixedCount: updatedStays.count,
+            appliedRuleCount: appliedRuleCount,
+            queuedRetagCount: queuedRetagCount
+        )
+    }
+
     /// 原地修正命中的相册手动定位停留记录：先自动保存防丢快照，再仅更新经纬度（保留备注/心情/自定义名称），
     /// 并可选将无自定义名称的记录重置为待识别，其余数万条正常照片停留完全不动。
     @MainActor
