@@ -2161,11 +2161,15 @@ struct PlaceRuleEditorSheet: View {
     private var matchingVisits: [Stay] {
         let centerLoc = CLLocation(latitude: effectiveCoord.latitude, longitude: effectiveCoord.longitude)
         let targetName = activeTitle
+        let activeRule = ruleID.flatMap { id in store.placeRules.first(where: { $0.id == id && $0.isActive }) }
         return store.stays.filter { item in
             if item.id == stay.id { return true }
             if let seed = preMatchedStayIDs, seed.contains(item.id) { return true }
+            if let activeRule {
+                return item.location.distance(from: activeRule.location) <= activeRule.radius
+            }
             let d = item.location.distance(from: centerLoc)
-            return d <= radius || (item.displayName == targetName && d <= max(radius * 1.5, 220))
+            return item.displayName == targetName && d <= max(radius, 140)
         }
         .sorted { $0.arrival > $1.arrival }
     }
