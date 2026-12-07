@@ -1,0 +1,463 @@
+import Foundation
+import CoreLocation
+import Photos
+import ImageIO
+import UniformTypeIdentifiers
+
+/// 原生无第三方依赖的无定位照片筛选 + 批量写入标准 WGS-84 EXIF GPS 与相册位置引擎（支持一键撤销复原原片）。
+enum PhotoBatchGeotagger {
+    static let adjustmentFormatID = "com.waytrace.ios16.geotag"
+    static let adjustmentFormatVersion = "1.0"
+    static let noCameraSentinel = ""
+    static let iCloudSentinel = "__icloud__"
+
+    private static let undoHistoryKey = "wt16.photos.geotag.undoHistory.v1"
+    private static let maxUndoBatches = 10
+
+    struct UnlocatedPhotoItem: Identifiable, Hashable, Sendable {
+        let id: String // PHAsset.localIdentifier
+        let creationDate: Date
+        let isScreenshot: Bool
+        var cameraModel: String? // nil=未扫描, ""=无相机信息, "__icloud__"=iCloud未下载, 其余=相机型号
+    }
+
+    enum CameraFilter: Hashable, Identifiable {
+        case all
+        case model(String)
+        case noCameraInfo
+        case iCloudOnly
+
+        var id: String {
+            switch self {
+            case .all: return "all"
+            case .model(let m): return "model:\(m)"
+            case .noCameraInfo: return "noCamera"
+            case .iCloudOnly: return "iCloud"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .all: return "全部"
+            case .model(let m): return m
+            case .noCameraInfo: return "无相机信息"
+            case .iCloudOnly: return "iCloud 未下载"
+            }
+        }
+    }
+
+    struct GeotagUndoBatch: Codable, Identifiable, Sendable {
+        let id: UUID
+        let createdAt: Date
+        let placeName: String
+        let latitude: Double
+        let longitude: Double
+        let assetIdentifiers: [String]
+        let exifWrittenIdentifiers: [String]
+        let wroteEXIF: Bool
+    }
+
+    struct WriteResult: Sendable {
+        let totalSelected: Int
+        let succeeded: Int
+        let exifWritten: Int
+        let metadataOnlyFallback: Int
+        let failed: Int
+        let batch: GeotagUndoBatch?
+        let errorMessage: String?
+    }
+
+    struct UndoResult: Sendable {
+        let revertedCount: Int
+        let errorMessage: String?
+    }
+
+    private struct AdjustmentPayload: Codable {
+        let latitude: Double
+        let longitude: Double
+        let placeName: String
+        let writtenAt: Date
+    }
+
+    // MARK: - 1. 快速获取所有无定位照片
+
+    static func fetchUnlocatedPhotos(excludeScreenshots: Bool) async -> [UnlocatedPhotoItem] {
+        await Task.detached(priority: .userInitiated) {
+            let options = PHFetchOptions()
+            options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            let fetched = PHAsset.fetchAssets(with: options)
+
+            var items: [UnlocatedPhotoItem] = []
+            items.reserveCapacity(min(fetched.count, 4096))
+
+            for idx in 0..<fetched.count {
+                let asset = fetched.object(at: idx)
+                let isShot = asset.mediaSubtypes.contains(.photoScreenshot)
+                if excludeScreenshots && isShot { continue }
+
+                if let loc = asset.location,
+                   CLLocationCoordinate2DIsValid(loc.coordinate),
+                   (abs(loc.coordinate.latitude) > 0.0001 || abs(loc.coordinate.longitude) > 0.0001) {
+                    continue
+                }
+
+                items.append(UnlocatedPhotoItem(
+                    id: asset.localIdentifier,
+                    creationDate: asset.creationDate ?? asset.modificationDate ?? Date.distantPast,
+                    isScreenshot: isShot,
+                    cameraModel: nil
+                ))
+            }
+            return items
+        }.value
+    }
+
+    // MARK: - 2. 仅对无定位照片读取 EXIF 相机型号（零像素解码）
+
+    static func scanCameraModels(
+        assetIDs: [String],
+        allowNetwork: Bool,
+        onBatchUpdate: @escaping @Sendable (_ done: Int, _ total: Int, _ partial: [String: String]) -> Void
+    ) async {
+        guard !assetIDs.isEmpty else {
+            onBatchUpdate(0, 0, [:])
+            return
+        }
+
+        await Task.detached(priority: .utility) {
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: assetIDs, options: nil)
+            var assetByID: [String: PHAsset] = [:]
+            assetByID.reserveCapacity(fetched.count)
+            for idx in 0..<fetched.count {
+                let a = fetched.object(at: idx)
+                assetByID[a.localIdentifier] = a
+            }
+
+            let total = assetIDs.count
+            var partial: [String: String] = [:]
+            partial.reserveCapacity(32)
+
+            for (index, id) in assetIDs.enumerated() {
+                if Task.isCancelled { return }
+                if let asset = assetByID[id] {
+                    partial[id] = readCameraModel(for: asset, allowNetwork: allowNetwork)
+                } else {
+                    partial[id] = noCameraSentinel
+                }
+
+                if partial.count >= 25 || index == total - 1 {
+                    let snapshot = partial
+                    partial.removeAll(keepingCapacity: true)
+                    onBatchUpdate(index + 1, total, snapshot)
+                }
+            }
+        }.value
+    }
+
+    private static func readCameraModel(for asset: PHAsset, allowNetwork: Bool) -> String {
+        let options = PHImageRequestOptions()
+        options.isSynchronous = true
+        options.isNetworkAccessAllowed = allowNetwork
+        options.deliveryMode = .highQualityFormat
+        options.version = .original
+
+        var result = iCloudSentinel
+        PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+            guard let data,
+                  let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+                result = iCloudSentinel
+                return
+            }
+
+            let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+            let rawMake = (tiff?[kCGImagePropertyTIFFMake] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawModel = (tiff?[kCGImagePropertyTIFFModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+            if rawModel.isEmpty && rawMake.isEmpty {
+                result = noCameraSentinel
+            } else if rawModel.isEmpty {
+                result = rawMake
+            } else if rawMake.isEmpty
+                        || rawMake.caseInsensitiveCompare("Apple") == .orderedSame
+                        || rawModel.lowercased().hasPrefix(rawMake.lowercased()) {
+                result = rawModel
+            } else {
+                result = "\(rawMake) \(rawModel)"
+            }
+        }
+        return result
+    }
+
+    // MARK: - 3. 批量写入标准 WGS-84 坐标（可选直接写入照片文件 EXIF，支持一键撤销）
+
+    static func makeEXIFGPSDictionary(coordinate: CLLocationCoordinate2D, timestamp: Date) -> [CFString: Any] {
+        let latRef = coordinate.latitude >= 0 ? "N" : "S"
+        let lonRef = coordinate.longitude >= 0 ? "E" : "W"
+
+        let utc = TimeZone(secondsFromGMT: 0) ?? .current
+        let dateFmt = DateFormatter()
+        dateFmt.timeZone = utc
+        dateFmt.locale = Locale(identifier: "en_US_POSIX")
+        dateFmt.dateFormat = "yyyy:MM:dd"
+
+        let timeFmt = DateFormatter()
+        timeFmt.timeZone = utc
+        timeFmt.locale = Locale(identifier: "en_US_POSIX")
+        timeFmt.dateFormat = "HH:mm:ss"
+
+        return [
+            kCGImagePropertyGPSLatitude: abs(coordinate.latitude),
+            kCGImagePropertyGPSLatitudeRef: latRef,
+            kCGImagePropertyGPSLongitude: abs(coordinate.longitude),
+            kCGImagePropertyGPSLongitudeRef: lonRef,
+            kCGImagePropertyGPSMapDatum: "WGS-84",
+            kCGImagePropertyGPSDateStamp: dateFmt.string(from: timestamp),
+            kCGImagePropertyGPSTimeStamp: timeFmt.string(from: timestamp),
+            kCGImagePropertyGPSVersion: [2, 3, 0, 0]
+        ]
+    }
+
+    static func applyLocation(
+        assetIDs: [String],
+        wgs84Coordinate: CLLocationCoordinate2D,
+        placeName: String,
+        writeToEXIF: Bool,
+        onProgress: @escaping @Sendable (_ progress: Double, _ detail: String) -> Void
+    ) async -> WriteResult {
+        guard !assetIDs.isEmpty, CLLocationCoordinate2DIsValid(wgs84Coordinate) else {
+            return WriteResult(
+                totalSelected: 0,
+                succeeded: 0,
+                exifWritten: 0,
+                metadataOnlyFallback: 0,
+                failed: 0,
+                batch: nil,
+                errorMessage: "未选择有效照片或坐标无效。"
+            )
+        }
+
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: assetIDs, options: nil)
+        var assets: [PHAsset] = []
+        assets.reserveCapacity(fetched.count)
+        for idx in 0..<fetched.count {
+            assets.append(fetched.object(at: idx))
+        }
+        guard !assets.isEmpty else {
+            return WriteResult(
+                totalSelected: assetIDs.count,
+                succeeded: 0,
+                exifWritten: 0,
+                metadataOnlyFallback: 0,
+                failed: assetIDs.count,
+                batch: nil,
+                errorMessage: "未能从系统相册找到所选照片。"
+            )
+        }
+
+        struct PreparedAsset {
+            let asset: PHAsset
+            let editingOutput: PHContentEditingOutput?
+        }
+
+        var prepared: [PreparedAsset] = []
+        prepared.reserveCapacity(assets.count)
+        var exifIDs: [String] = []
+        var fallbackCount = 0
+
+        if writeToEXIF {
+            let total = assets.count
+            for (idx, asset) in assets.enumerated() {
+                onProgress(
+                    0.05 + 0.70 * (Double(idx) / Double(max(1, total))),
+                    "正在写入照片 EXIF（\(idx + 1)/\(total)）…"
+                )
+                if let output = await prepareEXIFEditingOutput(
+                    for: asset,
+                    wgs84Coordinate: wgs84Coordinate,
+                    placeName: placeName
+                ) {
+                    prepared.append(PreparedAsset(asset: asset, editingOutput: output))
+                    exifIDs.append(asset.localIdentifier)
+                } else {
+                    prepared.append(PreparedAsset(asset: asset, editingOutput: nil))
+                    fallbackCount += 1
+                }
+            }
+        } else {
+            prepared = assets.map { PreparedAsset(asset: $0, editingOutput: nil) }
+        }
+
+        onProgress(0.82, "正在保存到系统相册（\(prepared.count) 张）…")
+
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                for item in prepared {
+                    let req = PHAssetChangeRequest(for: item.asset)
+                    if let output = item.editingOutput {
+                        req.contentEditingOutput = output
+                    }
+                    req.location = CLLocation(
+                        coordinate: wgs84Coordinate,
+                        altitude: 0,
+                        horizontalAccuracy: 5,
+                        verticalAccuracy: -1,
+                        timestamp: item.asset.creationDate ?? Date()
+                    )
+                }
+            }
+        } catch {
+            return WriteResult(
+                totalSelected: assetIDs.count,
+                succeeded: 0,
+                exifWritten: 0,
+                metadataOnlyFallback: 0,
+                failed: assetIDs.count,
+                batch: nil,
+                errorMessage: "写入系统相册失败：\(error.localizedDescription)"
+            )
+        }
+
+        let batch = GeotagUndoBatch(
+            id: UUID(),
+            createdAt: Date(),
+            placeName: placeName,
+            latitude: wgs84Coordinate.latitude,
+            longitude: wgs84Coordinate.longitude,
+            assetIdentifiers: prepared.map(\.asset.localIdentifier),
+            exifWrittenIdentifiers: exifIDs,
+            wroteEXIF: !exifIDs.isEmpty
+        )
+        saveUndoBatch(batch)
+        onProgress(1.0, "写入完成")
+
+        return WriteResult(
+            totalSelected: assetIDs.count,
+            succeeded: prepared.count,
+            exifWritten: exifIDs.count,
+            metadataOnlyFallback: writeToEXIF ? fallbackCount : 0,
+            failed: max(0, assetIDs.count - prepared.count),
+            batch: batch,
+            errorMessage: nil
+        )
+    }
+
+    private static func prepareEXIFEditingOutput(
+        for asset: PHAsset,
+        wgs84Coordinate: CLLocationCoordinate2D,
+        placeName: String
+    ) async -> PHContentEditingOutput? {
+        guard asset.mediaType == .image, asset.canPerform(.content) else { return nil }
+
+        let input: PHContentEditingInput? = await withCheckedContinuation { continuation in
+            let opts = PHContentEditingInputRequestOptions()
+            opts.isNetworkAccessAllowed = true
+            opts.canHandleAdjustmentData = { data in
+                data.formatIdentifier == Self.adjustmentFormatID
+            }
+            var resumed = false
+            asset.requestContentEditingInput(with: opts) { editingInput, _ in
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: editingInput)
+            }
+        }
+
+        guard let input, let sourceURL = input.fullSizeImageURL else { return nil }
+
+        let output = PHContentEditingOutput(contentEditingInput: input)
+        let timestamp = asset.creationDate ?? Date()
+        let gpsDict = makeEXIFGPSDictionary(coordinate: wgs84Coordinate, timestamp: timestamp)
+
+        let wroteFile = await Task.detached(priority: .userInitiated) { () -> Bool in
+            guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil) else { return false }
+            let destType = UTType.jpeg.identifier as CFString
+            guard let dest = CGImageDestinationCreateWithURL(output.renderedContentURL as CFURL, destType, 1, nil) else {
+                return false
+            }
+
+            var mergedProps = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
+            mergedProps[kCGImagePropertyGPSDictionary] = gpsDict
+            mergedProps[kCGImageDestinationLossyCompressionQuality] = 0.96
+
+            CGImageDestinationAddImageFromSource(dest, source, 0, mergedProps as CFDictionary)
+            return CGImageDestinationFinalize(dest)
+        }.value
+
+        guard wroteFile else { return nil }
+
+        let payload = AdjustmentPayload(
+            latitude: wgs84Coordinate.latitude,
+            longitude: wgs84Coordinate.longitude,
+            placeName: placeName,
+            writtenAt: Date()
+        )
+        let payloadData = (try? JSONEncoder().encode(payload)) ?? Data()
+        output.adjustmentData = PHAdjustmentData(
+            formatIdentifier: adjustmentFormatID,
+            formatVersion: adjustmentFormatVersion,
+            data: payloadData
+        )
+        return output
+    }
+
+    // MARK: - 4. 撤销历史管理与一键复原原片
+
+    static func loadUndoHistory() -> [GeotagUndoBatch] {
+        guard let data = UserDefaults.standard.data(forKey: undoHistoryKey),
+              let decoded = try? JSONDecoder().decode([GeotagUndoBatch].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private static func saveUndoBatch(_ batch: GeotagUndoBatch) {
+        var list = loadUndoHistory()
+        list.insert(batch, at: 0)
+        if list.count > maxUndoBatches {
+            list = Array(list.prefix(maxUndoBatches))
+        }
+        if let data = try? JSONEncoder().encode(list) {
+            UserDefaults.standard.set(data, forKey: undoHistoryKey)
+        }
+    }
+
+    private static func removeUndoBatch(id: UUID) {
+        var list = loadUndoHistory()
+        list.removeAll { $0.id == id }
+        if let data = try? JSONEncoder().encode(list) {
+            UserDefaults.standard.set(data, forKey: undoHistoryKey)
+        }
+    }
+
+    static func undoBatch(_ batch: GeotagUndoBatch) async -> UndoResult {
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: batch.assetIdentifiers, options: nil)
+        var assets: [PHAsset] = []
+        assets.reserveCapacity(fetched.count)
+        for idx in 0..<fetched.count {
+            assets.append(fetched.object(at: idx))
+        }
+        guard !assets.isEmpty else {
+            removeUndoBatch(id: batch.id)
+            return UndoResult(revertedCount: 0, errorMessage: "所选批次的照片已不存在于相册中。")
+        }
+
+        let exifSet = Set(batch.exifWrittenIdentifiers)
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                for asset in assets {
+                    let req = PHAssetChangeRequest(for: asset)
+                    if exifSet.contains(asset.localIdentifier) {
+                        req.revertAssetContentToOriginal()
+                    }
+                    req.location = nil
+                }
+            }
+            removeUndoBatch(id: batch.id)
+            return UndoResult(revertedCount: assets.count, errorMessage: nil)
+        } catch {
+            return UndoResult(revertedCount: 0, errorMessage: "撤销失败：\(error.localizedDescription)")
+        }
+    }
+}

@@ -48,11 +48,13 @@ struct StayDetailSheet: View {
     private enum ActiveDialog: Identifiable {
         case deleteStay
         case confirmScope(PendingPlaceUpdate)
+        case gcj02ToWgs84(Stay, CLLocationCoordinate2D, Double)
 
         var id: String {
             switch self {
             case .deleteStay: return "deleteStay"
             case .confirmScope(let p): return "scope.\(p.id.uuidString)"
+            case .gcj02ToWgs84(let s, _, _): return "gcj02.\(s.id.uuidString)"
             }
         }
 
@@ -60,6 +62,7 @@ struct StayDetailSheet: View {
             switch self {
             case .deleteStay: return "删除这条停留记录？"
             case .confirmScope: return "是否同步更新附近历史记录？"
+            case .gcj02ToWgs84: return "火星坐标纠偏（GCJ-02 → WGS-84）"
             }
         }
     }
@@ -163,12 +166,10 @@ struct StayDetailSheet: View {
             #endif
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    UIKitToolbarCloseButton {
+                        Haptics.selection()
                         dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.subheadline.weight(.semibold))
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -196,9 +197,23 @@ struct StayDetailSheet: View {
                                 _ = await tagger.retagWithPOI(stayID: current.id)
                             }
                         } label: {
-                            Label("重新识别此地点（查商户）", systemImage: "arrow.clockwise")
+                            Label("重新识别地点", systemImage: "arrow.clockwise")
                         }
                         .disabled(tagger.isTagging)
+
+                        if ChinaCoordinates.isInMainland(current.coordinate) {
+                            Button {
+                                Haptics.selection()
+                                let corrected = current.coordinate.asGPS
+                                let offset = CLLocation(latitude: current.latitude, longitude: current.longitude)
+                                    .distance(from: CLLocation(latitude: corrected.latitude, longitude: corrected.longitude))
+                                activeDialog = .gcj02ToWgs84(current, corrected, offset)
+                            } label: {
+                                Text("火星坐标纠偏")
+                                Text("GCJ-02 → WGS-84")
+                                Image(systemName: "location.north.line")
+                            }
+                        }
 
                         #if DEBUG
                         Button {
@@ -342,6 +357,15 @@ struct StayDetailSheet: View {
                         activeDialog = nil
                         Haptics.success()
                     }
+                case .gcj02ToWgs84(let targetStay, let corrected, _):
+                    Button("纠偏并重新识别地点") {
+                        activeDialog = nil
+                        applyGCJ02Correction(for: targetStay, to: corrected, retag: true)
+                    }
+                    Button("仅纠偏坐标（保留名称）") {
+                        activeDialog = nil
+                        applyGCJ02Correction(for: targetStay, to: corrected, retag: false)
+                    }
                 }
                 Button("取消", role: .cancel) { activeDialog = nil }
             } message: { dialog in
@@ -350,6 +374,8 @@ struct StayDetailSheet: View {
                     Text("轨迹会保留，只删除这个地点的停留记录。")
                 case .confirmScope(let pending):
                     Text("附近已有 \(pending.nearbyCount) 条历史到访记录。若只是本次识别到了相邻地点，请选择「仅修改这一次」，避免改动历史记录。")
+                case .gcj02ToWgs84(_, _, let offsetMeters):
+                    Text("将该停留点坐标从火星坐标反解为标准 WGS-84（预计偏移约 \(Int(offsetMeters.rounded())) 米）。仅用于修复国内手动补定位或火星坐标导入偏移，请勿对已正常的记录重复纠偏。")
                 }
             }
             .alert("导出至日历", isPresented: Binding(
@@ -814,6 +840,31 @@ struct StayDetailSheet: View {
             applyCategoryChange(kind, for: current)
         } else {
             applyCategoryRawChange(entry.id, for: current)
+        }
+    }
+
+    private func applyGCJ02Correction(for current: Stay, to corrected: CLLocationCoordinate2D, retag: Bool) {
+        var updated = store.stays.first(where: { $0.id == current.id }) ?? current
+        updated.latitude = corrected.latitude
+        updated.longitude = corrected.longitude
+        let hasCustomName = updated.customName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        if retag {
+            if !hasCustomName {
+                updated.placeName = nil
+                updated.street = nil
+                updated.tagState = .pending
+            }
+            if let rule = store.activePlaceRule(containing: updated.location), !hasCustomName {
+                store.applyKnownName(to: &updated, preferredRule: rule)
+            }
+        }
+        store.upsertStay(updated)
+        Haptics.success()
+        if retag && !hasCustomName {
+            let stayID = updated.id
+            Task {
+                _ = await tagger.retagWithPOI(stayID: stayID)
+            }
         }
     }
 
@@ -3677,3 +3728,61 @@ private struct DebugAppleRawDataSheet: View {
     }
 }
 #endif
+
+// MARK: - iOS 16 Toolbar Close Button (Immune to SwiftUI Menu Dismissal Lock)
+
+private struct UIKitToolbarCloseButton: UIViewRepresentable {
+    let action: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(action: action)
+    }
+
+    func makeUIView(context: Context) -> UIButton {
+        let button = UIButton(type: .system)
+        let config = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        button.setImage(UIImage(systemName: "xmark", withConfiguration: config), for: .normal)
+        button.accessibilityLabel = "关闭"
+        button.contentEdgeInsets = UIEdgeInsets(top: 6, left: 6, bottom: 6, right: 6)
+        button.addTarget(context.coordinator, action: #selector(Coordinator.didTap(_:)), for: .touchUpInside)
+        context.coordinator.button = button
+        return button
+    }
+
+    func updateUIView(_ uiView: UIButton, context: Context) {
+        context.coordinator.action = action
+    }
+
+    static func dismantleUIView(_ uiView: UIButton, coordinator: Coordinator) {
+        uiView.removeTarget(coordinator, action: nil, for: .allEvents)
+        coordinator.button = nil
+    }
+
+    final class Coordinator: NSObject {
+        var action: () -> Void
+        weak var button: UIButton?
+
+        init(action: @escaping () -> Void) {
+            self.action = action
+        }
+
+        @objc func didTap(_ sender: UIButton) {
+            action()
+            // 兜底：若 iOS 16 在 Menu 弹出/关闭后导致 SwiftUI dismiss() 失效，下一帧直接通过 UIKit 关闭当前 Sheet
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak sender] in
+                guard let sender, sender.window != nil else { return }
+                var responder: UIResponder? = sender
+                while let next = responder?.next {
+                    if let vc = next as? UIViewController, vc.presentingViewController != nil {
+                        if !vc.isBeingDismissed {
+                            vc.dismiss(animated: true)
+                        }
+                        break
+                    }
+                    responder = next
+                }
+            }
+        }
+    }
+}
+

@@ -17,7 +17,6 @@ struct SettingsView: View {
     @AppStorage("wt16.profile.subtitle") private var profileSubtitle: String = "记录走过的每一步"
     @AppStorage("wt16.profile.nationality") private var nationalityCode: String = ""
     @AppStorage("wt16.passport.theme") private var passportThemeRaw: String = PassportTheme.obsidian.rawValue
-    @AppStorage("wt16.settings.language") private var appLanguage: String = "system"
     @AppStorage(Haptics.enabledKey) private var hapticsEnabled: Bool = true
     @AppStorage("wt16.notify.arrivals") private var notifyArrivals: Bool = true
     @AppStorage("wt16.notify.milestones") private var notifyMilestones: Bool = true
@@ -106,6 +105,7 @@ struct SettingsView: View {
     @State private var blockingTaskProgress: Double?
     @State private var alertMessage: String?
     @State private var motionAuthStatus: CMAuthorizationStatus = CMPedometer.authorizationStatus()
+    @State private var showAllVisits = false
 
     private var passportTheme: PassportTheme {
         PassportTheme(rawValue: passportThemeRaw) ?? .obsidian
@@ -115,16 +115,15 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 accountSection
-                languageSection
-                memorySection
-                passportStyleSection
                 trackingSection
-                notificationsSection
-                permissionsSection
-                photosSection
-                privacyZonesSection
+                diagnosticsSection
+                photosEntrySection
                 dataSection
+                generalAndPrivacySection
                 aboutSection
+            }
+            .navigationDestination(isPresented: $showAllVisits) {
+                AllVisitsView()
             }
             .navigationTitle("设置")
             #if DEBUG
@@ -288,9 +287,13 @@ struct SettingsView: View {
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                             .lineLimit(2)
-                        Label("本地数据模式 · iOS 16", systemImage: "iphone")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                        HStack(spacing: 4) {
+                            Image(systemName: "iphone")
+                                .font(.caption)
+                            Text("本地数据模式 · iOS 16")
+                                .font(.caption)
+                        }
+                        .foregroundColor(.secondary)
                     }
 
                     Spacer()
@@ -305,93 +308,676 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 2. Language
+    // MARK: - 2. 记录与定位
 
-    private var languageSection: some View {
+    private var trackingSection: some View {
         Section {
-            Picker(selection: $appLanguage) {
-                Text("跟随系统").tag("system")
-                Text("简体中文").tag("zh-Hans")
-                Text("English").tag("en")
+            Picker(selection: $engine.isEnabled) {
+                Text("全天自动").tag(true)
+                Text("仅手动").tag(false)
             } label: {
-                SettingsRowLabel(title: "语言", symbol: "globe", color: .blue)
+                SettingsRowLabel(title: "记录方式", symbol: "location.fill", color: .blue)
             }
-            Toggle(isOn: $hapticsEnabled) {
-                SettingsRowLabel(title: "触感反馈", symbol: "iphone.radiowaves.left.and.right", color: .pink)
+            .onChange(of: engine.isEnabled) { _ in
+                Haptics.medium()
             }
-            .onChange(of: hapticsEnabled) { enabled in
-                if enabled { Haptics.selection() }
-            }
-        } footer: {
-            Text("系统权限弹窗的语言会在下次打开 App 时更新。关闭触感反馈后，全应用按钮与交互震动都会停止。")
-        }
-    }
 
-    // MARK: - 2.5 Memory & Place Categories
-
-    private var memorySection: some View {
-        Section {
-            Toggle(isOn: $showOnThisDay) {
-                SettingsRowLabel(title: "显示「那年今日」", symbol: "clock.arrow.circlepath", color: .orange)
-            }
-            .onChange(of: showOnThisDay) { enabled in
-                if enabled { Haptics.selection() }
-            }
-            NavigationLink {
-                PlaceCategoryPreferencesView()
+            LabeledContent {
+                HStack(spacing: 8) {
+                    if engine.isEnabled {
+                        GPSSignalBadge(
+                            location: engine.currentLocation,
+                            isBatteryMode: engine.precision == .stayOnly || engine.precision == .battery,
+                            onRefresh: { engine.probeSignalNow() }
+                        )
+                    }
+                    Text(statusText).foregroundColor(.secondary)
+                }
             } label: {
-                SettingsRowLabel(title: "地点类型管理", symbol: "tag.fill", color: .indigo)
+                SettingsRowLabel(title: "当前状态", symbol: "waveform.path.ecg", color: .cyan)
             }
+
+            if engine.isLockedByShortcut {
+                Button {
+                    Haptics.medium()
+                    engine.resumeFromShortcutLock()
+                } label: {
+                    SettingsRowLabel(title: "解除停留锁定（恢复记录）", symbol: "lock.open.fill", color: .indigo, titleColor: .accentColor)
+                }
+            }
+
+            if engine.isPaused {
+                Button {
+                    engine.resume()
+                } label: {
+                    SettingsRowLabel(title: engine.isPausedIndefinitely ? "继续记录" : "恢复记录", symbol: "play.fill", color: .green, titleColor: .accentColor)
+                }
+            }
+
+            if engine.activeTrip != nil {
+                SettingsRowLabel(title: "手动记录进行中，使用高精度定位", symbol: "record.circle", color: .orange, titleColor: .orange)
+            }
+
             NavigationLink {
-                AmapPOISettingsView()
+                trackingAdvancedPage
             } label: {
                 HStack(spacing: 12) {
-                    SettingsIconBadge(symbol: "building.2.fill", color: .blue)
-                    Text("高德精准商户识别")
-                    Spacer()
-                    Text(AmapPOIService.isConfigured ? "已开启" : "未配置")
+                    SettingsRowLabel(title: "定位高级设置", symbol: "slider.horizontal.3", color: .indigo)
+                    Spacer(minLength: 8)
+                    Text(engine.isEnabled ? engine.precision.title : "仅手动")
                         .font(.subheadline)
-                        .foregroundColor(AmapPOIService.isConfigured ? .green : .secondary)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
                 }
             }
-        } footer: {
-            Text("在「今天」页顶部展示往年今日的足迹回忆；支持自定义地点类型，以及填入个人免费高德 Web 服务 Key 精准识别国内底商与门店。")
+        } header: {
+            Text("记录与定位")
         }
     }
 
-    // MARK: - 3. Passport Style (4 Miniature Covers)
-
-    private var passportStyleSection: some View {
-        Section {
-            HStack(spacing: 14) {
-                ForEach(PassportTheme.allCases) { item in
-                    let isSelected = passportTheme == item
-                    Button {
-                        Haptics.selection()
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
-                            passportThemeRaw = item.rawValue
+    private var trackingAdvancedPage: some View {
+        Form {
+            if engine.isEnabled {
+                Section {
+                    Picker(selection: $engine.precision) {
+                        ForEach(LocationEngine.Precision.allCases) { p in
+                            Text(p.title).tag(p)
                         }
                     } label: {
-                        VStack(spacing: 7) {
-                            miniPassportCover(item, selected: isSelected)
-                                .frame(width: 56, height: 78)
-                                .scaleEffect(isSelected ? 1.05 : 0.96)
-                                .shadow(color: .black.opacity(isSelected ? 0.28 : 0.14), radius: isSelected ? 7 : 3, y: 3)
-                            Text(item.title)
-                                .font(.caption.weight(isSelected ? .bold : .regular))
-                                .foregroundColor(isSelected ? .primary : .secondary)
-                        }
-                        .frame(maxWidth: .infinity)
+                        SettingsRowLabel(title: "记录精度", symbol: "scope", color: .blue)
                     }
-                    .buttonStyle(.plain)
+                    .onChange(of: engine.precision) { _ in
+                        Haptics.selection()
+                    }
+
+                    NavigationLink {
+                        AntiDriftSettingsView()
+                    } label: {
+                        HStack(spacing: 12) {
+                            SettingsRowLabel(title: "防漂移与静默保护", symbol: "moon.stars.fill", color: .indigo)
+                            Spacer()
+                            Text(engine.isLockedByShortcut ? "已锁定" : engine.antiDriftConfig.enabledSummary)
+                                .font(.subheadline)
+                                .foregroundColor(engine.isLockedByShortcut ? .indigo : .secondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    NavigationLink {
+                        VisitDwellThresholdView(currentPrecision: engine.precision)
+                    } label: {
+                        HStack(spacing: 12) {
+                            SettingsRowLabel(title: "多久算一次到访", symbol: "hourglass", color: .orange)
+                            Spacer()
+                            Text(VisitRule.summaryLabel(forModeRaw: engine.precision.rawValue))
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    Picker(selection: $engine.defaultFenceRadius) {
+                        Text("自动（均衡150m/精细80m）").tag(0.0)
+                        Text("50 米").tag(50.0)
+                        Text("80 米").tag(80.0)
+                        Text("100 米").tag(100.0)
+                        Text("150 米").tag(150.0)
+                        Text("200 米").tag(200.0)
+                        Text("300 米").tag(300.0)
+                    } label: {
+                        SettingsRowLabel(title: "默认围栏半径", symbol: "circle.dashed", color: .indigo)
+                    }
+                    .onChange(of: engine.defaultFenceRadius) { _ in
+                        Haptics.selection()
+                    }
+
+                    if engine.precision != .stayOnly && engine.precision != .continuous {
+                        Toggle(isOn: $engine.shortRangeWakeEnabled) {
+                            SettingsRowLabel(title: "近距离地点防漏", symbol: "dot.radiowaves.left.and.right", color: .teal)
+                        }
+                        .onChange(of: engine.shortRangeWakeEnabled) { enabled in
+                            if enabled { Haptics.selection() }
+                        }
+                    }
+                } footer: {
+                    Text(precisionFooter)
+                }
+            } else {
+                Section {
+                    Text("当前为「仅手动」模式，自动记录参数已隐藏；切回「全天自动」后可调整精度、防漂移与围栏参数。")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
                 }
             }
-            .padding(.vertical, 8)
-        } header: {
-            Text("护照样式")
-        } footer: {
-            Text("封面和内页的纸张、底纹会一起换。")
+
+            if #available(iOS 16.1, *) {
+                Section {
+                    Toggle(isOn: $liveActivity.isEnabled) {
+                        SettingsRowLabel(title: "锁屏实时活动", symbol: "rectangle.topthird.inset.filled", color: .purple)
+                    }
+                    .onChange(of: liveActivity.isEnabled) { enabled in
+                        if enabled { Haptics.selection() }
+                    }
+                }
+            }
         }
+        .navigationTitle("定位高级设置")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    // MARK: - 3. 定位与耗电诊断（1 行）
+
+    private var diagnosticsSection: some View {
+        Section {
+            NavigationLink {
+                LocationDiagnosticsView()
+            } label: {
+                HStack(spacing: 12) {
+                    SettingsRowLabel(title: "定位与耗电诊断", symbol: "bolt.batteryblock.fill", color: .green)
+                    Spacer(minLength: 8)
+                    Text(engine.isUpdatingGPS ? "GPS 运行中" : (engine.isShortRangePatrol ? "短距巡检中" : (engine.isSettled ? "围栏休眠中" : "低功耗")))
+                        .font(.caption)
+                        .foregroundColor(engine.isUpdatingGPS ? .orange : (engine.isShortRangePatrol ? .teal : .secondary))
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+
+    // MARK: - 4. 相册与照片（1 行入口）
+
+    private var photosEntrySection: some View {
+        Section {
+            NavigationLink {
+                photoManagementPage
+            } label: {
+                SettingsRowLabel(title: "相册与照片管理", symbol: "photo.on.rectangle.angled", color: .orange)
+            }
+        } header: {
+            Text("相册与照片")
+        }
+    }
+
+    private var photoManagementPage: some View {
+        Form {
+            Section {
+                Toggle(isOn: $photosLocatedOnly) {
+                    SettingsRowLabel(title: "只显示带位置信息的照片", symbol: "mappin", color: .orange)
+                }
+                .onChange(of: photosLocatedOnly) { _ in
+                    Task { await StintPhotoFetcher.shared.invalidateCaches() }
+                }
+
+                Toggle(isOn: $autoImportPhotos) {
+                    SettingsRowLabel(title: "自动获取新增照片", symbol: "photo.on.rectangle.angled", color: .orange)
+                }
+                .onChange(of: autoImportPhotos) { enabled in
+                    if enabled {
+                        Task {
+                            await PhotoFootprints.importNewPhotosIfEnabled(into: store, tagger: tagger, force: true)
+                        }
+                    }
+                }
+            } footer: {
+                Text("开启「只显示带位置信息的照片」后，无位置图片不会出现在时间线和地点里；开启「自动获取新增照片」后，每次打开或切回 App 时会自动增量导入（仅检查新照片元数据，冷却 5 分钟，几乎不耗电）。")
+            }
+
+            Section {
+                Button {
+                    activeSheet = .photoImport
+                } label: {
+                    SettingsRowLabel(title: "重新从相册导入", symbol: "photo.stack", color: .orange, titleColor: .accentColor)
+                }
+
+                NavigationLink {
+                    PhotoBatchGeotagView()
+                } label: {
+                    SettingsRowLabel(title: "无定位筛选与批量补定位", symbol: "mappin.and.ellipse", color: .blue)
+                }
+
+                Button {
+                    runPhotoManualLocationFixScan()
+                } label: {
+                    HStack(spacing: 8) {
+                        SettingsRowLabel(title: "修复相册手动定位偏移", symbol: "location.north.line", color: .orange, titleColor: .accentColor)
+                        Spacer(minLength: 6)
+                        if isScanningPhotoFix {
+                            if let text = photoFixProgressText {
+                                Text(text)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(isScanningPhotoFix || store.stays.isEmpty)
+            } footer: {
+                Text("「无定位筛选与批量补定位」支持按相机型号筛选无 GPS 照片、在地图上选点直接写入标准 WGS-84 EXIF（导出永久有效，且支持撤销）。")
+            }
+        }
+        .navigationTitle("相册与照片管理")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    // MARK: - 5. 数据管理（4 行）
+
+    private var failedStaysCount: Int {
+        store.stays.filter { Self.isUnresolvedStay($0) }.count
+    }
+
+    fileprivate static func isUnresolvedStay(_ stay: Stay) -> Bool {
+        if PlaceTagger.isWaterBodyName(stay.placeName ?? stay.street) { return false }
+        if stay.tagState == .failed { return true }
+        if stay.customName == nil && (stay.countryCode == nil || (stay.city == nil && stay.placeName == nil)) {
+            return true
+        }
+        return false
+    }
+
+    private var dataSection: some View {
+        Section {
+            compactDataStatsRow
+
+            NavigationLink {
+                backupAndRestorePage
+            } label: {
+                SettingsRowLabel(title: "备份与恢复", symbol: "icloud.and.arrow.up.fill", color: .blue)
+            }
+
+            NavigationLink {
+                importAndExportPage
+            } label: {
+                SettingsRowLabel(title: "导入与导出", symbol: "arrow.up.arrow.down.square.fill", color: .teal)
+            }
+
+            NavigationLink {
+                trackMaintenancePage
+            } label: {
+                HStack(spacing: 12) {
+                    SettingsRowLabel(title: "轨迹维护与地点识别", symbol: "wand.and.stars", color: .purple)
+                    Spacer(minLength: 8)
+                    if failedStaysCount > 0 {
+                        Text("\(failedStaysCount) 待处理")
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.orange)
+                            .lineLimit(1)
+                    }
+                }
+            }
+        } header: {
+            Text("数据管理")
+        }
+    }
+
+    private var compactDataStatsRow: some View {
+        HStack(spacing: 0) {
+            VStack(spacing: 3) {
+                Text("\(store.chunks.count)")
+                    .font(.headline.monospacedDigit())
+                    .foregroundColor(.primary)
+                Text("轨迹片段")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+
+            Divider()
+                .frame(height: 28)
+
+            Button {
+                Haptics.selection()
+                showAllVisits = true
+            } label: {
+                VStack(spacing: 3) {
+                    Text("\(store.stays.count)")
+                        .font(.headline.monospacedDigit())
+                        .foregroundColor(.accentColor)
+                    HStack(spacing: 2) {
+                        Text("到访记录")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundColor(Color(.tertiaryLabel))
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Divider()
+                .frame(height: 28)
+
+            VStack(spacing: 3) {
+                Text("\(store.trips.count)")
+                    .font(.headline.monospacedDigit())
+                    .foregroundColor(.primary)
+                Text("旅程与记录")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .padding(.vertical, 6)
+    }
+
+    private var backupAndRestorePage: some View {
+        Form {
+            Section {
+                Button {
+                    Haptics.selection()
+                    activeSheet = .backupExport
+                } label: {
+                    HStack {
+                        SettingsRowLabel(title: "本地数据库备份", symbol: "icloud.and.arrow.up.fill", color: .blue)
+                        Spacer()
+                        Text("选范围/时间")
+                            .font(.subheadline)
+                            .foregroundColor(.blue)
+                    }
+                }
+
+                Button {
+                    activeSheet = .picker(.backup)
+                } label: {
+                    SettingsRowLabel(title: "从备份文件恢复数据库", symbol: "arrow.triangle.2.circlepath", color: .teal, titleColor: .accentColor)
+                }
+
+                NavigationLink {
+                    AutoBackupRestoreView()
+                } label: {
+                    SettingsRowLabel(title: "从自动快照恢复", symbol: "clock.arrow.circlepath", color: .mint)
+                }
+            } footer: {
+                Text("支持按时间与数据类型筛选导出备份，或从本地自动快照随时回滚。")
+            }
+
+            Section {
+                Button(role: .destructive) {
+                    activeDialog = .clearConfirm
+                } label: {
+                    SettingsRowLabel(title: "删除所有数据", symbol: "trash.fill", color: .red, titleColor: .red)
+                }
+            } footer: {
+                Text("清空本机全部轨迹、地点、旅程和隐私区域，操作不可恢复。")
+            }
+        }
+        .navigationTitle("备份与恢复")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var importAndExportPage: some View {
+        Form {
+            Section("导入") {
+                Button {
+                    activeSheet = .picker(.gpx)
+                } label: {
+                    HStack(spacing: 8) {
+                        SettingsRowLabel(title: "导入 GPX 或 CSV 文件", symbol: "square.and.arrow.down", color: .teal, titleColor: .accentColor)
+                        Spacer(minLength: 6)
+                        if isImportingGPX {
+                            ProgressView()
+                        } else if let status = importProgressText {
+                            Text(status)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
+                }
+                .disabled(isImportingGPX || blockingTaskTitle != nil)
+
+                Button {
+                    Haptics.selection()
+                    activeSheet = .picker(.rond)
+                } label: {
+                    SettingsRowLabel(title: "导入 Rond 数据", symbol: "tray.and.arrow.down.fill", color: .orange, titleColor: .accentColor)
+                }
+                .disabled(blockingTaskTitle != nil)
+
+                if WorkoutImporter.isAvailable {
+                    Button {
+                        runWorkoutImport()
+                    } label: {
+                        HStack(spacing: 8) {
+                            SettingsRowLabel(title: "从「健康」导入体能训练", symbol: "figure.run", color: .green, titleColor: .accentColor)
+                            Spacer(minLength: 6)
+                            if isImportingWorkouts {
+                                if let text = workoutProgressText {
+                                    Text(text)
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                }
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(isImportingWorkouts)
+                }
+
+                Button {
+                    Haptics.selection()
+                    activeSheet = .addVisit
+                } label: {
+                    SettingsRowLabel(title: "添加去过的地方", symbol: "mappin.and.ellipse", color: .indigo, titleColor: .accentColor)
+                }
+            }
+
+            Section {
+                Button {
+                    Haptics.selection()
+                    activeSheet = .gpxExport
+                } label: {
+                    SettingsRowLabel(title: "导出轨迹（GPX）", symbol: "square.and.arrow.up", color: .blue, titleColor: .accentColor)
+                }
+                .disabled(store.chunks.isEmpty && store.stays.isEmpty)
+
+                NavigationLink {
+                    CalendarExportView()
+                } label: {
+                    SettingsRowLabel(title: "导出至日历", symbol: "calendar", color: .red)
+                }
+            } header: {
+                Text("导出")
+            } footer: {
+                Text("导入 Rond 数据支持 LifeEasy.sqlite 备份或导出的 CSV 文件。")
+            }
+        }
+        .navigationTitle("导入与导出")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var trackMaintenancePage: some View {
+        Form {
+            Section {
+                Button {
+                    runTrackTidy()
+                } label: {
+                    HStack(spacing: 8) {
+                        SettingsRowLabel(title: "整理已有轨迹（清漂移 / 补地点）", symbol: "wand.and.stars", color: .purple, titleColor: .accentColor)
+                        Spacer(minLength: 6)
+                        if isTidyingTracks {
+                            if let text = tidyProgressText {
+                                Text(text)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(isTidyingTracks || store.chunks.isEmpty)
+
+                NavigationLink {
+                    FailedTaggedStaysView()
+                } label: {
+                    HStack {
+                        SettingsRowLabel(title: "识别失败 / 未命名地点", symbol: "exclamationmark.triangle.fill", color: .orange)
+                        Spacer()
+                        Text("\(failedStaysCount)")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundColor(failedStaysCount > 0 ? .orange : .secondary)
+                    }
+                }
+
+                Button {
+                    retagged = true
+                    tagger.retryFailed()
+                    tagger.enqueue()
+                } label: {
+                    HStack(spacing: 12) {
+                        if tagger.isTagging {
+                            ProgressView()
+                                .frame(width: 28, height: 28)
+                        } else {
+                            SettingsIconBadge(
+                                symbol: (retagged && tagger.pendingCount == 0) ? "checkmark" : "arrow.clockwise",
+                                color: (retagged && tagger.pendingCount == 0) ? .green : .blue
+                            )
+                        }
+                        if tagger.isTagging {
+                            Text(tagger.progressText ?? "正在识别地点（剩余 \(tagger.pendingCount) 条）…")
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        } else if retagged && tagger.pendingCount == 0 {
+                            Text("地点识别已完成")
+                                .foregroundColor(.green)
+                        } else {
+                            Text("重新识别未命名的地点")
+                                .foregroundColor(.accentColor)
+                        }
+                        Spacer()
+                        if tagger.isTagging && tagger.pendingCount > 0 {
+                            Text("剩 \(tagger.pendingCount) 条")
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.secondary)
+                                .fixedSize()
+                        }
+                    }
+                }
+                .disabled(tagger.isTagging)
+
+                NavigationLink {
+                    AmapPOISettingsView()
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsRowLabel(title: "高德精准商户识别", symbol: "building.2.fill", color: .blue)
+                        Spacer()
+                        Text(AmapPOIService.isConfigured ? "已开启" : "未配置")
+                            .font(.subheadline)
+                            .foregroundColor(AmapPOIService.isConfigured ? .green : .secondary)
+                    }
+                }
+            } footer: {
+                Text("识别区域进度按 10km 网格合并计数；配置个人免费高德 Web 服务 Key 后，可精准识别国内底商与门店。")
+            }
+        }
+        .navigationTitle("轨迹维护与地点识别")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    // MARK: - 6. 通用与隐私（4 行）
+
+    private var generalAndPrivacySection: some View {
+        Section {
+            NavigationLink {
+                appearancePage
+            } label: {
+                SettingsRowLabel(title: "外观与交互", symbol: "paintbrush.fill", color: .pink)
+            }
+
+            NavigationLink {
+                notificationsPage
+            } label: {
+                SettingsRowLabel(title: "通知提醒", symbol: "bell.badge.fill", color: .red)
+            }
+
+            NavigationLink {
+                privacyZonesPage
+            } label: {
+                HStack(spacing: 12) {
+                    SettingsRowLabel(title: "隐私区域", symbol: "eye.slash.fill", color: .indigo)
+                    Spacer(minLength: 8)
+                    if !store.privacyZones.isEmpty {
+                        Text("\(store.privacyZones.count) 个")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+
+            NavigationLink {
+                permissionsPage
+            } label: {
+                SettingsRowLabel(title: "系统权限", symbol: "hand.raised.fill", color: .blue)
+            }
+        } header: {
+            Text("通用与隐私")
+        }
+    }
+
+    private var appearancePage: some View {
+        Form {
+            Section {
+                Toggle(isOn: $hapticsEnabled) {
+                    SettingsRowLabel(title: "触感反馈", symbol: "iphone.radiowaves.left.and.right", color: .pink)
+                }
+                .onChange(of: hapticsEnabled) { enabled in
+                    if enabled { Haptics.selection() }
+                }
+
+                Toggle(isOn: $showOnThisDay) {
+                    SettingsRowLabel(title: "显示「那年今日」", symbol: "clock.arrow.circlepath", color: .orange)
+                }
+                .onChange(of: showOnThisDay) { enabled in
+                    if enabled { Haptics.selection() }
+                }
+            } footer: {
+                Text("关闭触感反馈后，全应用按钮与交互震动都会停止；开启「那年今日」会在今天页顶部展示往年今日足迹回忆。")
+            }
+
+            Section {
+                HStack(spacing: 14) {
+                    ForEach(PassportTheme.allCases) { item in
+                        let isSelected = passportTheme == item
+                        Button {
+                            Haptics.selection()
+                            withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
+                                passportThemeRaw = item.rawValue
+                            }
+                        } label: {
+                            VStack(spacing: 7) {
+                                miniPassportCover(item, selected: isSelected)
+                                    .frame(width: 56, height: 78)
+                                    .scaleEffect(isSelected ? 1.05 : 0.96)
+                                    .shadow(color: .black.opacity(isSelected ? 0.28 : 0.14), radius: isSelected ? 7 : 3, y: 3)
+                                Text(item.title)
+                                    .font(.caption.weight(isSelected ? .bold : .regular))
+                                    .foregroundColor(isSelected ? .primary : .secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 8)
+            } header: {
+                Text("护照样式")
+            } footer: {
+                Text("封面和内页的纸张、底纹会一起换。")
+            }
+        }
+        .navigationTitle("外观与交互")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private func miniPassportCover(_ theme: PassportTheme, selected: Bool) -> some View {
@@ -432,503 +1018,108 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 4. Tracking
-
-    private var trackingSection: some View {
-        Section {
-            Picker(selection: $engine.isEnabled) {
-                Text("全天自动").tag(true)
-                Text("仅手动").tag(false)
-            } label: {
-                SettingsRowLabel(title: "记录方式", symbol: "location.fill", color: .blue)
-            }
-            .onChange(of: engine.isEnabled) { _ in
-                Haptics.medium()
-            }
-
-            LabeledContent {
-                HStack(spacing: 8) {
-                    if engine.isEnabled {
-                        GPSSignalBadge(
-                            location: engine.currentLocation,
-                            isBatteryMode: engine.precision == .stayOnly || engine.precision == .battery,
-                            onRefresh: { engine.probeSignalNow() }
-                        )
-                    }
-                    Text(statusText).foregroundColor(.secondary)
+    private var notificationsPage: some View {
+        Form {
+            Section {
+                Toggle(isOn: $notifyArrivals) {
+                    SettingsRowLabel(title: "第一次到达新地方", symbol: "mappin.and.ellipse", color: .red)
                 }
-            } label: {
-                SettingsRowLabel(title: "当前状态", symbol: "waveform.path.ecg", color: .cyan)
-            }
-
-            if engine.isEnabled {
-                Picker(selection: $engine.precision) {
-                    ForEach(LocationEngine.Precision.allCases) { p in
-                        Text(p.title).tag(p)
-                    }
-                } label: {
-                    SettingsRowLabel(title: "记录精度", symbol: "scope", color: .blue)
+                Toggle(isOn: $notifyMilestones) {
+                    SettingsRowLabel(title: "达成里程碑", symbol: "flag.checkered", color: .orange)
                 }
-                .onChange(of: engine.precision) { _ in
+                Toggle(isOn: $notifyWeekly) {
+                    SettingsRowLabel(title: "每周一回顾上周", symbol: "calendar", color: .red)
+                }
+                Toggle(isOn: $notifyInterruptions) {
+                    SettingsRowLabel(title: "记录中断或暂停太久", symbol: "exclamationmark.triangle.fill", color: .orange)
+                }
+                .onChange(of: notifyInterruptions) { _ in
                     Haptics.selection()
+                    engine.refreshWatch()
                 }
-
-                NavigationLink {
-                    AntiDriftSettingsView()
-                } label: {
-                    HStack(spacing: 12) {
-                        SettingsIconBadge(symbol: "moon.stars.fill", color: .indigo)
-                        Text("防漂移与静默保护")
-                        Spacer()
-                        Text(engine.isLockedByShortcut ? "已锁定" : engine.antiDriftConfig.enabledSummary)
-                            .font(.subheadline)
-                            .foregroundColor(engine.isLockedByShortcut ? .indigo : .secondary)
-                            .lineLimit(1)
-                    }
-                }
-
-                NavigationLink {
-                    VisitDwellThresholdView(currentPrecision: engine.precision)
-                } label: {
-                    HStack(spacing: 12) {
-                        SettingsIconBadge(symbol: "hourglass", color: .orange)
-                        Text("多久算一次到访")
-                        Spacer()
-                        Text(VisitRule.summaryLabel(forModeRaw: engine.precision.rawValue))
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                    }
-                }
-
-                Picker(selection: $engine.defaultFenceRadius) {
-                    Text("自动（均衡150m/精细80m）").tag(0.0)
-                    Text("50 米").tag(50.0)
-                    Text("80 米").tag(80.0)
-                    Text("100 米").tag(100.0)
-                    Text("150 米").tag(150.0)
-                    Text("200 米").tag(200.0)
-                    Text("300 米").tag(300.0)
-                } label: {
-                    SettingsRowLabel(title: "默认围栏半径", symbol: "circle.dashed", color: .indigo)
-                }
-                .onChange(of: engine.defaultFenceRadius) { _ in
-                    Haptics.selection()
-                }
-
-                if engine.precision != .stayOnly && engine.precision != .continuous {
-                    Toggle(isOn: $engine.shortRangeWakeEnabled) {
-                        SettingsRowLabel(title: "近距离地点防漏", symbol: "dot.radiowaves.left.and.right", color: .teal)
-                    }
-                    .onChange(of: engine.shortRangeWakeEnabled) { enabled in
-                        if enabled { Haptics.selection() }
-                    }
-                }
+            } footer: {
+                Text("第一次到达新的国家、省份或城市，达成里程碑，以及每周一早上回顾上周。通知在手机上生成，不经过任何服务器。\n\n「记录中断」：在路上连续记录时漫迹16 被系统关掉或被划掉后台，约 15 分钟内提醒你打开；无限期暂停超过两小时也会提醒一次（需定位权限为「始终允许」）。")
             }
-
-            if engine.isLockedByShortcut {
-                Button {
-                    Haptics.medium()
-                    engine.resumeFromShortcutLock()
-                } label: {
-                    SettingsRowLabel(title: "解除停留锁定（恢复记录）", symbol: "lock.open.fill", color: .indigo, titleColor: .accentColor)
-                }
-            }
-
-            if engine.isPaused {
-                Button {
-                    engine.resume()
-                } label: {
-                    SettingsRowLabel(title: engine.isPausedIndefinitely ? "继续记录" : "恢复记录", symbol: "play.fill", color: .green, titleColor: .accentColor)
-                }
-            }
-
-            if engine.activeTrip != nil {
-                SettingsRowLabel(title: "手动记录进行中，使用高精度定位", symbol: "record.circle", color: .orange, titleColor: .orange)
-            }
-
-            if #available(iOS 16.1, *) {
-                Toggle(isOn: $liveActivity.isEnabled) {
-                    SettingsRowLabel(title: "锁屏实时活动", symbol: "rectangle.topthird.inset.filled", color: .purple)
-                }
-                .onChange(of: liveActivity.isEnabled) { enabled in
-                    if enabled { Haptics.selection() }
-                }
-            }
-
-            NavigationLink {
-                LocationDiagnosticsView()
-            } label: {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(symbol: "bolt.batteryblock.fill", color: .green)
-                    Text("定位与耗电诊断")
-                    Spacer()
-                    Text(engine.isUpdatingGPS ? "GPS 运行中" : (engine.isShortRangePatrol ? "短距巡检中" : (engine.isSettled ? "围栏休眠中" : "低功耗")))
-                        .font(.caption)
-                        .foregroundColor(engine.isUpdatingGPS ? .orange : (engine.isShortRangePatrol ? .teal : .secondary))
-                }
-            }
-        } header: {
-            Text("记录")
-        } footer: {
-            Text(precisionFooter)
         }
+        .navigationTitle("通知提醒")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
-    // MARK: - 5. Notifications
-
-    private var notificationsSection: some View {
-        Section {
-            Toggle(isOn: $notifyArrivals) {
-                SettingsRowLabel(title: "第一次到达新地方", symbol: "mappin.and.ellipse", color: .red)
-            }
-            Toggle(isOn: $notifyMilestones) {
-                SettingsRowLabel(title: "达成里程碑", symbol: "flag.checkered", color: .orange)
-            }
-            Toggle(isOn: $notifyWeekly) {
-                SettingsRowLabel(title: "每周一回顾上周", symbol: "calendar", color: .red)
-            }
-            Toggle(isOn: $notifyInterruptions) {
-                SettingsRowLabel(title: "记录中断或暂停太久", symbol: "exclamationmark.triangle.fill", color: .orange)
-            }
-            .onChange(of: notifyInterruptions) { _ in
-                Haptics.selection()
-                engine.refreshWatch()
-            }
-        } header: {
-            Text("通知")
-        } footer: {
-            Text("第一次到达新的国家、省份或城市，达成里程碑，以及每周一早上回顾上周。通知在手机上生成，不经过任何服务器。\n\n「记录中断」：在路上连续记录时漫迹16 被系统关掉或被划掉后台，约 15 分钟内提醒你打开；无限期暂停超过两小时也会提醒一次（需定位权限为「始终允许」）。")
-        }
-    }
-
-    // MARK: - 6. Permissions
-
-    private var permissionsSection: some View {
-        Section("权限") {
-            permissionRow(
-                title: "位置",
-                symbol: "location.fill",
-                tint: .blue,
-                value: locationText,
-                needsAction: !engine.hasAnyPermission || (engine.isEnabled && !engine.hasAlwaysPermission) || !engine.isPreciseLocation
-            ) {
-                switch engine.authorization {
-                case .notDetermined: engine.requestWhenInUse()
-                case .authorizedWhenInUse: engine.requestAlways()
-                default: openSystemSettings(permissionName: "定位服务")
-                }
-            }
-
-            permissionRow(
-                title: "运动与步数",
-                symbol: "figure.walk",
-                tint: .green,
-                value: motionAuthText,
-                needsAction: motionAuthStatus != .authorized
-            ) {
-                requestOrOpenMotion()
-            }
-
-            permissionRow(
-                title: "照片（时间线）",
-                symbol: "photo.fill",
-                tint: .orange,
-                value: photosAuthText,
-                needsAction: PHPhotoLibrary.authorizationStatus(for: .readWrite) == .denied
-            ) {
-                if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
-                    Task { _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite) }
+    private var privacyZonesPage: some View {
+        Form {
+            Section {
+                if store.privacyZones.isEmpty {
+                    Text("还没有隐私区域")
+                        .foregroundColor(.secondary)
                 } else {
-                    openSystemSettings(permissionName: "照片")
-                }
-            }
-        }
-    }
-
-    // MARK: - 6.5 Photos Filter
-
-    private var photosSection: some View {
-        Section {
-            Toggle(isOn: $photosLocatedOnly) {
-                SettingsRowLabel(title: "只显示带位置信息的照片", symbol: "mappin", color: .orange)
-            }
-            .onChange(of: photosLocatedOnly) { _ in
-                Task { await StintPhotoFetcher.shared.invalidateCaches() }
-            }
-        } footer: {
-            Text("打开后，没有位置信息的图片（比如下载或保存的图片）不会出现在时间线、地点和旅程里。如果相机关闭了定位，拍的照片也没有位置，同样不会显示。")
-        }
-    }
-
-    // MARK: - 7. Privacy Zones
-
-    private var privacyZonesSection: some View {
-        Section {
-            if store.privacyZones.isEmpty {
-                Text("还没有隐私区域")
-                    .foregroundColor(.secondary)
-            } else {
-                ForEach(store.privacyZones) { zone in
-                    Label(zone.name, systemImage: "eye.slash")
-                }
-                .onDelete { offsets in
-                    let ids = offsets.compactMap { store.privacyZones.indices.contains($0) ? store.privacyZones[$0].id : nil }
-                    for id in ids {
-                        store.deletePrivacyZone(id: id)
+                    ForEach(store.privacyZones) { zone in
+                        Label(zone.name, systemImage: "eye.slash")
                     }
-                }
-            }
-        } header: {
-            Text("隐私区域")
-        } footer: {
-            Text("在地点详情里打开“分享和导出时隐藏这里”即可添加，左滑可以删除。隐私区域内的轨迹不会出现在分享图片和 GPX 文件里。")
-        }
-    }
-
-    // MARK: - 8. Data Management
-
-    private var failedStaysCount: Int {
-        store.stays.filter { Self.isUnresolvedStay($0) }.count
-    }
-
-    fileprivate static func isUnresolvedStay(_ stay: Stay) -> Bool {
-        if PlaceTagger.isWaterBodyName(stay.placeName ?? stay.street) { return false }
-        if stay.tagState == .failed { return true }
-        if stay.customName == nil && (stay.countryCode == nil || (stay.city == nil && stay.placeName == nil)) {
-            return true
-        }
-        return false
-    }
-
-    private var dataSection: some View {
-        Section {
-            LabeledContent {
-                Text("\(store.chunks.count)").monospacedDigit().foregroundColor(.secondary)
-            } label: {
-                SettingsRowLabel(title: "轨迹片段", symbol: "point.topleft.down.curvedto.point.filled.bottomright.up", color: .blue)
-            }
-
-            NavigationLink {
-                AllVisitsView()
-            } label: {
-                HStack {
-                    SettingsRowLabel(title: "到访记录", symbol: "mappin.and.ellipse", color: .pink)
-                    Spacer()
-                    Text("\(store.stays.count)").monospacedDigit().foregroundColor(.secondary)
-                }
-            }
-
-            LabeledContent {
-                Text("\(store.trips.count)").monospacedDigit().foregroundColor(.secondary)
-            } label: {
-                SettingsRowLabel(title: "旅程与记录", symbol: "suitcase.rolling.fill", color: .indigo)
-            }
-
-            Button {
-                Haptics.selection()
-                activeSheet = .backupExport
-            } label: {
-                HStack {
-                    SettingsRowLabel(title: "本地数据库备份", symbol: "icloud.and.arrow.up.fill", color: .blue)
-                    Spacer()
-                    Text("选范围/时间")
-                        .font(.subheadline)
-                        .foregroundColor(.blue)
-                }
-            }
-
-            Button {
-                activeSheet = .picker(.backup)
-            } label: {
-                SettingsRowLabel(title: "从备份文件恢复数据库", symbol: "arrow.triangle.2.circlepath", color: .teal, titleColor: .accentColor)
-            }
-
-            NavigationLink {
-                AutoBackupRestoreView()
-            } label: {
-                SettingsRowLabel(title: "从自动快照恢复", symbol: "clock.arrow.circlepath", color: .mint)
-            }
-
-            Button {
-                Haptics.selection()
-                activeSheet = .gpxExport
-            } label: {
-                SettingsRowLabel(title: "导出轨迹（GPX）", symbol: "square.and.arrow.up", color: .blue, titleColor: .accentColor)
-            }
-            .disabled(store.chunks.isEmpty && store.stays.isEmpty)
-
-            NavigationLink {
-                CalendarExportView()
-            } label: {
-                SettingsRowLabel(title: "导出至日历", symbol: "calendar", color: .red)
-            }
-
-            Button {
-                activeSheet = .picker(.gpx)
-            } label: {
-                HStack {
-                    SettingsRowLabel(title: "导入 GPX 或 CSV 文件", symbol: "square.and.arrow.down", color: .teal, titleColor: .accentColor)
-                    Spacer()
-                    if isImportingGPX {
-                        ProgressView()
-                    } else if let status = importProgressText {
-                        Text(status).font(.caption).foregroundColor(.secondary)
-                    }
-                }
-            }
-            .disabled(isImportingGPX || blockingTaskTitle != nil)
-
-            Button {
-                Haptics.selection()
-                activeSheet = .picker(.rond)
-            } label: {
-                SettingsRowLabel(title: "导入 Rond 数据", symbol: "tray.and.arrow.down.fill", color: .orange, titleColor: .accentColor)
-            }
-            .disabled(blockingTaskTitle != nil)
-
-            Button {
-                Haptics.selection()
-                activeSheet = .addVisit
-            } label: {
-                SettingsRowLabel(title: "添加去过的地方", symbol: "mappin.and.ellipse", color: .indigo, titleColor: .accentColor)
-            }
-
-            Toggle(isOn: $autoImportPhotos) {
-                SettingsRowLabel(title: "自动获取新增照片", symbol: "photo.on.rectangle.angled", color: .orange)
-            }
-            .onChange(of: autoImportPhotos) { enabled in
-                if enabled {
-                    Task {
-                        await PhotoFootprints.importNewPhotosIfEnabled(into: store, tagger: tagger, force: true)
-                    }
-                }
-            }
-
-            Button {
-                activeSheet = .photoImport
-            } label: {
-                SettingsRowLabel(title: "重新从相册导入", symbol: "photo.stack", color: .orange, titleColor: .accentColor)
-            }
-
-            Button {
-                runPhotoManualLocationFixScan()
-            } label: {
-                HStack {
-                    SettingsRowLabel(title: "修复相册手动定位偏移", symbol: "mappin.and.ellipse", color: .orange, titleColor: .accentColor)
-                    Spacer()
-                    if isScanningPhotoFix {
-                        if let text = photoFixProgressText {
-                            Text(text).font(.caption).foregroundColor(.secondary)
-                        }
-                        ProgressView()
-                    }
-                }
-            }
-            .disabled(isScanningPhotoFix || store.stays.isEmpty)
-
-            if WorkoutImporter.isAvailable {
-                Button {
-                    runWorkoutImport()
-                } label: {
-                    HStack {
-                        SettingsRowLabel(title: "从「健康」导入体能训练", symbol: "figure.run", color: .green, titleColor: .accentColor)
-                        Spacer()
-                        if isImportingWorkouts {
-                            if let text = workoutProgressText {
-                                Text(text).font(.caption).foregroundColor(.secondary)
-                            }
-                            ProgressView()
+                    .onDelete { offsets in
+                        let ids = offsets.compactMap { store.privacyZones.indices.contains($0) ? store.privacyZones[$0].id : nil }
+                        for id in ids {
+                            store.deletePrivacyZone(id: id)
                         }
                     }
                 }
-                .disabled(isImportingWorkouts)
+            } footer: {
+                Text("在地点详情里打开“分享和导出时隐藏这里”即可添加，左滑可以删除。隐私区域内的轨迹不会出现在分享图片和 GPX 文件里。")
             }
+        }
+        .navigationTitle("隐私区域")
+        .navigationBarTitleDisplayMode(.inline)
+    }
 
-            Button {
-                runTrackTidy()
-            } label: {
-                HStack {
-                    SettingsRowLabel(title: "整理已有轨迹（清漂移 / 补地点）", symbol: "wand.and.stars", color: .purple, titleColor: .accentColor)
-                    Spacer()
-                    if isTidyingTracks {
-                        if let text = tidyProgressText {
-                            Text(text).font(.caption).foregroundColor(.secondary)
-                        }
-                        ProgressView()
+    private var permissionsPage: some View {
+        Form {
+            Section {
+                permissionRow(
+                    title: "位置",
+                    symbol: "location.fill",
+                    tint: .blue,
+                    value: locationText,
+                    needsAction: !engine.hasAnyPermission || (engine.isEnabled && !engine.hasAlwaysPermission) || !engine.isPreciseLocation
+                ) {
+                    switch engine.authorization {
+                    case .notDetermined: engine.requestWhenInUse()
+                    case .authorizedWhenInUse: engine.requestAlways()
+                    default: openSystemSettings(permissionName: "定位服务")
                     }
                 }
-            }
-            .disabled(isTidyingTracks || store.chunks.isEmpty)
 
-            NavigationLink {
-                FailedTaggedStaysView()
-            } label: {
-                HStack {
-                    SettingsRowLabel(title: "识别失败 / 未命名地点", symbol: "exclamationmark.triangle.fill", color: .orange)
-                    Spacer()
-                    Text("\(failedStaysCount)")
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundColor(failedStaysCount > 0 ? .orange : .secondary)
+                permissionRow(
+                    title: "运动与步数",
+                    symbol: "figure.walk",
+                    tint: .green,
+                    value: motionAuthText,
+                    needsAction: motionAuthStatus != .authorized
+                ) {
+                    requestOrOpenMotion()
                 }
-            }
 
-            Button {
-                retagged = true
-                tagger.retryFailed()
-                tagger.enqueue()
-            } label: {
-                HStack(spacing: 12) {
-                    if tagger.isTagging {
-                        ProgressView()
-                            .frame(width: 28, height: 28)
+                permissionRow(
+                    title: "照片（时间线）",
+                    symbol: "photo.fill",
+                    tint: .orange,
+                    value: photosAuthText,
+                    needsAction: PHPhotoLibrary.authorizationStatus(for: .readWrite) == .denied
+                ) {
+                    if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
+                        Task { _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite) }
                     } else {
-                        SettingsIconBadge(
-                            symbol: (retagged && tagger.pendingCount == 0) ? "checkmark" : "arrow.clockwise",
-                            color: (retagged && tagger.pendingCount == 0) ? .green : .blue
-                        )
-                    }
-                    if tagger.isTagging {
-                        Text(tagger.progressText ?? "正在识别地点（剩余 \(tagger.pendingCount) 条）…")
-                            .foregroundColor(.primary)
-                    } else if retagged && tagger.pendingCount == 0 {
-                        Text("地点识别已完成")
-                            .foregroundColor(.green)
-                    } else {
-                        Text("重新识别未命名的地点")
-                            .foregroundColor(.accentColor)
-                    }
-                    Spacer()
-                    if tagger.isTagging && tagger.pendingCount > 0 {
-                        Text("剩 \(tagger.pendingCount) 条")
-                            .font(.caption.monospacedDigit())
-                            .foregroundColor(.secondary)
+                        openSystemSettings(permissionName: "照片")
                     }
                 }
             }
-            .disabled(tagger.isTagging)
-
-            Button(role: .destructive) {
-                activeDialog = .clearConfirm
-            } label: {
-                SettingsRowLabel(title: "删除所有数据", symbol: "trash.fill", color: .red, titleColor: .red)
-            }
-        } header: {
-            Text("数据")
-        } footer: {
-            Text("导入 Rond 数据支持 LifeEasy.sqlite 备份或导出的 CSV 文件。开启“自动获取新增照片”后，每次打开或切回 App 时会自动增量导入（仅检查新照片元数据，冷却 5 分钟，几乎不耗电）。识别区域进度按 10km 网格合并计数。")
         }
+        .navigationTitle("系统权限")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
-    // MARK: - 9. About
+    // MARK: - 7. 关于（1 行）
 
     private var aboutSection: some View {
         Section {
-            NavigationLink {
-                LocalPrivacyPolicyView()
-            } label: {
-                SettingsRowLabel(title: "隐私政策", symbol: "hand.raised.fill", color: .blue)
-            }
-
             LabeledContent {
                 Text(appVersionText).foregroundColor(.secondary)
             } label: {
