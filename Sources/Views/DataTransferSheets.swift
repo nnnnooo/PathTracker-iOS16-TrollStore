@@ -692,3 +692,239 @@ struct GPXImportPreviewSheet: View {
         }
     }
 }
+
+// MARK: - 按类别与时间范围选择性删除数据
+
+struct SelectiveDeleteSheet: View {
+    @EnvironmentObject private var store: DataStore
+    @Environment(\.dismiss) private var dismiss
+
+    let onConfirmDelete: (DataStore.BackupScope, ClosedRange<Date>?) -> Void
+
+    @State private var includeTracks = false
+    @State private var includeStays = false
+    @State private var includeTrips = false
+    @State private var includeChinaRegions = false
+    @State private var includePlacesAndPrivacy = false
+    @State private var includePassportAndExtras = false
+
+    @State private var preset: TransferDatePreset = .all
+    @State private var customStart: Date = Date()
+    @State private var customEnd: Date = Date()
+    @State private var initializedBounds = false
+    @State private var showConfirm = false
+
+    private var dataEarliestDate: Date {
+        let dates = [
+            store.chunks.map(\.startDate).min(),
+            store.stays.map(\.arrival).min(),
+            store.trips.map(\.startDate).min()
+        ].compactMap { $0 }
+        return dates.min() ?? Calendar.current.date(byAdding: .month, value: -1, to: Date()) ?? Date()
+    }
+
+    private var dataLatestDate: Date {
+        let dates = [
+            store.chunks.map(\.endDate).max(),
+            store.stays.map { $0.departure ?? $0.arrival }.max(),
+            store.trips.map { $0.endDate ?? $0.startDate }.max()
+        ].compactMap { $0 }
+        return min(Date(), dates.max() ?? Date())
+    }
+
+    private var selectedScope: DataStore.BackupScope {
+        var scope: DataStore.BackupScope = []
+        if includeTracks { scope.insert(.tracks) }
+        if includeStays { scope.insert(.stays) }
+        if includeTrips { scope.insert(.trips) }
+        if includeChinaRegions { scope.insert(.chinaRegions) }
+        if includePlacesAndPrivacy { scope.insert(.placesAndPrivacy) }
+        if includePassportAndExtras { scope.insert(.passportAndExtras) }
+        return scope
+    }
+
+    private var activeDateRange: ClosedRange<Date>? {
+        preset.resolvedRange(customStart: customStart, customEnd: customEnd)
+    }
+
+    private var matchedTracksCount: Int {
+        guard includeTracks else { return 0 }
+        guard let range = activeDateRange else { return store.chunks.count }
+        return store.chunks.filter { $0.endDate >= range.lowerBound && $0.startDate <= range.upperBound }.count
+    }
+
+    private var matchedStaysCount: Int {
+        guard includeStays else { return 0 }
+        guard let range = activeDateRange else { return store.stays.count }
+        return store.stays.filter { ($0.departure ?? $0.arrival) >= range.lowerBound && $0.arrival <= range.upperBound }.count
+    }
+
+    private var matchedTripsCount: Int {
+        guard includeTrips else { return 0 }
+        guard let range = activeDateRange else { return store.trips.count }
+        return store.trips.filter { ($0.endDate ?? $0.startDate) >= range.lowerBound && $0.startDate <= range.upperBound }.count
+    }
+
+    private var isDeletingEverything: Bool {
+        selectedScope == .all && activeDateRange == nil
+    }
+
+    private var chinaRegionSummary: String {
+        let s = ChinaRegionsStore.shared
+        return "\(s.litProvinceCount)省 / \(s.litCityCount)市 / \(s.litDistrictCount)县"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Toggle(isOn: $includeTracks) {
+                        HStack {
+                            Label("轨迹片段", systemImage: "point.topleft.down.curvedto.point.filled.bottomright.up")
+                            Spacer()
+                            Text("\(matchedTracksCount) 段")
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: $includeStays) {
+                        HStack {
+                            Label("停留点位", systemImage: "mappin.and.ellipse")
+                            Spacer()
+                            Text("\(matchedStaysCount) 个")
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: $includeTrips) {
+                        HStack {
+                            Label("旅程与记录", systemImage: "suitcase.rolling.fill")
+                            Spacer()
+                            Text("\(matchedTripsCount) 段")
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: $includeChinaRegions) {
+                        HStack {
+                            Label("中国省市县点亮", systemImage: "map.fill")
+                            Spacer()
+                            Text(chinaRegionSummary)
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: $includePlacesAndPrivacy) {
+                        HStack {
+                            Label("地点规则与隐私区域", systemImage: "circle.dashed")
+                            Spacer()
+                            Text("\(store.placeRules.count + store.privacyZones.count) 条")
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: $includePassportAndExtras) {
+                        Label("护照、签证、此生必去与偏好", systemImage: "book.closed.fill")
+                    }
+
+                    HStack(spacing: 12) {
+                        Button("全选（清空全部）") {
+                            Haptics.selection()
+                            includeTracks = true
+                            includeStays = true
+                            includeTrips = true
+                            includeChinaRegions = true
+                            includePlacesAndPrivacy = true
+                            includePassportAndExtras = true
+                            preset = .all
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.red)
+                        .controlSize(.small)
+
+                        Button("仅清空足迹") {
+                            Haptics.selection()
+                            includeTracks = true
+                            includeStays = true
+                            includeTrips = true
+                            includeChinaRegions = false
+                            includePlacesAndPrivacy = false
+                            includePassportAndExtras = false
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.vertical, 2)
+                } header: {
+                    Text("选择要删除的数据类别")
+                } footer: {
+                    Text("删除前系统会自动创建一份本地安全快照，可在「备份与恢复 → 本地自动快照」中找回。")
+                }
+
+                if selectedScope.hasTimeFilteredData {
+                    Section {
+                        TransferDateRangeRows(
+                            preset: $preset,
+                            customStart: $customStart,
+                            customEnd: $customEnd,
+                            defaultStart: dataEarliestDate,
+                            defaultEnd: dataLatestDate,
+                            capToToday: true
+                        )
+                    } header: {
+                        Text("时间范围（作用于轨迹、停留、旅程）")
+                    }
+                }
+            }
+            .onAppear {
+                if !initializedBounds {
+                    initializedBounds = true
+                    customStart = dataEarliestDate
+                    customEnd = dataLatestDate
+                }
+            }
+            .navigationTitle("删除数据")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isDeletingEverything ? "清空全部" : "删除所选", role: .destructive) {
+                        Haptics.warning()
+                        showConfirm = true
+                    }
+                    .foregroundColor(.red)
+                    .fontWeight(.semibold)
+                    .disabled(selectedScope.isEmpty)
+                }
+            }
+            .confirmationDialog(
+                isDeletingEverything ? "确定清空全部本机数据？" : "确定删除所选数据？",
+                isPresented: $showConfirm,
+                titleVisibility: .visible
+            ) {
+                Button(isDeletingEverything ? "清空全部数据" : "确认删除", role: .destructive) {
+                    let scope = selectedScope
+                    let range = activeDateRange
+                    dismiss()
+                    PresentationScheduler.afterDismiss {
+                        onConfirmDelete(scope, range)
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                if isDeletingEverything {
+                    Text("将清空本机全部轨迹、地点、旅程、省市县与护照偏好。")
+                } else {
+                    Text("仅删除勾选的类别\(activeDateRange != nil ? "在所选时间段内" : "")的数据，其他数据保持不变。")
+                }
+            }
+        }
+    }
+}

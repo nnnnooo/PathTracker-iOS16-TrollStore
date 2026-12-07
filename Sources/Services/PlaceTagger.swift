@@ -247,15 +247,18 @@ final class PlaceTagger: ObservableObject {
     }
 
     /// 返回按时间从近到远排序的候选列表，供设置页预览条数与批量重刷共用
-    func amapRefreshCandidates(includePhotoStays: Bool, onlyMissingPlaceName: Bool) -> [Stay] {
+    func amapRefreshCandidates(includePhotoStays: Bool, onlyMissingPlaceName: Bool, onlySystemFailed: Bool = false) -> [Stay] {
         store.stays
             .filter { stay in
                 guard Self.isMainlandChinaCandidate(stay) else { return false }
                 if !includePhotoStays && stay.isFromPhotos { return false }
-                if onlyMissingPlaceName,
-                   let p = stay.placeName?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !p.isEmpty {
+                let hasPlaceName = !(stay.placeName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                if onlyMissingPlaceName && hasPlaceName {
                     return false
+                }
+                if onlySystemFailed {
+                    let isFailedOrUnnamed = (stay.tagState == .failed || stay.tagState == .pending || !hasPlaceName)
+                    if !isFailedOrUnnamed { return false }
                 }
                 return true
             }
@@ -274,7 +277,8 @@ final class PlaceTagger: ObservableObject {
     @discardableResult
     func batchRefreshChinaStaysWithAmap(
         includePhotoStays: Bool,
-        onlyMissingPlaceName: Bool
+        onlyMissingPlaceName: Bool,
+        onlySystemFailed: Bool = false
     ) async -> AmapBatchRefreshResult {
         guard AmapPOIService.isConfigured else {
             return AmapBatchRefreshResult(
@@ -291,7 +295,8 @@ final class PlaceTagger: ObservableObject {
 
         let targets = amapRefreshCandidates(
             includePhotoStays: includePhotoStays,
-            onlyMissingPlaceName: onlyMissingPlaceName
+            onlyMissingPlaceName: onlyMissingPlaceName,
+            onlySystemFailed: onlySystemFailed
         )
         let total = targets.count
         guard total > 0 else {

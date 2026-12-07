@@ -946,7 +946,8 @@ private struct BatchGeotagMapPickerSheet: View {
     @State private var geocoder = CLGeocoder()
     @State private var geocodeSeq: Int = 0
 
-    @State private var writeToEXIF = true
+    @State private var writeToEXIF = false
+    @State private var showEXIFWarning = false
     @State private var autoImportToWaytrace = true
 
     @State private var isWriting = false
@@ -1167,16 +1168,35 @@ private struct BatchGeotagMapPickerSheet: View {
 
             Divider()
 
-            Toggle(isOn: $writeToEXIF) {
+            Toggle(isOn: Binding(
+                get: { writeToEXIF },
+                set: { wantOn in
+                    Haptics.selection()
+                    if wantOn {
+                        showEXIFWarning = true
+                    } else {
+                        writeToEXIF = false
+                    }
+                }
+            )) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("直接写入照片 EXIF（推荐）")
+                    Text("直接写入照片 EXIF")
                         .font(.subheadline.weight(.medium))
-                    Text("导出到电脑或第三方软件也永久保留定位；实况照片自动降级仅写相册位置，撤销 EXIF 写入会复原至原片")
+                    Text("默认关闭以保留 HEIC 原片零重编码；开启后 HEIC 编辑版本将转为 JPEG 保存（原片保留可撤销）")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
             }
-            .onChange(of: writeToEXIF) { _ in Haptics.selection() }
+            .alert("开启「直接写入照片 EXIF」？", isPresented: $showEXIFWarning) {
+                Button("保持关闭", role: .cancel) {
+                    writeToEXIF = false
+                }
+                Button("确认开启") {
+                    writeToEXIF = true
+                }
+            } message: {
+                Text("受 iOS 16 系统限制，直接写入文件 EXIF 时，HEIC 原图的编辑后版本会转为高质量 JPEG（可能增加体积；原片 HEIC 仍保留在相册底层，撤销或系统相册复原可找回）。实况照片会自动降级仅写相册位置。")
+            }
 
             Toggle(isOn: $autoImportToWaytrace) {
                 Text("写入后同步导入漫迹足迹")

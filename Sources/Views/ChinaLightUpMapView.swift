@@ -371,7 +371,7 @@ struct ChinaLightUpSection: View {
                         .padding(.trailing, 12)
                     }
                 }
-                .padding(.top, embeddedInUnifiedMap ? (isLandscapeFullScreen ? 46 : 56) : (isLandscapeFullScreen ? 8 : 12))
+                .padding(.top, embeddedInUnifiedMap ? (isLandscapeFullScreen ? 6 : 56) : (isLandscapeFullScreen ? 8 : 12))
 
                 if let toastText {
                     Text(toastText)

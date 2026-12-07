@@ -138,7 +138,7 @@ private struct GPSSignalPopoverContent: View {
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
                 }
-                .frame(width: 44)
+                .frame(minWidth: 54)
 
                 Divider()
                     .frame(height: 54)
