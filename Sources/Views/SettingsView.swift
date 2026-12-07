@@ -1966,6 +1966,8 @@ private struct BackupRestoreModeSheet: View {
 
     @State private var didChoose = false
     @State private var summary: DataStore.BackupSummary?
+    @State private var isLoadingSummary = true
+    @State private var summaryLoadFailed = false
     @State private var showScopeFilter = false
     @State private var includeTracks = true
     @State private var includeStays = true
@@ -2012,7 +2014,21 @@ private struct BackupRestoreModeSheet: View {
                             .foregroundColor(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        if let summary {
+                        if isLoadingSummary {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("正在读取备份摘要…")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        } else if summaryLoadFailed {
+                            Label("备份文件无效或已损坏，无法读取内容，请选择有效备份文件。", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundColor(.red)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else if let summary {
                             Text("备份包含 \(summary.chunkCount) 段轨迹、\(summary.stayCount) 个地点、\(summary.tripCount) 段旅程（\(TransferDatePreset.formatSpan(summary.earliestDate, summary.latestDate))）")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
@@ -2052,10 +2068,10 @@ private struct BackupRestoreModeSheet: View {
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 13)
-                            .background(selectedScope.isEmpty ? Color.gray : Color.accentColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .background((selectedScope.isEmpty || isLoadingSummary || summaryLoadFailed) ? Color.gray : Color.accentColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         }
                         .buttonStyle(.plain)
-                        .disabled(selectedScope.isEmpty)
+                        .disabled(selectedScope.isEmpty || isLoadingSummary || summaryLoadFailed)
 
                         Button {
                             didChoose = true
@@ -2087,7 +2103,8 @@ private struct BackupRestoreModeSheet: View {
                             )
                         }
                         .buttonStyle(.plain)
-                        .disabled(selectedScope.isEmpty)
+                        .disabled(selectedScope.isEmpty || isLoadingSummary || summaryLoadFailed)
+                        .opacity((selectedScope.isEmpty || isLoadingSummary || summaryLoadFailed) ? 0.45 : 1.0)
                     }
 
                     VStack(spacing: 0) {
@@ -2154,11 +2171,15 @@ private struct BackupRestoreModeSheet: View {
                 }
             }
             .task {
+                isLoadingSummary = true
+                summaryLoadFailed = false
                 let url = fileURL
                 let loaded = await Task.detached(priority: .userInitiated) {
                     DataStore.inspectBackupSummary(at: url)
                 }.value
                 summary = loaded
+                isLoadingSummary = false
+                summaryLoadFailed = (loaded == nil)
                 if let lo = loaded?.earliestDate { customStart = lo }
                 if let hi = loaded?.latestDate { customEnd = hi }
             }
