@@ -167,6 +167,7 @@ private struct MapPlaceEntity: Identifiable {
     let totalDuration: TimeInterval
     let latestStay: Stay
     let stayIDs: Set<UUID>
+    let searchKeywords: String
     let rule: PlaceRule?
 
     var isMarked: Bool {
@@ -617,6 +618,7 @@ private struct RondPlacesMapContent: View {
             var isLandmark: Bool
             var latestStay: Stay
             var stayIDs: Set<UUID>
+            var keywords: Set<String>
             var rule: PlaceRule?
             var centerLat: Double
             var centerLon: Double
@@ -674,6 +676,9 @@ private struct RondPlacesMapContent: View {
                 buckets[idx].lonSum += stay.longitude
                 buckets[idx].totalDuration += stay.duration
                 buckets[idx].stayIDs.insert(stay.id)
+                for kw in [stay.displayName, stay.placeName, stay.customName, stay.street, stay.district, stay.city] {
+                    if let kw, !kw.isEmpty { buckets[idx].keywords.insert(kw) }
+                }
                 if buckets[idx].categoryRaw == nil, let cat = stay.categoryRaw {
                     buckets[idx].categoryRaw = cat
                 }
@@ -681,6 +686,10 @@ private struct RondPlacesMapContent: View {
             } else {
                 let lat = matchedRule?.latitude ?? stay.latitude
                 let lon = matchedRule?.longitude ?? stay.longitude
+                var kwSet: Set<String> = []
+                for kw in [matchedRule?.name, name, stay.placeName, stay.customName, stay.street, stay.district, stay.city] {
+                    if let kw, !kw.isEmpty { kwSet.insert(kw) }
+                }
                 let b = Bucket(
                     id: matchedRule?.id.uuidString ?? "p-\(stay.id.uuidString)",
                     name: matchedRule?.name ?? name,
@@ -692,6 +701,7 @@ private struct RondPlacesMapContent: View {
                     isLandmark: stay.isLandmark,
                     latestStay: stay,
                     stayIDs: [stay.id],
+                    keywords: kwSet,
                     rule: matchedRule,
                     centerLat: lat,
                     centerLon: lon
@@ -717,6 +727,7 @@ private struct RondPlacesMapContent: View {
                 totalDuration: b.totalDuration,
                 latestStay: b.latestStay,
                 stayIDs: b.stayIDs,
+                searchKeywords: b.keywords.joined(separator: " "),
                 rule: b.rule
             )
         }
@@ -1355,18 +1366,23 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             pointerHeight: CGFloat,
             tint: UIColor
         ) {
+            let radius = circleRect.width / 2
+            let center = CGPoint(x: circleRect.midX, y: circleRect.midY)
+            let delta = asin(min(0.65, 5.2 / max(1, radius)))
+            let startAngle = CGFloat.pi / 2 + delta
+            let endAngle = CGFloat.pi / 2 - delta
             let tipPoint = CGPoint(x: circleRect.midX, y: circleRect.maxY + pointerHeight)
-            let leftAttach = CGPoint(x: circleRect.midX - 5.2, y: circleRect.maxY - 2.2)
-            let rightAttach = CGPoint(x: circleRect.midX + 5.2, y: circleRect.maxY - 2.2)
 
-            // 白色外轮廓 + 底部小指针气泡
-            let outerPath = UIBezierPath(ovalIn: circleRect)
-            let pointerPath = UIBezierPath()
-            pointerPath.move(to: leftAttach)
-            pointerPath.addLine(to: tipPoint)
-            pointerPath.addLine(to: rightAttach)
-            pointerPath.close()
-            outerPath.append(pointerPath)
+            // 单一连续闭合矢量路径（圆弧 + 底部指针），无重叠加减环绕穿帮
+            let outerPath = UIBezierPath(
+                arcCenter: center,
+                radius: radius,
+                startAngle: startAngle,
+                endAngle: endAngle,
+                clockwise: true
+            )
+            outerPath.addLine(to: tipPoint)
+            outerPath.close()
 
             cg.saveGState()
             cg.setShadow(offset: CGSize(width: 0, height: 2), blur: 4.5, color: UIColor.black.withAlphaComponent(0.28).cgColor)
@@ -1545,7 +1561,9 @@ private struct MapPlacesSearchSheet: View {
         guard !q.isEmpty else { return base }
         return base.filter {
             $0.name.localizedCaseInsensitiveContains(q)
+                || $0.searchKeywords.localizedCaseInsensitiveContains(q)
                 || ($0.latestStay.city?.localizedCaseInsensitiveContains(q) ?? false)
+                || ($0.latestStay.street?.localizedCaseInsensitiveContains(q) ?? false)
         }
     }
 
@@ -1632,10 +1650,17 @@ struct PlaceVisitsListView: View {
 
     private var liveVisits: [Stay] {
         let centerLoc = CLLocation(latitude: centerCoordinate.latitude, longitude: centerCoordinate.longitude)
+        let activeRule = store.placeRules.first {
+            $0.isActive && $0.name == placeTitle &&
+            CLLocation(latitude: $0.latitude, longitude: $0.longitude).distance(from: centerLoc) <= max($0.radius, 50)
+        }
         return store.stays.filter { item in
             if seedStayIDs.contains(item.id) { return true }
             let d = item.location.distance(from: centerLoc)
-            return d <= radius || (item.displayName == placeTitle && d <= max(radius * 1.5, 220))
+            if let activeRule {
+                return item.location.distance(from: activeRule.location) <= activeRule.radius
+            }
+            return item.displayName == placeTitle && d <= max(radius, 140)
         }
         .sorted { $0.arrival > $1.arrival }
     }

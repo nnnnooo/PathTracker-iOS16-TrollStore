@@ -11,7 +11,7 @@ struct PlacesManagementView: View {
     @State private var selectedFilter: Filter = .all
     @State private var items: [ManagedPlaceItem] = []
     @State private var isLoading = true
-    @State private var editingStay: Stay?
+    @State private var editingItem: ManagedPlaceItem?
     @State private var reloadTick = 0
 
     enum Filter: String, CaseIterable, Identifiable {
@@ -32,6 +32,8 @@ struct PlacesManagementView: View {
         let visitCount: Int
         let latestDate: Date
         let latestStay: Stay
+        let stayIDs: Set<UUID>
+        let searchKeywords: String
         let rule: PlaceRule?
 
         var category: PlaceCategory { PlaceCategory(rawValue: categoryRaw) }
@@ -64,9 +66,11 @@ struct PlacesManagementView: View {
             }
             if !q.isEmpty {
                 let matchesName = item.name.localizedCaseInsensitiveContains(q)
+                let matchesKeywords = item.searchKeywords.localizedCaseInsensitiveContains(q)
                 let matchesCity = item.latestStay.city?.localizedCaseInsensitiveContains(q) ?? false
                 let matchesStreet = item.latestStay.street?.localizedCaseInsensitiveContains(q) ?? false
-                return matchesName || matchesCity || matchesStreet
+                let matchesDistrict = item.latestStay.district?.localizedCaseInsensitiveContains(q) ?? false
+                return matchesName || matchesKeywords || matchesCity || matchesStreet || matchesDistrict
             }
             return true
         }
@@ -88,12 +92,12 @@ struct PlacesManagementView: View {
         .navigationBarTitleDisplayMode(.large)
         .toolbar(.visible, for: .navigationBar)
         .searchable(text: $searchText, prompt: "搜索地点名称或街道")
-        .sheet(item: $editingStay, onDismiss: {
+        .sheet(item: $editingItem, onDismiss: {
             reloadTick += 1
-        }) { stay in
-            PlaceRuleEditorSheet(stay: stay)
+        }) { item in
+            PlaceRuleEditorSheet(stay: item.latestStay, preMatchedStayIDs: item.stayIDs)
         }
-        .task(id: "\(reloadTick)-\(store.stays.count)-\(store.placeRules.count)") {
+        .task(id: "\(reloadTick)-\(store.placesRevision)") {
             let staysSnap = store.stays
             let rulesSnap = store.placeRules
             let built = await Task.detached(priority: .userInitiated) {
@@ -259,7 +263,7 @@ struct PlacesManagementView: View {
                     ForEach(Array(shown.enumerated()), id: \.element.id) { idx, item in
                         Button {
                             Haptics.selection()
-                            editingStay = item.latestStay
+                            editingItem = item
                         } label: {
                             placeRow(item)
                         }
@@ -364,6 +368,8 @@ struct PlacesManagementView: View {
             var isUserLabeled: Bool
             var visitCount: Int
             var latestStay: Stay
+            var stayIDs: Set<UUID>
+            var keywords: Set<String>
             var rule: PlaceRule?
         }
 
@@ -382,6 +388,12 @@ struct PlacesManagementView: View {
             var displayStay = latest
             if displayStay.customName == nil { displayStay.customName = rule.name }
             if displayStay.categoryRaw == nil { displayStay.categoryRaw = rule.categoryRaw }
+            var kwSet: Set<String> = [rule.name]
+            for s in matching {
+                for kw in [s.displayName, s.placeName, s.customName, s.street, s.district, s.city] {
+                    if let kw, !kw.isEmpty { kwSet.insert(kw) }
+                }
+            }
             buckets.append(Bucket(
                 id: "rule_\(rule.id.uuidString)",
                 name: rule.name,
@@ -392,6 +404,8 @@ struct PlacesManagementView: View {
                 isUserLabeled: true,
                 visitCount: max(matching.count, 1),
                 latestStay: displayStay,
+                stayIDs: Set(matching.map(\.id)),
+                keywords: kwSet,
                 rule: rule
             ))
         }
@@ -411,18 +425,26 @@ struct PlacesManagementView: View {
 
             if let idx = buckets.firstIndex(where: { b in
                 b.rule == nil &&
+                b.name == name &&
                 abs(b.lat - stay.latitude) < 0.002 &&
                 abs(b.lon - stay.longitude) < 0.002 &&
-                (fastMeters(lat1: b.lat, lon1: b.lon, lat2: stay.latitude, lon2: stay.longitude) <= 75 ||
-                 (b.name == name && fastMeters(lat1: b.lat, lon1: b.lon, lat2: stay.latitude, lon2: stay.longitude) <= 200))
+                fastMeters(lat1: b.lat, lon1: b.lon, lat2: stay.latitude, lon2: stay.longitude) <= 140
             }) {
                 buckets[idx].visitCount += 1
+                buckets[idx].stayIDs.insert(stay.id)
+                for kw in [stay.displayName, stay.placeName, stay.customName, stay.street, stay.district, stay.city] {
+                    if let kw, !kw.isEmpty { buckets[idx].keywords.insert(kw) }
+                }
                 if buckets[idx].categoryRaw == nil, let cat = stay.categoryRaw {
                     buckets[idx].categoryRaw = cat
                 }
                 if stay.isLandmark { buckets[idx].isLandmark = true }
                 if stay.isManuallyLabeled { buckets[idx].isUserLabeled = true }
             } else {
+                var kwSet: Set<String> = []
+                for kw in [name, stay.placeName, stay.customName, stay.street, stay.district, stay.city] {
+                    if let kw, !kw.isEmpty { kwSet.insert(kw) }
+                }
                 buckets.append(Bucket(
                     id: "stay_\(stay.id.uuidString)",
                     name: name,
@@ -433,6 +455,8 @@ struct PlacesManagementView: View {
                     isUserLabeled: stay.isManuallyLabeled,
                     visitCount: 1,
                     latestStay: stay,
+                    stayIDs: [stay.id],
+                    keywords: kwSet,
                     rule: nil
                 ))
             }
@@ -450,6 +474,8 @@ struct PlacesManagementView: View {
                     visitCount: b.visitCount,
                     latestDate: b.latestStay.arrival,
                     latestStay: b.latestStay,
+                    stayIDs: b.stayIDs,
+                    searchKeywords: b.keywords.joined(separator: " "),
                     rule: b.rule
                 )
             }
