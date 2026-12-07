@@ -594,8 +594,9 @@ struct AllRoutesMapScreen: View {
             Spacer()
             if isLandscape {
                 HStack(spacing: 6) {
-                    routesActionButtons(size: 30)
+                    routesActionButtons(size: 32)
                 }
+                .frame(height: 34)
             } else {
                 VStack(spacing: 8) {
                     routesActionButtons(size: 36)
@@ -723,11 +724,11 @@ struct AllRoutesMapScreen: View {
                     Haptics.selection()
                     withAnimation(.easeInOut(duration: 0.2)) { landscapeControlsCollapsed = false }
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(totalDistanceText)
-                            .font(.subheadline.weight(.bold).monospacedDigit())
-                        Text("\(daysCount)天")
-                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .font(.system(size: 14, weight: .bold).monospacedDigit())
+                        Text("\(daysCount) 天")
+                            .font(.system(size: 14, weight: .bold).monospacedDigit())
                             .foregroundColor(ctrlSecondary)
                         Image(systemName: "chevron.up")
                             .font(.caption2.weight(.bold))
@@ -835,13 +836,13 @@ struct AllRoutesMapScreen: View {
 
                     Divider().frame(height: 18).overlay(ctrlStroke)
 
-                    HStack(spacing: 8) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(totalDistanceText)
-                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .font(.system(size: 14, weight: .bold).monospacedDigit())
                             .foregroundColor(ctrlPrimary)
                             .lineLimit(1)
-                        Text("\(daysCount)天")
-                            .font(.caption.weight(.semibold).monospacedDigit())
+                        Text("\(daysCount) 天")
+                            .font(.system(size: 14, weight: .bold).monospacedDigit())
                             .foregroundColor(ctrlSecondary)
                             .lineLimit(1)
                     }
@@ -958,40 +959,42 @@ struct AllRoutesMapScreen: View {
                     spanPicker
 
                     if availableKinds.count > 2 {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(availableKinds) { option in
-                                    let selected = (kind == option)
-                                    Button {
-                                        Haptics.selection()
-                                        withAnimation(.easeInOut(duration: 0.2)) {
-                                            kind = option
-                                        }
-                                    } label: {
-                                        Label(option.title, systemImage: option.symbol)
-                                            .font(.footnote.weight(.semibold))
-                                            .foregroundColor(selected ? .black : ctrlPrimary)
-                                            .lineLimit(1)
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 6)
-                                            .background(
-                                                selected ? AnyShapeStyle(option.tint) : AnyShapeStyle(.ultraThinMaterial),
-                                                in: Capsule()
-                                            )
-                                            .overlay(
-                                                Capsule().stroke(selected ? Color.clear : ctrlStroke, lineWidth: 0.7)
-                                            )
-                                            .contentShape(Capsule())
+                        HStack(spacing: 6) {
+                            ForEach(availableKinds) { option in
+                                let selected = (kind == option)
+                                Button {
+                                    Haptics.selection()
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        kind = option
                                     }
-                                    .buttonStyle(.plain)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: option.symbol)
+                                        Text(option.title)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.8)
+                                    }
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundColor(selected ? .black : ctrlPrimary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        selected ? AnyShapeStyle(option.tint) : AnyShapeStyle(.ultraThinMaterial),
+                                        in: Capsule()
+                                    )
+                                    .overlay(
+                                        Capsule().stroke(selected ? Color.clear : ctrlStroke, lineWidth: 0.7)
+                                    )
                                     .contentShape(Capsule())
                                 }
+                                .buttonStyle(.plain)
                             }
-                            .padding(.horizontal, 16)
                         }
+                        .padding(.horizontal, 16)
                     }
                 }
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                .transition(.opacity)
             }
 
             HStack(spacing: 12) {
