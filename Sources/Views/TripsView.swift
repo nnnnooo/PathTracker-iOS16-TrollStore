@@ -957,7 +957,10 @@ private struct OriginalTripCardView: View {
         options.scale = UIScreen.main.scale
         options.mapType = .mutedStandard
         options.pointOfInterestFilter = .excludingAll
-        options.traitCollection = UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
+        options.traitCollection = UITraitCollection(traitsFrom: [
+            UITraitCollection.current,
+            UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
+        ])
         let snapshotter = MKMapSnapshotter(options: options)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
@@ -1498,7 +1501,10 @@ private struct TripSnapshotMapView: View {
         options.scale = UIScreen.main.scale
         options.mapType = .mutedStandard
         options.pointOfInterestFilter = .excludingAll
-        options.traitCollection = UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
+        options.traitCollection = UITraitCollection(traitsFrom: [
+            UITraitCollection.current,
+            UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
+        ])
         options.region = MKCoordinateRegion(
             center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
             span: MKCoordinateSpan(
@@ -1764,7 +1770,7 @@ struct TripDetailView: View {
                             .allowsHitTesting(false)
                         } else if !tripChunks.isEmpty || !tripStays.isEmpty {
                             TripSnapshotMapView(
-                                cacheKey: "detail-\(activeTrip.id.uuidString)-\(tripStays.count)-\(tripChunks.count)-\(colorScheme == .dark)",
+                                cacheKey: "detail-v2-\(activeTrip.id.uuidString)-\(tripStays.count)-\(tripChunks.count)-\(colorScheme == .dark)",
                                 coordinates: Array(tripStays.prefix(60).map { $0.coordinate.onMap }),
                                 routePoints: Array(tripChunks.prefix(12).flatMap { $0.points.simplified(tolerance: 45).map { $0.coordinate.onMap } }),
                                 dark: colorScheme == .dark
