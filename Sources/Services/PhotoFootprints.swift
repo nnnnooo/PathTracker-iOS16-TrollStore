@@ -135,29 +135,31 @@ enum PhotoFootprints {
     /// 零网络、不解码像素，仅读取本地原图文件头 EXIF 判断是否自带原始 GPS。
     static func inspectLocalOriginalExifGPS(for asset: PHAsset) -> ExifGPSStatus {
         guard asset.mediaType == .image else { return .unavailable }
-        let options = PHImageRequestOptions()
-        options.isSynchronous = true
-        options.isNetworkAccessAllowed = false
-        options.deliveryMode = .highQualityFormat
-        options.version = .original
+        return autoreleasepool {
+            let options = PHImageRequestOptions()
+            options.isSynchronous = true
+            options.isNetworkAccessAllowed = false
+            options.deliveryMode = .highQualityFormat
+            options.version = .original
 
-        var status: ExifGPSStatus = .unavailable
-        PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
-            guard let data,
-                  let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
-                status = .unavailable
-                return
+            var status: ExifGPSStatus = .unavailable
+            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+                guard let data,
+                      let source = CGImageSourceCreateWithData(data as CFData, nil),
+                      let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+                    status = .unavailable
+                    return
+                }
+                if let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any],
+                   gps[kCGImagePropertyGPSLatitude] != nil,
+                   gps[kCGImagePropertyGPSLongitude] != nil {
+                    status = .hasOriginalGPS
+                } else {
+                    status = .missingOriginalGPS
+                }
             }
-            if let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any],
-               gps[kCGImagePropertyGPSLatitude] != nil,
-               gps[kCGImagePropertyGPSLongitude] != nil {
-                status = .hasOriginalGPS
-            } else {
-                status = .missingOriginalGPS
-            }
+            return status
         }
-        return status
     }
 
     /// 将 PHAsset.location 归一化为 WGS-84 坐标：

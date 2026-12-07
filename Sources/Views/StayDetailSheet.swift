@@ -844,23 +844,27 @@ struct StayDetailSheet: View {
     }
 
     private func applyGCJ02Correction(for current: Stay, to corrected: CLLocationCoordinate2D, retag: Bool) {
+        guard CLLocationCoordinate2DIsValid(corrected),
+              corrected.latitude.isFinite,
+              corrected.longitude.isFinite else { return }
         var updated = store.stays.first(where: { $0.id == current.id }) ?? current
         updated.latitude = corrected.latitude
         updated.longitude = corrected.longitude
         let hasCustomName = updated.customName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        if retag {
-            if !hasCustomName {
+        var matchedRule = false
+        if retag && !hasCustomName {
+            if let rule = store.activePlaceRule(containing: updated.location) {
+                store.applyKnownName(to: &updated, preferredRule: rule)
+                matchedRule = true
+            } else {
                 updated.placeName = nil
                 updated.street = nil
                 updated.tagState = .pending
             }
-            if let rule = store.activePlaceRule(containing: updated.location), !hasCustomName {
-                store.applyKnownName(to: &updated, preferredRule: rule)
-            }
         }
         store.upsertStay(updated)
         Haptics.success()
-        if retag && !hasCustomName {
+        if retag && !hasCustomName && !matchedRule {
             let stayID = updated.id
             Task {
                 _ = await tagger.retagWithPOI(stayID: stayID)
