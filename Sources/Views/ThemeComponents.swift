@@ -471,6 +471,8 @@ struct SettingsRowLabel: View {
             SettingsIconBadge(symbol: symbol, color: color)
             Text(title)
                 .foregroundColor(titleColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
     }
 }
