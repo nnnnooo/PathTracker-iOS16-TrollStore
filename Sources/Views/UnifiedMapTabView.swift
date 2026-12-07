@@ -905,6 +905,8 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
+        coordinator.isDismantled = true
+        coordinator.onRegionChanged = nil
         map.removeOverlays(map.overlays)
         map.removeAnnotations(map.annotations)
         map.delegate = nil
@@ -913,6 +915,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
     final class Coordinator: NSObject, MKMapViewDelegate {
         var onSelectEntity: (MapPlaceEntity) -> Void
         var onRegionChanged: ((MKCoordinateRegion) -> Void)?
+        var isDismantled = false
         var lastEntitySig = ""
         var lastTrackSig = ""
         var lastRecenterToken = 0
@@ -1209,10 +1212,14 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
-            if mapView.bounds.width > 10 && mapView.bounds.height > 10 {
+            if !isDismantled, mapView.bounds.width > 10 && mapView.bounds.height > 10 {
                 reclusterVisible(on: mapView)
                 updateVisibleTracks(on: mapView)
-                onRegionChanged?(mapView.region)
+                let region = mapView.region
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.isDismantled else { return }
+                    self.onRegionChanged?(region)
+                }
             }
         }
 
