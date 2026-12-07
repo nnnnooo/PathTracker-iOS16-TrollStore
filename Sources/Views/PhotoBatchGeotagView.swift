@@ -12,11 +12,21 @@ struct PhotoBatchGeotagView: View {
 
     @State private var authStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @State private var allItems: [PhotoBatchGeotagger.UnlocatedPhotoItem] = []
+    /// 独立保存已扫描出的相机型号，避免扫描过程中反复改写 allItems 触发整个照片网格重绘与 AttributeGraph 崩溃
+    @State private var cameraModels: [String: String] = [:]
+    @State private var cachedFilterChips: [FilterChipData] = [FilterChipData(filter: .all, count: 0)]
+    @State private var filteredIDs: [String] = []
+    @State private var displayedDayGroups: [DayGroup] = []
+    @State private var displayLimit: Int = 200
+    @State private var hasScannedModels = false
+
     @State private var isLoadingAssets = false
     @State private var isScanningModels = false
     @State private var scanDone = 0
     @State private var scanTotal = 0
     @State private var scanTask: Task<Void, Never>?
+    @State private var modelScanTask: Task<Void, Never>?
+    @State private var rebuildTask: Task<Void, Never>?
 
     @State private var excludeScreenshots = true
     @State private var selectedFilter: PhotoBatchGeotagger.CameraFilter = .all
@@ -29,85 +39,32 @@ struct PhotoBatchGeotagView: View {
     @State private var isUndoing = false
     @State private var alertMessage: String?
 
-    private struct DayGroup: Identifiable {
+    private static let autoScanThreshold = 300
+    private static let pageStep = 200
+
+    private struct DayGroup: Identifiable, Sendable {
         let id: Date
         let title: String
         let items: [PhotoBatchGeotagger.UnlocatedPhotoItem]
     }
 
-    private struct FilterChipData: Identifiable {
+    private struct FilterChipData: Identifiable, Equatable {
         let filter: PhotoBatchGeotagger.CameraFilter
         let count: Int
         var id: String { filter.id }
     }
 
-    private static let dayHeaderFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "yyyy年M月d日 EEE"
-        return f
-    }()
-
-    private var filterChips: [FilterChipData] {
-        var modelCounts: [String: Int] = [:]
-        var noCameraCount = 0
-        var iCloudCount = 0
-
-        for item in allItems {
-            guard let model = item.cameraModel else { continue }
-            if model == PhotoBatchGeotagger.noCameraSentinel {
-                noCameraCount += 1
-            } else if model == PhotoBatchGeotagger.iCloudSentinel {
-                iCloudCount += 1
-            } else {
-                modelCounts[model, default: 0] += 1
-            }
-        }
-
-        var chips: [FilterChipData] = [FilterChipData(filter: .all, count: allItems.count)]
-        let sortedModels = modelCounts.sorted { lhs, rhs in
-            if lhs.value != rhs.value { return lhs.value > rhs.value }
-            return lhs.key < rhs.key
-        }
-        for (model, count) in sortedModels {
-            chips.append(FilterChipData(filter: .model(model), count: count))
-        }
-        if noCameraCount > 0 {
-            chips.append(FilterChipData(filter: .noCameraInfo, count: noCameraCount))
-        }
-        if iCloudCount > 0 {
-            chips.append(FilterChipData(filter: .iCloudOnly, count: iCloudCount))
-        }
-        return chips
+    private var displayedPhotoCount: Int {
+        min(displayLimit, filteredIDs.count)
     }
 
-    private var filteredItems: [PhotoBatchGeotagger.UnlocatedPhotoItem] {
-        switch selectedFilter {
-        case .all:
-            return allItems
-        case .model(let m):
-            return allItems.filter { $0.cameraModel == m }
-        case .noCameraInfo:
-            return allItems.filter { $0.cameraModel == PhotoBatchGeotagger.noCameraSentinel }
-        case .iCloudOnly:
-            return allItems.filter { $0.cameraModel == PhotoBatchGeotagger.iCloudSentinel }
-        }
-    }
-
-    private var dayGroups: [DayGroup] {
-        let cal = Calendar.current
-        let grouped = Dictionary(grouping: filteredItems) { cal.startOfDay(for: $0.creationDate) }
-        return grouped.keys.sorted(by: >).compactMap { day in
-            guard let items = grouped[day], !items.isEmpty else { return nil }
-            let title = day == cal.startOfDay(for: Date.distantPast)
-                ? "未知日期"
-                : Self.dayHeaderFormatter.string(from: day)
-            return DayGroup(id: day, title: title, items: items)
-        }
+    private var hasMorePages: Bool {
+        filteredIDs.count > displayLimit
     }
 
     private var selectedVisibleIDs: [String] {
-        filteredItems.map(\.id).filter { selectedIDs.contains($0) }
+        guard !selectedIDs.isEmpty else { return [] }
+        return filteredIDs.filter { selectedIDs.contains($0) }
     }
 
     private var initialMapCoordinate: CLLocationCoordinate2D {
@@ -156,11 +113,11 @@ struct PhotoBatchGeotagView: View {
                     Divider()
                     Button {
                         Haptics.selection()
-                        selectedIDs.formUnion(filteredItems.map(\.id))
+                        selectedIDs.formUnion(filteredIDs)
                     } label: {
-                        Label("全选当前筛选（\(filteredItems.count)）", systemImage: "checkmark.circle")
+                        Label("全选当前筛选（\(filteredIDs.count)）", systemImage: "checkmark.circle")
                     }
-                    .disabled(filteredItems.isEmpty)
+                    .disabled(filteredIDs.isEmpty)
 
                     Button {
                         Haptics.selection()
@@ -174,12 +131,21 @@ struct PhotoBatchGeotagView: View {
 
                     Button {
                         Haptics.selection()
-                        reloadAll(allowNetworkForICloud: false)
+                        reloadAll()
                     } label: {
                         Label("重新扫描无定位照片", systemImage: "arrow.clockwise")
                     }
 
-                    let iCloudCount = allItems.filter { $0.cameraModel == PhotoBatchGeotagger.iCloudSentinel }.count
+                    if !allItems.isEmpty {
+                        Button {
+                            Haptics.selection()
+                            startCameraModelScan(allowNetwork: false)
+                        } label: {
+                            Label(isScanningModels ? "重新识别本地机型" : "按 EXIF 识别相机型号", systemImage: "camera.viewfinder")
+                        }
+                    }
+
+                    let iCloudCount = cachedFilterChips.first(where: { $0.filter == .iCloudOnly })?.count ?? 0
                     if iCloudCount > 0 {
                         Button {
                             Haptics.selection()
@@ -197,14 +163,20 @@ struct PhotoBatchGeotagView: View {
             authStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
             undoHistory = PhotoBatchGeotagger.loadUndoHistory()
             if (authStatus == .authorized || authStatus == .limited), allItems.isEmpty && !isLoadingAssets {
-                reloadAll(allowNetworkForICloud: false)
+                reloadAll()
             }
         }
         .onDisappear {
             scanTask?.cancel()
+            modelScanTask?.cancel()
+            rebuildTask?.cancel()
         }
         .onChange(of: excludeScreenshots) { _ in
-            reloadAll(allowNetworkForICloud: false)
+            reloadAll()
+        }
+        .onChange(of: selectedFilter) { _ in
+            displayLimit = Self.pageStep
+            rebuildDisplayedGroupsAsync()
         }
         .sheet(isPresented: $showMapPicker) {
             BatchGeotagMapPickerSheet(
@@ -284,7 +256,7 @@ struct PhotoBatchGeotagView: View {
                     await MainActor.run {
                         authStatus = status
                         if status == .authorized || status == .limited {
-                            reloadAll(allowNetworkForICloud: false)
+                            reloadAll()
                         }
                     }
                 }
@@ -300,7 +272,7 @@ struct PhotoBatchGeotagView: View {
             VStack(spacing: 0) {
                 filterBar
 
-                if filteredItems.isEmpty {
+                if filteredIDs.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "checkmark.seal.fill")
                             .font(.system(size: 40))
@@ -315,8 +287,29 @@ struct PhotoBatchGeotagView: View {
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 18, pinnedViews: []) {
-                            ForEach(dayGroups) { group in
+                            ForEach(displayedDayGroups) { group in
                                 daySection(group)
+                            }
+
+                            if hasMorePages {
+                                Button {
+                                    Haptics.selection()
+                                    displayLimit += Self.pageStep
+                                    rebuildDisplayedGroupsAsync()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Text("加载更多照片")
+                                            .font(.subheadline.weight(.semibold))
+                                        Text("（已显示 \(displayedPhotoCount) / 共 \(filteredIDs.count) 张）")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.top, 4)
                             }
                         }
                         .padding(.horizontal, 12)
@@ -338,7 +331,7 @@ struct PhotoBatchGeotagView: View {
         VStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(filterChips) { chip in
+                    ForEach(cachedFilterChips) { chip in
                         let isSelected = selectedFilter == chip.filter
                         Button {
                             Haptics.selection()
@@ -362,6 +355,24 @@ struct PhotoBatchGeotagView: View {
                         }
                         .buttonStyle(.plain)
                     }
+
+                    if !allItems.isEmpty && !hasScannedModels && !isScanningModels {
+                        Button {
+                            Haptics.selection()
+                            startCameraModelScan(allowNetwork: false)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "camera.viewfinder")
+                                Text("按相机型号筛选")
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.accentColor)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, 14)
             }
@@ -374,6 +385,14 @@ struct PhotoBatchGeotagView: View {
                         .font(.caption2.monospacedDigit())
                         .foregroundColor(.secondary)
                         .fixedSize()
+                    Button("停止") {
+                        Haptics.selection()
+                        modelScanTask?.cancel()
+                        isScanningModels = false
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.orange)
+                    .fixedSize()
                 }
                 .padding(.horizontal, 14)
             }
@@ -457,12 +476,108 @@ struct PhotoBatchGeotagView: View {
         .padding(.bottom, 10)
     }
 
-    // MARK: - Actions
+    // MARK: - Actions & Off-Main-Thread Grouping
 
-    private func reloadAll(allowNetworkForICloud: Bool) {
+    private static func buildFilterChips(totalCount: Int, models: [String: String]) -> [FilterChipData] {
+        var modelCounts: [String: Int] = [:]
+        var noCameraCount = 0
+        var iCloudCount = 0
+
+        for model in models.values {
+            if model == PhotoBatchGeotagger.noCameraSentinel {
+                noCameraCount += 1
+            } else if model == PhotoBatchGeotagger.iCloudSentinel {
+                iCloudCount += 1
+            } else {
+                modelCounts[model, default: 0] += 1
+            }
+        }
+
+        var chips: [FilterChipData] = [FilterChipData(filter: .all, count: totalCount)]
+        let sortedModels = modelCounts.sorted { lhs, rhs in
+            if lhs.value != rhs.value { return lhs.value > rhs.value }
+            return lhs.key < rhs.key
+        }
+        for (model, count) in sortedModels {
+            chips.append(FilterChipData(filter: .model(model), count: count))
+        }
+        if noCameraCount > 0 {
+            chips.append(FilterChipData(filter: .noCameraInfo, count: noCameraCount))
+        }
+        if iCloudCount > 0 {
+            chips.append(FilterChipData(filter: .iCloudOnly, count: iCloudCount))
+        }
+        return chips
+    }
+
+    private func rebuildDisplayedGroupsAsync() {
+        rebuildTask?.cancel()
+        let itemsSnapshot = allItems
+        let modelsSnapshot = cameraModels
+        let filterSnapshot = selectedFilter
+        let limitSnapshot = displayLimit
+
+        rebuildTask = Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> ([String], [DayGroup]) in
+                let filtered: [PhotoBatchGeotagger.UnlocatedPhotoItem]
+                switch filterSnapshot {
+                case .all:
+                    filtered = itemsSnapshot
+                case .model(let m):
+                    filtered = itemsSnapshot.filter { modelsSnapshot[$0.id] == m }
+                case .noCameraInfo:
+                    filtered = itemsSnapshot.filter { modelsSnapshot[$0.id] == PhotoBatchGeotagger.noCameraSentinel }
+                case .iCloudOnly:
+                    filtered = itemsSnapshot.filter { modelsSnapshot[$0.id] == PhotoBatchGeotagger.iCloudSentinel }
+                }
+
+                let ids = filtered.map(\.id)
+                let slice = filtered.prefix(limitSnapshot)
+
+                let cal = Calendar.current
+                let fmt = DateFormatter()
+                fmt.locale = Locale(identifier: "zh_CN")
+                fmt.dateFormat = "yyyy年M月d日 EEE"
+                let distantDay = cal.startOfDay(for: Date.distantPast)
+
+                var order: [Date] = []
+                var buckets: [Date: [PhotoBatchGeotagger.UnlocatedPhotoItem]] = [:]
+                for item in slice {
+                    let day = cal.startOfDay(for: item.creationDate)
+                    if buckets[day] == nil {
+                        order.append(day)
+                        buckets[day] = [item]
+                    } else {
+                        buckets[day]?.append(item)
+                    }
+                }
+
+                let groups = order.compactMap { day -> DayGroup? in
+                    guard let list = buckets[day], !list.isEmpty else { return nil }
+                    let title = (day == distantDay) ? "未知日期" : fmt.string(from: day)
+                    return DayGroup(id: day, title: title, items: list)
+                }
+                return (ids, groups)
+            }.value
+
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                filteredIDs = result.0
+                displayedDayGroups = result.1
+            }
+        }
+    }
+
+    private func reloadAll() {
         scanTask?.cancel()
+        modelScanTask?.cancel()
+        rebuildTask?.cancel()
         isLoadingAssets = true
+        isScanningModels = false
+        hasScannedModels = false
         selectedIDs.removeAll()
+        cameraModels.removeAll(keepingCapacity: false)
+        displayLimit = Self.pageStep
         let exclude = excludeScreenshots
 
         scanTask = Task {
@@ -473,29 +588,41 @@ struct PhotoBatchGeotagView: View {
                 allItems = fetched
                 isLoadingAssets = false
                 selectedFilter = .all
-                isScanningModels = !fetched.isEmpty
-                scanDone = 0
-                scanTotal = fetched.count
+                cachedFilterChips = [FilterChipData(filter: .all, count: fetched.count)]
+                rebuildDisplayedGroupsAsync()
+                // 小规模无定位照片（<= 300 张）自动后台静默识别机型；大相册按需点「按相机型号筛选」避免进页读盘卡顿
+                if !fetched.isEmpty && fetched.count <= Self.autoScanThreshold {
+                    startCameraModelScan(allowNetwork: false)
+                }
             }
+        }
+    }
 
-            guard !fetched.isEmpty else { return }
-            let ids = fetched.map(\.id)
-            await PhotoBatchGeotagger.scanCameraModels(assetIDs: ids, allowNetwork: allowNetworkForICloud) { done, total, partial in
-                Task { @MainActor in
-                    var indexMap: [String: Int] = [:]
-                    indexMap.reserveCapacity(allItems.count)
-                    for i in allItems.indices {
-                        indexMap[allItems[i].id] = i
-                    }
+    private func startCameraModelScan(allowNetwork: Bool) {
+        let ids = allItems.map(\.id)
+        guard !ids.isEmpty else { return }
+        modelScanTask?.cancel()
+        isScanningModels = true
+        hasScannedModels = true
+        scanDone = 0
+        scanTotal = ids.count
+
+        modelScanTask = Task {
+            await PhotoBatchGeotagger.scanCameraModels(assetIDs: ids, allowNetwork: allowNetwork) { done, total, partial in
+                await MainActor.run {
+                    guard !Task.isCancelled else { return }
                     for (id, model) in partial {
-                        if let idx = indexMap[id] {
-                            allItems[idx].cameraModel = model
-                        }
+                        cameraModels[id] = model
                     }
+                    cachedFilterChips = Self.buildFilterChips(totalCount: allItems.count, models: cameraModels)
                     scanDone = done
                     scanTotal = total
                     if done >= total {
                         isScanningModels = false
+                    }
+                    // 仅当用户正在按非「全部」机型筛选时才刷新网格，默认「全部」下零网格重绘
+                    if selectedFilter != .all {
+                        rebuildDisplayedGroupsAsync()
                     }
                 }
             }
@@ -503,27 +630,30 @@ struct PhotoBatchGeotagView: View {
     }
 
     private func rescanICloudModels() {
-        let iCloudIDs = allItems.filter { $0.cameraModel == PhotoBatchGeotagger.iCloudSentinel }.map(\.id)
+        let iCloudIDs = allItems.compactMap { item -> String? in
+            cameraModels[item.id] == PhotoBatchGeotagger.iCloudSentinel ? item.id : nil
+        }
         guard !iCloudIDs.isEmpty else { return }
-        scanTask?.cancel()
+        modelScanTask?.cancel()
         isScanningModels = true
         scanDone = 0
         scanTotal = iCloudIDs.count
 
-        scanTask = Task {
+        modelScanTask = Task {
             await PhotoBatchGeotagger.scanCameraModels(assetIDs: iCloudIDs, allowNetwork: true) { done, total, partial in
-                Task { @MainActor in
-                    var indexMap: [String: Int] = [:]
-                    for i in allItems.indices { indexMap[allItems[i].id] = i }
+                await MainActor.run {
+                    guard !Task.isCancelled else { return }
                     for (id, model) in partial {
-                        if let idx = indexMap[id] {
-                            allItems[idx].cameraModel = model
-                        }
+                        cameraModels[id] = model
                     }
+                    cachedFilterChips = Self.buildFilterChips(totalCount: allItems.count, models: cameraModels)
                     scanDone = done
                     scanTotal = total
                     if done >= total {
                         isScanningModels = false
+                    }
+                    if selectedFilter != .all {
+                        rebuildDisplayedGroupsAsync()
                     }
                 }
             }
@@ -542,7 +672,12 @@ struct PhotoBatchGeotagView: View {
         if let batch = result.batch {
             let writtenSet = Set(batch.assetIdentifiers)
             allItems.removeAll { writtenSet.contains($0.id) }
+            for id in writtenSet {
+                cameraModels.removeValue(forKey: id)
+            }
             selectedIDs.subtract(writtenSet)
+            cachedFilterChips = Self.buildFilterChips(totalCount: allItems.count, models: cameraModels)
+            rebuildDisplayedGroupsAsync()
         }
 
         if autoImportToWaytrace {
@@ -575,12 +710,20 @@ struct PhotoBatchGeotagView: View {
         } else {
             Haptics.success()
             alertMessage = "已成功撤销并复原 \(res.revertedCount) 张照片。"
-            reloadAll(allowNetworkForICloud: false)
+            reloadAll()
         }
     }
 }
 
 // MARK: - Thumbnail Grid Cell
+
+private enum UnlocatedThumbCache {
+    static let shared: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 240
+        return c
+    }()
+}
 
 private struct UnlocatedPhotoGridCell: View {
     let assetID: String
@@ -632,7 +775,14 @@ private struct UnlocatedPhotoGridCell: View {
         }
         .buttonStyle(.plain)
         .task(id: assetID) {
-            thumbnail = await Self.loadThumb(assetID: assetID)
+            if let cached = UnlocatedThumbCache.shared.object(forKey: assetID as NSString) {
+                thumbnail = cached
+                return
+            }
+            if let loaded = await Self.loadThumb(assetID: assetID) {
+                UnlocatedThumbCache.shared.setObject(loaded, forKey: assetID as NSString)
+                thumbnail = loaded
+            }
         }
     }
 
