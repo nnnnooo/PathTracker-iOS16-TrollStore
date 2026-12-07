@@ -25,6 +25,8 @@ enum PhotoLightboxPresenter {
     private static weak var previousKeyWindow: UIWindow?
     private static var isDismissing = false
 
+    static var isDismissingNow: Bool { isDismissing }
+
     static func present(items: [PhotoPreviewItem], startIndex: Int = 0) {
         guard !items.isEmpty else { return }
         guard currentWindow == nil, !isDismissing else { return }
@@ -76,6 +78,9 @@ enum PhotoLightboxPresenter {
                     .first { $0.activationState == .foregroundActive }
                 ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
 
+            // 暂存旧 UIHostingController 并延迟到下一轮 RunLoop 再释放，
+            // 避免 iOS 16 在 UIView.animate / autoreleasePoolPop 同步销毁 ViewGraph 时触发 AGGraphInvalidate 闪退
+            let detachedRoot = window.rootViewController
             window.alpha = 0
             window.isHidden = true
             window.rootViewController = nil
@@ -84,6 +89,12 @@ enum PhotoLightboxPresenter {
                 currentWindow = nil
             }
             isDismissing = false
+
+            if let detachedRoot {
+                DispatchQueue.main.async {
+                    _ = detachedRoot
+                }
+            }
 
             // 优先恢复原 KeyWindow；若其已失效或隐藏，自动兜底查找主场景中的正常层级应用窗口重新激活
             let targetWindow: UIWindow? = {
@@ -245,8 +256,13 @@ private struct ZoomablePhotoPage: View {
             }
         }
         .onDisappear {
-            // [第二轮修复] 页面滑出视野时立即降级回轻量缩略图，释放约 25MB 的全尺寸解码位图，避免连续滑屏 OOM 闪退
-            displayImage = item.thumbnail
+            // 严禁在灯箱关闭同步销毁 UIHostingController 期间直接改写 @State（iOS 16 会触发 AGGraphInvalidate 闪退）；
+            // 仅在翻页离开视野且未在退场时异步降级回缩略图以释放全尺寸位图内存
+            let thumb = item.thumbnail
+            DispatchQueue.main.async {
+                guard !PhotoLightboxPresenter.isDismissingNow else { return }
+                displayImage = thumb
+            }
         }
     }
 

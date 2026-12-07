@@ -373,7 +373,10 @@ struct AlwaysPopoverAnchor<PopoverContent: View>: UIViewRepresentable {
         } else {
             let shouldResize = context.coordinator.lastLayoutTrigger != layoutTrigger
             context.coordinator.lastLayoutTrigger = layoutTrigger
-            PopoverPresenter.shared.updateIfActive(anchor: uiView, width: width, content: content(), resize: shouldResize)
+            let body = content()
+            DispatchQueue.main.async {
+                PopoverPresenter.shared.updateIfActive(anchor: uiView, width: width, content: body, resize: shouldResize)
+            }
         }
     }
 

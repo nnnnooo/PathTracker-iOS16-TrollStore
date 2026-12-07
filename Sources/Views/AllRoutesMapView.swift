@@ -1433,6 +1433,8 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
+        coordinator.isDismantled = true
+        coordinator.onRegionChanged = nil
         map.removeOverlays(map.overlays)
         map.delegate = nil
         coordinator.cleanup()
@@ -1449,6 +1451,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         private var drawnKey: String?
         private var countryCache: [String: [MKOverlay]] = [:]
         var onRegionChanged: ((MKCoordinateRegion) -> Void)?
+        var isDismantled = false
         // 单层 halo + core（共 2 层叠加，相比原先 4x2+1=9 层全球瓦片缓存内存直降 ~80%）
         private static let layers = 1
 
@@ -1501,8 +1504,12 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
 
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
             redraw(mapView)
-            if mapView.bounds.width > 10 && mapView.bounds.height > 10 {
-                onRegionChanged?(mapView.region)
+            if !isDismantled, mapView.bounds.width > 10 && mapView.bounds.height > 10 {
+                let region = mapView.region
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.isDismantled else { return }
+                    self.onRegionChanged?(region)
+                }
             }
         }
 
