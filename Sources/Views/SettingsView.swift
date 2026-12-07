@@ -1973,7 +1973,7 @@ private struct PhotoManualLocationFixPreviewSheet: View {
             List {
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("已筛出 \(filteredCandidates.count) 条（已勾选 \(selectedVisibleCandidates.count) 条）")
+                        Text("共扫出 \(candidates.count) 条 · 当前显示 \(filteredCandidates.count) 条（已选 \(selectedVisibleCandidates.count) 条）")
                             .font(.headline)
                         Text("已自动排除原图 EXIF 自带 GPS 的正常相机/老设备照片。默认仅勾选「原图无GPS」铁证记录，修正前会自动保存本地快照。")
                             .font(.caption)

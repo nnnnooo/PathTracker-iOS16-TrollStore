@@ -227,6 +227,7 @@ enum PhotoFootprints {
             let rawLon: Double
             let fixedLat: Double
             let fixedLon: Double
+            let lacksGPSMeta: Bool
         }
 
         return await Task.detached(priority: .userInitiated) { () -> [ManualLocationFixCandidate] in
@@ -240,6 +241,8 @@ enum PhotoFootprints {
             let assets = PHAsset.fetchAssets(with: options)
             let totalAssets = assets.count
 
+            // 不再把 isLikelyManuallyAssignedLocation 当作硬过滤前提：
+            // iOS 16 手动搜索 POI 添加位置时有时会写入 horizontalAccuracy > 0，改为先按时间+坐标匹配，再用原图 EXIF 无 GPS 做铁证裁决。
             var preShots: [PreShot] = []
             for idx in 0..<totalAssets {
                 if idx % 500 == 0 { progress(idx, totalAssets) }
@@ -249,7 +252,6 @@ enum PhotoFootprints {
                       let date = asset.creationDate,
                       CLLocationCoordinate2DIsValid(loc.coordinate),
                       loc.coordinate.latitude != 0 || loc.coordinate.longitude != 0,
-                      isLikelyManuallyAssignedLocation(loc),
                       ChinaCoordinates.isInMainland(loc.coordinate) else {
                     continue
                 }
@@ -262,7 +264,8 @@ enum PhotoFootprints {
                     rawLat: raw.latitude,
                     rawLon: raw.longitude,
                     fixedLat: fixed.latitude,
-                    fixedLon: fixed.longitude
+                    fixedLon: fixed.longitude,
+                    lacksGPSMeta: isLikelyManuallyAssignedLocation(loc)
                 ))
             }
             progress(totalAssets, totalAssets)
@@ -286,7 +289,8 @@ enum PhotoFootprints {
                     let s = preShots[i]
                     let distToRaw = CLLocation(latitude: s.rawLat, longitude: s.rawLon).distance(from: stayLoc)
                     let distToFixed = CLLocation(latitude: s.fixedLat, longitude: s.fixedLon).distance(from: stayLoc)
-                    if distToRaw <= 150 && distToFixed >= 250 {
+                    // 兼容多张照片取质心/合并后的停留点：只要明显更贴近未纠偏的 rawGCJ 而非 fixedWGS 即可命中
+                    if distToRaw <= 500 && distToFixed >= 200 && (distToFixed - distToRaw) >= 150 {
                         matched.append(s)
                     }
                     i += 1
@@ -316,12 +320,13 @@ enum PhotoFootprints {
                 if hasConfirmedMissingGPS {
                     evidence = .confirmedNoExifGPS
                 } else {
-                    // 仅存 iCloud 无法读原图 EXIF 时，要求 modificationDate 明显晚于拍摄时间（> 1 小时）才纳入待确认列表
-                    let wasEditedLater = matched.contains { s in
-                        guard let m = s.modDate else { return false }
-                        return m.timeIntervalSince(s.date) > 3600
+                    // 仅存 iCloud 无法读原图 EXIF 时，若无 GPS 精度元数据或拍摄后 >10 分钟被修改过，纳入待确认列表（默认不勾选）
+                    let suspicious = matched.contains { s in
+                        if s.lacksGPSMeta { return true }
+                        if let m = s.modDate, m.timeIntervalSince(s.date) > 600 { return true }
+                        return false
                     }
-                    guard wasEditedLater else { continue }
+                    guard suspicious else { continue }
                     evidence = .iCloudUnverified
                 }
 
@@ -332,7 +337,7 @@ enum PhotoFootprints {
                     longitude: sumLon / Double(matched.count)
                 )
                 let offset = stayLoc.distance(from: CLLocation(latitude: corrected.latitude, longitude: corrected.longitude))
-                guard offset >= 200 && offset <= 1_200 else { continue }
+                guard offset >= 150 && offset <= 1_200 else { continue }
 
                 candidates.append(ManualLocationFixCandidate(
                     id: stay.id,

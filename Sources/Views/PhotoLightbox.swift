@@ -252,15 +252,39 @@ private struct ZoomablePhotoPage: View {
 
     private final class OnceResumeBox: @unchecked Sendable {
         private let lock = NSLock()
+        private var continuation: CheckedContinuation<UIImage?, Never>?
         private var resumed = false
         private var cancelled = false
         private var requestID: PHImageRequestID = PHInvalidImageRequestID
 
-        func claim() -> Bool {
-            lock.lock(); defer { lock.unlock() }
-            if resumed { return false }
-            resumed = true
-            return true
+        func install(_ cont: CheckedContinuation<UIImage?, Never>) {
+            let immediateNil: Bool
+            lock.lock()
+            if cancelled && !resumed {
+                resumed = true
+                immediateNil = true
+            } else {
+                continuation = cont
+                immediateNil = false
+            }
+            lock.unlock()
+            if immediateNil {
+                cont.resume(returning: nil)
+            }
+        }
+
+        func finish(with image: UIImage?) {
+            let cont: CheckedContinuation<UIImage?, Never>?
+            lock.lock()
+            if resumed {
+                cont = nil
+            } else {
+                resumed = true
+                cont = continuation
+                continuation = nil
+            }
+            lock.unlock()
+            cont?.resume(returning: image)
         }
 
         func setRequestID(_ id: PHImageRequestID) {
@@ -276,13 +300,22 @@ private struct ZoomablePhotoPage: View {
 
         func cancelRequest() {
             let id: PHImageRequestID
+            let cont: CheckedContinuation<UIImage?, Never>?
             lock.lock()
             cancelled = true
             id = requestID
+            if resumed {
+                cont = nil
+            } else {
+                resumed = true
+                cont = continuation
+                continuation = nil
+            }
             lock.unlock()
             if id != PHInvalidImageRequestID {
                 PHImageManager.default().cancelImageRequest(id)
             }
+            cont?.resume(returning: nil)
         }
     }
 
@@ -292,19 +325,19 @@ private struct ZoomablePhotoPage: View {
         let box = OnceResumeBox()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
+                box.install(cont)
                 let req = PHImageRequestOptions()
                 req.deliveryMode = .highQualityFormat
                 req.resizeMode = .fast
                 req.isNetworkAccessAllowed = true
                 let maxSide = min(2400, max(UIScreen.main.bounds.width, UIScreen.main.bounds.height) * UIScreen.main.scale)
                 let target = CGSize(width: maxSide, height: maxSide)
-                // [第二轮修复] 兼顾取消与报错分支，确保任何情况下 Continuation 必定释放且支持滑动取消底层 PHImageRequest
                 let id = PHImageManager.default().requestImage(for: asset, targetSize: target, contentMode: .aspectFit, options: req) { img, info in
                     let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
                     let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
                     let hasError = info?[PHImageErrorKey] != nil
-                    if (!isDegraded || isCancelled || hasError), box.claim() {
-                        cont.resume(returning: img)
+                    if !isDegraded || isCancelled || hasError {
+                        box.finish(with: isCancelled ? nil : img)
                     }
                 }
                 box.setRequestID(id)
@@ -371,6 +404,8 @@ private struct NativeZoomableImageView: UIViewRepresentable {
         dismissPan.delegate = context.coordinator
         scroll.addGestureRecognizer(dismissPan)
 
+        context.coordinator.customGestures = [doubleTap, singleTap, dismissPan]
+
         return scroll
     }
 
@@ -387,12 +422,12 @@ private struct NativeZoomableImageView: UIViewRepresentable {
 
     static func dismantleUIView(_ scroll: UIScrollView, coordinator: Coordinator) {
         scroll.delegate = nil
-        if let gestures = scroll.gestureRecognizers {
-            for gesture in gestures {
-                gesture.delegate = nil
-                scroll.removeGestureRecognizer(gesture)
-            }
+        // 严禁修改或移除 UIScrollView 内置的 panGestureRecognizer / pinchGestureRecognizer（清空其 delegate 会立刻抛出 NSInvalidArgumentException 闪退）
+        for gesture in coordinator.customGestures {
+            gesture.delegate = nil
+            scroll.removeGestureRecognizer(gesture)
         }
+        coordinator.customGestures.removeAll()
         coordinator.imageView?.image = nil
         coordinator.imageView = nil
         coordinator.scrollView = nil
@@ -402,6 +437,7 @@ private struct NativeZoomableImageView: UIViewRepresentable {
         var parent: NativeZoomableImageView
         weak var scrollView: UIScrollView?
         weak var imageView: UIImageView?
+        var customGestures: [UIGestureRecognizer] = []
 
         init(_ parent: NativeZoomableImageView) {
             self.parent = parent
