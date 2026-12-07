@@ -221,10 +221,10 @@ struct SettingsView: View {
                         }
                     }
                 case .photoFixPreview(let candidates):
-                    PhotoManualLocationFixPreviewSheet(candidates: candidates) { retagUnlabeled in
+                    PhotoManualLocationFixPreviewSheet(candidates: candidates) { selectedCandidates, retagUnlabeled in
                         activeSheet = nil
                         PresentationScheduler.afterDismiss {
-                            commitPhotoManualLocationFix(candidates: candidates, retagUnlabeled: retagUnlabeled)
+                            commitPhotoManualLocationFix(candidates: selectedCandidates, retagUnlabeled: retagUnlabeled)
                         }
                     }
                 }
@@ -1914,58 +1914,130 @@ private struct NativeDocumentPicker: UIViewControllerRepresentable {
 // MARK: - Photo Manual Location GCJ-02 -> WGS-84 Fix Preview Sheet
 
 private struct PhotoManualLocationFixPreviewSheet: View {
+    enum ModTimeFilter: String, CaseIterable, Identifiable {
+        case recent7Days = "最近7天"
+        case recent30Days = "最近30天"
+        case all = "全部"
+        var id: String { rawValue }
+    }
+
     let candidates: [PhotoFootprints.ManualLocationFixCandidate]
-    let onConfirm: (Bool) -> Void
+    let onConfirm: ([PhotoFootprints.ManualLocationFixCandidate], Bool) -> Void
     @Environment(\.dismiss) private var dismiss
+
+    @State private var filter: ModTimeFilter
+    @State private var selectedIDs: Set<UUID>
     @State private var retagUnlabeled = true
 
-    private static let dateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd HH:mm"
-        return f
-    }()
+    init(
+        candidates: [PhotoFootprints.ManualLocationFixCandidate],
+        onConfirm: @escaping ([PhotoFootprints.ManualLocationFixCandidate], Bool) -> Void
+    ) {
+        self.candidates = candidates
+        self.onConfirm = onConfirm
+        let cutoff30 = Date().addingTimeInterval(-30 * 86_400)
+        let hasRecent30 = candidates.contains { ($0.latestModificationDate ?? .distantPast) >= cutoff30 }
+        let initialFilter: ModTimeFilter = hasRecent30 ? .recent30Days : .all
+        _filter = State(initialValue: initialFilter)
+        // 默认仅勾选「原图 EXIF 无 GPS」铁证记录，iCloud 未验证记录默认不勾防误伤
+        let defaultSelected = Set(candidates.filter { item in
+            guard item.evidence == .confirmedNoExifGPS else { return false }
+            if initialFilter == .recent30Days {
+                return (item.latestModificationDate ?? .distantPast) >= cutoff30
+            }
+            return true
+        }.map(\.id))
+        _selectedIDs = State(initialValue: defaultSelected)
+    }
+
+    private var filteredCandidates: [PhotoFootprints.ManualLocationFixCandidate] {
+        let now = Date()
+        switch filter {
+        case .recent7Days:
+            let cutoff = now.addingTimeInterval(-7 * 86_400)
+            return candidates.filter { ($0.latestModificationDate ?? .distantPast) >= cutoff }
+        case .recent30Days:
+            let cutoff = now.addingTimeInterval(-30 * 86_400)
+            return candidates.filter { ($0.latestModificationDate ?? .distantPast) >= cutoff }
+        case .all:
+            return candidates
+        }
+    }
+
+    private var selectedVisibleCandidates: [PhotoFootprints.ManualLocationFixCandidate] {
+        filteredCandidates.filter { selectedIDs.contains($0.id) }
+    }
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("检测到 \(candidates.count) 条偏移的相册停留")
+                        Text("已筛出 \(filteredCandidates.count) 条（已勾选 \(selectedVisibleCandidates.count) 条）")
                             .font(.headline)
-                        Text("这些记录来自系统「照片」手动补定位且仍停留在未纠偏的 GCJ-02 坐标，修正前会自动保存一份本地防丢快照，其余数万条正常相机照片记录完全不动。")
+                        Text("已自动排除原图 EXIF 自带 GPS 的正常相机/老设备照片。默认仅勾选「原图无GPS」铁证记录，修正前会自动保存本地快照。")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
                     .padding(.vertical, 4)
+
+                    Picker("按照片修改时间筛选", selection: $filter) {
+                        ForEach(ModTimeFilter.allCases) { item in
+                            Text(item.rawValue).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    HStack(spacing: 12) {
+                        Button("仅选铁证") {
+                            Haptics.selection()
+                            selectedIDs = Set(filteredCandidates.filter { $0.evidence == .confirmedNoExifGPS }.map(\.id))
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("全选当前") {
+                            Haptics.selection()
+                            selectedIDs = Set(filteredCandidates.map(\.id))
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("清空") {
+                            Haptics.selection()
+                            selectedIDs.removeAll()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
 
                     Toggle("纠偏后重新识别这些地点的名称", isOn: $retagUnlabeled)
                 } footer: {
                     Text("开启后仅重识别本次修正的无自定义名称记录；已手动改名的记录与本地常用地点规则均会保留。")
                 }
 
-                Section("待纠偏清单（按时间倒序）") {
-                    ForEach(candidates) { item in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text(item.stay.displayName)
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
-                                Spacer()
-                                Text("纠偏 \(Int(item.offsetMeters.rounded()))m")
-                                    .font(.caption.monospacedDigit().weight(.medium))
-                                    .foregroundColor(.orange)
-                            }
-                            HStack {
-                                Text(Self.dateFormatter.string(from: item.stay.arrival))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundColor(.secondary)
-                                Spacer()
-                                Text("命中 \(item.matchedPhotoCount) 张手动定位照片")
-                                    .font(.caption2)
-                                    .foregroundColor(Color(.tertiaryLabel))
+                Section("待纠偏清单（按修改时间倒序 · 点击勾选）") {
+                    if filteredCandidates.isEmpty {
+                        Text("该修改时间范围内没有匹配记录，可切换上方筛选查看「最近30天」或「全部」。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(filteredCandidates) { item in
+                            PhotoFixCandidateRow(
+                                item: item,
+                                isSelected: selectedIDs.contains(item.id)
+                            ) {
+                                Haptics.selection()
+                                if selectedIDs.contains(item.id) {
+                                    selectedIDs.remove(item.id)
+                                } else {
+                                    selectedIDs.insert(item.id)
+                                }
                             }
                         }
-                        .padding(.vertical, 2)
                     }
                 }
             }
@@ -1976,11 +2048,126 @@ private struct PhotoManualLocationFixPreviewSheet: View {
                     Button("取消") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("一键纠偏") {
-                        onConfirm(retagUnlabeled)
+                    Button("纠偏(\(selectedVisibleCandidates.count))") {
+                        onConfirm(selectedVisibleCandidates, retagUnlabeled)
                     }
                     .fontWeight(.semibold)
+                    .disabled(selectedVisibleCandidates.isEmpty)
                 }
+            }
+        }
+    }
+}
+
+private struct PhotoFixCandidateRow: View {
+    let item: PhotoFootprints.ManualLocationFixCandidate
+    let isSelected: Bool
+    let onToggle: () -> Void
+    @State private var thumb: UIImage?
+
+    private static let shotFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+
+    private static let modFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
+
+    var body: some View {
+        Button(action: onToggle) {
+            HStack(spacing: 10) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundColor(isSelected ? .accentColor : Color(.tertiaryLabel))
+
+                ZStack {
+                    if let thumb {
+                        Image(uiImage: thumb)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Color(.tertiarySystemFill)
+                        Image(systemName: "photo")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(item.stay.displayName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text("纠偏 \(Int(item.offsetMeters.rounded()))m")
+                            .font(.caption2.monospacedDigit().weight(.medium))
+                            .foregroundColor(.orange)
+                    }
+                    HStack(spacing: 6) {
+                        Text("拍 \(Self.shotFormatter.string(from: item.stay.arrival))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(.secondary)
+                        if let mod = item.latestModificationDate {
+                            Text("改 \(Self.modFormatter.string(from: mod))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(.blue)
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        if item.evidence == .confirmedNoExifGPS {
+                            Text("原图无GPS · 铁证")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.green)
+                        } else {
+                            Text("iCloud未下载 · 疑似")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.orange)
+                        }
+                        Text("· \(item.matchedPhotoCount)张")
+                            .font(.caption2)
+                            .foregroundColor(Color(.tertiaryLabel))
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .task(id: item.sampleAssetIdentifier) {
+            guard let assetID = item.sampleAssetIdentifier else { return }
+            let loaded = await Self.loadThumbnail(assetID: assetID)
+            thumb = loaded
+        }
+    }
+
+    private static func loadThumbnail(assetID: String) async -> UIImage? {
+        await withCheckedContinuation { continuation in
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil)
+            guard let asset = fetched.firstObject else {
+                continuation.resume(returning: nil)
+                return
+            }
+            let opts = PHImageRequestOptions()
+            opts.deliveryMode = .fastFormat
+            opts.resizeMode = .fast
+            opts.isNetworkAccessAllowed = false
+            var resumed = false
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: CGSize(width: 96, height: 96),
+                contentMode: .aspectFill,
+                options: opts
+            ) { image, _ in
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: image)
             }
         }
     }
