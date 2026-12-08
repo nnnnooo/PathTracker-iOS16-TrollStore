@@ -35,6 +35,7 @@ struct PlacesManagementView: View {
         let latestStay: Stay
         let stayIDs: Set<UUID>
         let searchKeywords: String
+        let noteKeywords: String
         let rule: PlaceRule?
 
         var category: PlaceCategory { PlaceCategory(rawValue: categoryRaw) }
@@ -68,10 +69,11 @@ struct PlacesManagementView: View {
             if !q.isEmpty {
                 let matchesName = item.name.localizedCaseInsensitiveContains(q)
                 let matchesKeywords = item.searchKeywords.localizedCaseInsensitiveContains(q)
+                let matchesNotes = item.noteKeywords.localizedCaseInsensitiveContains(q)
                 let matchesCity = item.latestStay.city?.localizedCaseInsensitiveContains(q) ?? false
                 let matchesStreet = item.latestStay.street?.localizedCaseInsensitiveContains(q) ?? false
                 let matchesDistrict = item.latestStay.district?.localizedCaseInsensitiveContains(q) ?? false
-                return matchesName || matchesKeywords || matchesCity || matchesStreet || matchesDistrict
+                return matchesName || matchesKeywords || matchesNotes || matchesCity || matchesStreet || matchesDistrict
             }
             return true
         }
@@ -330,10 +332,10 @@ struct PlacesManagementView: View {
                     }
                 }
 
-                if let alias = matchedAliasHint(for: item, query: searchText) {
-                    Text("原名/关联：\(alias)")
+                if let hint = matchedSearchHint(for: item, query: searchText) {
+                    Text("\(hint.label)：\(hint.value)")
                         .font(.caption)
-                        .foregroundColor(.accentColor)
+                        .foregroundColor(hint.isNote ? .orange : .accentColor)
                         .lineLimit(1)
                 }
 
@@ -373,18 +375,24 @@ struct PlacesManagementView: View {
         .contentShape(Rectangle())
     }
 
-    private func matchedAliasHint(for item: ManagedPlaceItem, query: String) -> String? {
+    private func matchedSearchHint(for item: ManagedPlaceItem, query: String) -> (label: String, value: String, isNote: Bool)? {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, !item.name.localizedCaseInsensitiveContains(q) else { return nil }
         for line in item.searchKeywords.split(separator: "\n") {
             let s = String(line)
             if s != item.name && s.localizedCaseInsensitiveContains(q) {
-                return s
+                return ("原名/关联", s, false)
             }
         }
         for extra in [item.latestStay.city, item.latestStay.district, item.latestStay.street] {
-            if let extra, !extra.isEmpty, extra.localizedCaseInsensitiveContains(q) {
-                return extra
+            if let extra, !extra.isEmpty, extra != item.name, extra.localizedCaseInsensitiveContains(q) {
+                return ("原名/关联", extra, false)
+            }
+        }
+        for line in item.noteKeywords.split(separator: "\n") {
+            let s = String(line)
+            if s.localizedCaseInsensitiveContains(q) {
+                return ("备注", s, true)
             }
         }
         return nil
@@ -415,6 +423,7 @@ struct PlacesManagementView: View {
             var latestStay: Stay
             var stayIDs: Set<UUID>
             var keywords: Set<String>
+            var noteKeywords: Set<String>
             var rule: PlaceRule?
         }
 
@@ -435,9 +444,13 @@ struct PlacesManagementView: View {
             if displayStay.customName == nil { displayStay.customName = rule.name }
             if displayStay.categoryRaw == nil { displayStay.categoryRaw = rule.categoryRaw }
             var kwSet: Set<String> = [rule.name]
+            var noteSet: Set<String> = []
             for s in matching {
-                for kw in [s.displayName, s.placeName, s.customName, s.street, s.district, s.city, s.note] {
+                for kw in [s.displayName, s.placeName, s.customName, s.street, s.district, s.city] {
                     if let kw, !kw.isEmpty { kwSet.insert(kw) }
+                }
+                if let note = s.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                    noteSet.insert(note)
                 }
             }
             buckets.append(Bucket(
@@ -452,6 +465,7 @@ struct PlacesManagementView: View {
                 latestStay: displayStay,
                 stayIDs: Set(matching.map(\.id)),
                 keywords: kwSet,
+                noteKeywords: noteSet,
                 rule: rule
             ))
         }
@@ -479,8 +493,11 @@ struct PlacesManagementView: View {
             }) {
                 buckets[idx].visitCount += 1
                 buckets[idx].stayIDs.insert(stay.id)
-                for kw in [stay.displayName, stay.placeName, stay.customName, stay.street, stay.district, stay.city, stay.note] {
+                for kw in [stay.displayName, stay.placeName, stay.customName, stay.street, stay.district, stay.city] {
                     if let kw, !kw.isEmpty { buckets[idx].keywords.insert(kw) }
+                }
+                if let note = stay.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                    buckets[idx].noteKeywords.insert(note)
                 }
                 if buckets[idx].categoryRaw == nil, let cat = stay.categoryRaw {
                     buckets[idx].categoryRaw = cat
@@ -489,8 +506,12 @@ struct PlacesManagementView: View {
                 if stay.isManuallyLabeled { buckets[idx].isUserLabeled = true }
             } else {
                 var kwSet: Set<String> = []
-                for kw in [name, stay.placeName, stay.customName, stay.street, stay.district, stay.city, stay.note] {
+                for kw in [name, stay.placeName, stay.customName, stay.street, stay.district, stay.city] {
                     if let kw, !kw.isEmpty { kwSet.insert(kw) }
+                }
+                var noteSet: Set<String> = []
+                if let note = stay.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                    noteSet.insert(note)
                 }
                 buckets.append(Bucket(
                     id: "stay_\(stay.id.uuidString)",
@@ -504,6 +525,7 @@ struct PlacesManagementView: View {
                     latestStay: stay,
                     stayIDs: [stay.id],
                     keywords: kwSet,
+                    noteKeywords: noteSet,
                     rule: nil
                 ))
             }
@@ -523,6 +545,7 @@ struct PlacesManagementView: View {
                     latestStay: b.latestStay,
                     stayIDs: b.stayIDs,
                     searchKeywords: b.keywords.joined(separator: "\n"),
+                    noteKeywords: b.noteKeywords.joined(separator: "\n"),
                     rule: b.rule
                 )
             }

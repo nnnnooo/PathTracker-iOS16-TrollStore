@@ -168,6 +168,7 @@ private struct MapPlaceEntity: Identifiable {
     let latestStay: Stay
     let stayIDs: Set<UUID>
     let searchKeywords: String
+    let noteKeywords: String
     let rule: PlaceRule?
 
     var isMarked: Bool {
@@ -386,11 +387,13 @@ private struct RondPlacesMapContent: View {
                     entities: entities,
                     initialFilter: filter,
                     onLocate: { entity in
-                        focusCoordinate = entity.coordinate.onMap
-                        focusToken &+= 1
+                        PresentationScheduler.whenReady {
+                            focusCoordinate = entity.coordinate.onMap
+                            focusToken &+= 1
+                        }
                     },
                     onOpenDetail: { entity in
-                        PresentationScheduler.afterDismiss {
+                        PresentationScheduler.whenReady {
                             activeSheet = .placeRule(entity)
                         }
                     }
@@ -632,6 +635,7 @@ private struct RondPlacesMapContent: View {
             var latestStay: Stay
             var stayIDs: Set<UUID>
             var keywords: Set<String>
+            var noteKeywords: Set<String>
             var rule: PlaceRule?
             var centerLat: Double
             var centerLon: Double
@@ -691,8 +695,11 @@ private struct RondPlacesMapContent: View {
                 buckets[idx].lonSum += stay.longitude
                 buckets[idx].totalDuration += stay.duration
                 buckets[idx].stayIDs.insert(stay.id)
-                for kw in [stay.displayName, stay.placeName, stay.customName, stay.street, stay.district, stay.city, stay.note] {
+                for kw in [stay.displayName, stay.placeName, stay.customName, stay.street, stay.district, stay.city] {
                     if let kw, !kw.isEmpty { buckets[idx].keywords.insert(kw) }
+                }
+                if let note = stay.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                    buckets[idx].noteKeywords.insert(note)
                 }
                 if buckets[idx].categoryRaw == nil, let cat = stay.categoryRaw {
                     buckets[idx].categoryRaw = cat
@@ -702,8 +709,12 @@ private struct RondPlacesMapContent: View {
                 let lat = matchedRule?.latitude ?? stay.latitude
                 let lon = matchedRule?.longitude ?? stay.longitude
                 var kwSet: Set<String> = []
-                for kw in [matchedRule?.name, name, stay.placeName, stay.customName, stay.street, stay.district, stay.city, stay.note] {
+                for kw in [matchedRule?.name, name, stay.placeName, stay.customName, stay.street, stay.district, stay.city] {
                     if let kw, !kw.isEmpty { kwSet.insert(kw) }
+                }
+                var noteSet: Set<String> = []
+                if let note = stay.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                    noteSet.insert(note)
                 }
                 let b = Bucket(
                     id: matchedRule?.id.uuidString ?? "p-\(stay.id.uuidString)",
@@ -717,6 +728,7 @@ private struct RondPlacesMapContent: View {
                     latestStay: stay,
                     stayIDs: [stay.id],
                     keywords: kwSet,
+                    noteKeywords: noteSet,
                     rule: matchedRule,
                     centerLat: lat,
                     centerLon: lon
@@ -743,6 +755,7 @@ private struct RondPlacesMapContent: View {
                 latestStay: b.latestStay,
                 stayIDs: b.stayIDs,
                 searchKeywords: b.keywords.joined(separator: "\n"),
+                noteKeywords: b.noteKeywords.joined(separator: "\n"),
                 rule: b.rule
             )
         }
@@ -1602,6 +1615,7 @@ private struct MapPlacesSearchSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var filter: PlacesFilter
     @State private var query = ""
+    @State private var isClosing = false
 
     init(
         entities: [MapPlaceEntity],
@@ -1628,8 +1642,10 @@ private struct MapPlacesSearchSheet: View {
         return base.filter {
             $0.name.localizedCaseInsensitiveContains(q)
                 || $0.searchKeywords.localizedCaseInsensitiveContains(q)
+                || $0.noteKeywords.localizedCaseInsensitiveContains(q)
                 || ($0.latestStay.city?.localizedCaseInsensitiveContains(q) ?? false)
                 || ($0.latestStay.street?.localizedCaseInsensitiveContains(q) ?? false)
+                || ($0.latestStay.district?.localizedCaseInsensitiveContains(q) ?? false)
         }
     }
 
@@ -1680,10 +1696,10 @@ private struct MapPlacesSearchSheet: View {
                                     Text(entity.name)
                                         .font(.body.weight(.medium))
                                         .lineLimit(1)
-                                    if let alias = matchedAliasHint(for: entity, query: query) {
-                                        Text("原名/关联：\(alias)")
+                                    if let hint = matchedSearchHint(for: entity, query: query) {
+                                        Text("\(hint.label)：\(hint.value)")
                                             .font(.caption)
-                                            .foregroundColor(.accentColor)
+                                            .foregroundColor(hint.isNote ? .orange : .accentColor)
                                             .lineLimit(1)
                                     }
                                     Text("\(entity.displayCategoryTitle) · \(entity.visitCount) 次 · 累计 \(Formatters.duration(entity.totalDuration))")
@@ -1695,9 +1711,13 @@ private struct MapPlacesSearchSheet: View {
                                 Spacer()
 
                                 Button {
+                                    guard !isClosing else { return }
+                                    isClosing = true
                                     Haptics.selection()
-                                    onLocate(entity)
                                     dismiss()
+                                    PresentationScheduler.afterDismiss {
+                                        onLocate(entity)
+                                    }
                                 } label: {
                                     Image(systemName: "scope")
                                         .font(.subheadline.weight(.semibold))
@@ -1709,9 +1729,13 @@ private struct MapPlacesSearchSheet: View {
                             }
                             .contentShape(Rectangle())
                             .onTapGesture {
+                                guard !isClosing else { return }
+                                isClosing = true
                                 Haptics.selection()
                                 dismiss()
-                                onOpenDetail(entity)
+                                PresentationScheduler.afterDismiss {
+                                    onOpenDetail(entity)
+                                }
                             }
                         }
                     }
@@ -1723,24 +1747,34 @@ private struct MapPlacesSearchSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    Button("关闭") {
+                        guard !isClosing else { return }
+                        isClosing = true
+                        dismiss()
+                    }
                 }
             }
         }
     }
 
-    private func matchedAliasHint(for entity: MapPlaceEntity, query: String) -> String? {
+    private func matchedSearchHint(for entity: MapPlaceEntity, query: String) -> (label: String, value: String, isNote: Bool)? {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, !entity.name.localizedCaseInsensitiveContains(q) else { return nil }
         for line in entity.searchKeywords.split(separator: "\n") {
             let s = String(line)
             if s != entity.name && s.localizedCaseInsensitiveContains(q) {
-                return s
+                return ("原名/关联", s, false)
             }
         }
         for extra in [entity.latestStay.city, entity.latestStay.district, entity.latestStay.street] {
-            if let extra, !extra.isEmpty, extra.localizedCaseInsensitiveContains(q) {
-                return extra
+            if let extra, !extra.isEmpty, extra != entity.name, extra.localizedCaseInsensitiveContains(q) {
+                return ("原名/关联", extra, false)
+            }
+        }
+        for line in entity.noteKeywords.split(separator: "\n") {
+            let s = String(line)
+            if s.localizedCaseInsensitiveContains(q) {
+                return ("备注", s, true)
             }
         }
         return nil
