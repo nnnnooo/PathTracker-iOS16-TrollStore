@@ -588,15 +588,26 @@ struct AllRoutesMapScreen: View {
                 }
                 .accessibilityLabel("关闭")
             }
-            Spacer()
-            if isLandscape {
-                HStack(spacing: 6) {
-                    routesActionButtons(size: 32)
+            if isLandscape && embeddedInUnifiedMap {
+                GeometryReader { geo in
+                    HStack(spacing: 6) {
+                        routesActionButtons(size: 32)
+                    }
+                    .frame(height: 34)
+                    .padding(.leading, max(0, geo.size.width / 2 + 98))
                 }
                 .frame(height: 34)
             } else {
-                VStack(spacing: 8) {
-                    routesActionButtons(size: 36)
+                Spacer()
+                if isLandscape {
+                    HStack(spacing: 6) {
+                        routesActionButtons(size: 32)
+                    }
+                    .frame(height: 34)
+                } else {
+                    VStack(spacing: 8) {
+                        routesActionButtons(size: 36)
+                    }
                 }
             }
         }
@@ -609,7 +620,7 @@ struct AllRoutesMapScreen: View {
                     .padding(.top, 8)
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, (isLandscape && embeddedInUnifiedMap) ? 0 : 12)
         .padding(.top, embeddedInUnifiedMap ? (isLandscape ? 6 : 56) : 8)
     }
 

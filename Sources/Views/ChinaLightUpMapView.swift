@@ -319,7 +319,7 @@ struct ChinaLightUpSection: View {
 
             VStack(spacing: 8) {
                 // Top Control Area: Left Stats/Status + Right Action Buttons (Horizontal in Landscape Fullscreen)
-                HStack(alignment: isLandscapeFullScreen ? .center : .top, spacing: 8) {
+                ZStack(alignment: .topLeading) {
                     VStack(alignment: .leading, spacing: 8) {
                         if fullScreen {
                             VStack(alignment: .leading, spacing: 2) {
@@ -355,21 +355,37 @@ struct ChinaLightUpSection: View {
                     }
                     .padding(.leading, 12)
 
-                    Spacer(minLength: 4)
-
                     if isLandscapeFullScreen {
-                        HStack(spacing: 6) {
-                            mapActionButtons(fullScreen: fullScreen, hudAccent: hudAccent, buttonSize: 32, closeLast: true)
+                        if embeddedInUnifiedMap {
+                            GeometryReader { geo in
+                                HStack(spacing: 6) {
+                                    mapActionButtons(fullScreen: fullScreen, hudAccent: hudAccent, buttonSize: 32, closeLast: true)
+                                }
+                                .frame(height: 34)
+                                .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
+                                .padding(.leading, max(0, geo.size.width / 2 + 98))
+                            }
+                            .frame(height: 34)
+                        } else {
+                            HStack {
+                                Spacer(minLength: 4)
+                                HStack(spacing: 6) {
+                                    mapActionButtons(fullScreen: fullScreen, hudAccent: hudAccent, buttonSize: 32, closeLast: true)
+                                }
+                                .frame(height: 34)
+                                .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
+                                .padding(.trailing, 12)
+                            }
                         }
-                        .frame(height: 34)
-                        .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
-                        .padding(.trailing, 12)
                     } else {
-                        VStack(spacing: 8) {
-                            mapActionButtons(fullScreen: fullScreen, hudAccent: hudAccent, buttonSize: 36, closeLast: false)
+                        HStack {
+                            Spacer(minLength: 4)
+                            VStack(spacing: 8) {
+                                mapActionButtons(fullScreen: fullScreen, hudAccent: hudAccent, buttonSize: 36, closeLast: false)
+                            }
+                            .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
+                            .padding(.trailing, 12)
                         }
-                        .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
-                        .padding(.trailing, 12)
                     }
                 }
                 .padding(.top, embeddedInUnifiedMap ? (isLandscapeFullScreen ? 6 : 56) : (isLandscapeFullScreen ? 8 : 12))
