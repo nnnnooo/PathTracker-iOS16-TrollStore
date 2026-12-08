@@ -44,10 +44,15 @@ extension TrackingActivityAttributes.ContentState {
         }
     }
 
-    var arrivalHMText: String {
+    private static let arrivalHMFormatter: DateFormatter = {
         let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "HH:mm"
-        return f.string(from: sinceDate)
+        return f
+    }()
+
+    var arrivalHMText: String {
+        Self.arrivalHMFormatter.string(from: sinceDate)
     }
 }
 #endif

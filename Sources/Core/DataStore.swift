@@ -730,10 +730,9 @@ final class DataStore: ObservableObject {
                 parts.append(scope.shortLabel)
             }
             if let range = dateRange, scope.hasTimeFilteredData {
-                let f = DateFormatter()
-                f.locale = Locale(identifier: "en_US_POSIX")
-                f.dateFormat = "yyyyMMdd"
-                parts.append("\(f.string(from: range.lowerBound))-\(f.string(from: range.upperBound))")
+                let lo = Formatters.string(range.lowerBound, format: "yyyyMMdd", localeID: "en_US_POSIX")
+                let hi = Formatters.string(range.upperBound, format: "yyyyMMdd", localeID: "en_US_POSIX")
+                parts.append("\(lo)-\(hi)")
             }
             return parts.joined(separator: "-") + ".sqlite"
         }()
@@ -909,10 +908,7 @@ final class DataStore: ObservableObject {
         snapshotAuxiliaryStateIntoDB()
         execute("PRAGMA wal_checkpoint(TRUNCATE);")
 
-        let tsFormatter = DateFormatter()
-        tsFormatter.locale = Locale(identifier: "en_US_POSIX")
-        tsFormatter.dateFormat = "yyyyMMdd-HHmmss"
-        let stamp = tsFormatter.string(from: Date())
+        let stamp = Formatters.string(Date(), format: "yyyyMMdd-HHmmss", localeID: "en_US_POSIX")
         var fileName = "auto-\(stamp)-\(reason.rawValue).sqlite"
         var targetURL = dir.appendingPathComponent(fileName)
         if fm.fileExists(atPath: targetURL.path) {
@@ -959,10 +955,7 @@ final class DataStore: ObservableObject {
     /// 每天首次冷启动打开主库后静默备份一份（每日最多 1 份，空库跳过）。
     func performDailyColdStartBackupIfNeeded() {
         guard !chunks.isEmpty || !stays.isEmpty || !trips.isEmpty else { return }
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd"
-        let todayKey = f.string(from: Date())
+        let todayKey = Formatters.string(Date(), format: "yyyy-MM-dd", localeID: "en_US_POSIX")
         let ud = UserDefaults.standard
         guard ud.string(forKey: Self.dailyAutoBackupDefaultsKey) != todayKey else { return }
         if createAutoBackup(reason: .dailyColdStart, skipIfEmpty: true) != nil {
