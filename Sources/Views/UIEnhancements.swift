@@ -78,7 +78,7 @@ struct GPSSignalBadge: View {
         }
         .buttonStyle(.plain)
         .background(
-            AlwaysPopoverAnchor(trigger: popoverTrigger, layoutTrigger: showHelp, width: 286) {
+            AlwaysPopoverAnchor(trigger: popoverTrigger, layoutTrigger: showHelp, width: 296) {
                 GPSSignalPopoverContent(
                     location: location,
                     level: level,
@@ -146,7 +146,7 @@ private struct GPSSignalPopoverContent: View {
                     .frame(height: 54)
 
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Text(statusTitle)
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(.white)
@@ -167,12 +167,15 @@ private struct GPSSignalPopoverContent: View {
                                 }
                             } label: {
                                 HStack(spacing: 3) {
-                                    if probing {
-                                        ProgressView().scaleEffect(0.65)
-                                    } else {
-                                        Image(systemName: "arrow.clockwise")
-                                            .font(.system(size: 11, weight: .semibold))
+                                    ZStack {
+                                        if probing {
+                                            ProgressView().scaleEffect(0.65)
+                                        } else {
+                                            Image(systemName: "arrow.clockwise")
+                                                .font(.system(size: 11, weight: .semibold))
+                                        }
                                     }
+                                    .frame(width: 12, height: 12)
                                     Text(probing ? "检测中" : "测信号")
                                         .font(.system(size: 11, weight: .semibold))
                                         .lineLimit(1)
@@ -245,7 +248,7 @@ private struct GPSSignalPopoverContent: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .frame(width: 286, alignment: .leading)
+        .frame(width: 296, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
     }
 }
