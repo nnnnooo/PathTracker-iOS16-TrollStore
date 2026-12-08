@@ -1236,7 +1236,12 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                         if diffable.showLabel != desired.showLabel {
                             diffable.showLabel = desired.showLabel
                             if let view = mapView.view(for: diffable) {
-                                configureAnnotationView(view, for: diffable)
+                                UIView.performWithoutAnimation {
+                                    CATransaction.begin()
+                                    CATransaction.setDisableActions(true)
+                                    configureAnnotationView(view, for: diffable)
+                                    CATransaction.commit()
+                                }
                             }
                         }
                     } else {
@@ -1269,6 +1274,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 let tipY = topY + diameter + pointerH
                 let img = clusterBadgeImage(count: cluster.count, tint: cluster.dominantTint, label: subtitle, showLabel: cluster.showLabel)
                 view.image = img
+                view.bounds = CGRect(origin: .zero, size: img.size)
                 view.centerOffset = CGPoint(x: 0, y: img.size.height / 2 - tipY)
             } else if let ann = annotation as? PlaceEntityAnnotation {
                 let diameter: CGFloat = 30
@@ -1277,6 +1283,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 let tipY = topY + diameter + pointerH
                 let img = singlePinImage(for: ann.entity, showLabel: ann.showLabel)
                 view.image = img
+                view.bounds = CGRect(origin: .zero, size: img.size)
                 view.centerOffset = CGPoint(x: 0, y: img.size.height / 2 - tipY)
             }
         }

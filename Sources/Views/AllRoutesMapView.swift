@@ -305,17 +305,18 @@ struct AllRoutesMapScreen: View {
     @State private var span: RouteSpan = .all
     @State private var kind: RouteKind = .all
     @State private var portraitFiltersExpanded = false
+    @State private var showInlineRangePicker = false
+    @State private var customStartDate: Date = Calendar.current.startOfDay(for: Date().addingTimeInterval(-7 * 86_400))
+    @State private var customEndDate: Date = Calendar.current.startOfDay(for: Date())
     private enum ActiveSheet: Identifiable {
         case placePicker
         case visitList(RoutePlace)
-        case rangePicker
         case share(ShareImage)
 
         var id: String {
             switch self {
             case .placePicker: return "placePicker"
             case .visitList(let place): return "visitList-\(place.id)"
-            case .rangePicker: return "rangePicker"
             case .share(let img): return "share-\(img.id)"
             }
         }
@@ -521,10 +522,16 @@ struct AllRoutesMapScreen: View {
         }
         .overlay(alignment: .bottom) {
             if isLoaded {
-                if isLandscape {
-                    landscapeBottomControls
-                } else {
-                    bottomControls
+                VStack(spacing: 8) {
+                    if showInlineRangePicker {
+                        inlineRangePickerCard
+                            .transition(.opacity)
+                    }
+                    if isLandscape {
+                        landscapeBottomControls
+                    } else {
+                        bottomControls
+                    }
                 }
             }
         }
@@ -547,16 +554,6 @@ struct AllRoutesMapScreen: View {
                     Haptics.selection()
                     withAnimation(.easeInOut(duration: 0.2)) {
                         span = picked
-                    }
-                }
-            case .rangePicker:
-                RouteRangePickerSheet(
-                    initial: span.interval() ?? DateInterval(start: Date().addingTimeInterval(-7 * 86_400), end: Date()),
-                    earliest: allLines.first?.start
-                ) { interval in
-                    Haptics.selection()
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        span = .custom(interval)
                     }
                 }
             case .share(let shareImg):
@@ -776,7 +773,7 @@ struct AllRoutesMapScreen: View {
                         }
                         Divider()
                         Button {
-                            activeSheet = .rangePicker
+                            openInlineRangePicker()
                         } label: {
                             Label("自选起止时间…", systemImage: "calendar.badge.clock")
                         }
@@ -1100,7 +1097,7 @@ struct AllRoutesMapScreen: View {
 
             Menu {
                 Button {
-                    activeSheet = .rangePicker
+                    openInlineRangePicker()
                 } label: {
                     Label("自选起止时间…", systemImage: "calendar.badge.clock")
                 }
@@ -1202,6 +1199,117 @@ struct AllRoutesMapScreen: View {
         allLines = built.0
         allPlaces = built.1
         isLoaded = true
+    }
+
+    private func openInlineRangePicker() {
+        let cal = Calendar.current
+        let base = span.interval() ?? DateInterval(start: Date().addingTimeInterval(-7 * 86_400), end: Date())
+        let earliestDay = allLines.first.map { cal.startOfDay(for: $0.start) } ?? .distantPast
+        let s = max(earliestDay, cal.startOfDay(for: base.start))
+        let adjustedEnd = max(s, base.end.addingTimeInterval(-1))
+        let e = min(cal.startOfDay(for: Date()), cal.startOfDay(for: adjustedEnd))
+        customStartDate = s
+        customEndDate = max(s, e)
+        Haptics.selection()
+        withAnimation(.easeInOut(duration: 0.18)) {
+            showInlineRangePicker = true
+        }
+    }
+
+    private func applyCustomDateRange(start: Date, end: Date) {
+        let cal = Calendar.current
+        let s = cal.startOfDay(for: start)
+        let eDay = cal.startOfDay(for: max(s, end))
+        let e = cal.date(byAdding: .day, value: 1, to: eDay) ?? eDay.addingTimeInterval(86_400)
+        span = .custom(DateInterval(start: s, end: e))
+    }
+
+    private var inlineRangePickerCard: some View {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let earliestDay = allLines.first.map { cal.startOfDay(for: $0.start) } ?? .distantPast
+        let startBinding = Binding<Date>(
+            get: { customStartDate },
+            set: { newStart in
+                let clamped = min(today, max(earliestDay, cal.startOfDay(for: newStart)))
+                customStartDate = clamped
+                if customEndDate < clamped { customEndDate = clamped }
+                applyCustomDateRange(start: customStartDate, end: customEndDate)
+            }
+        )
+        let endBinding = Binding<Date>(
+            get: { customEndDate },
+            set: { newEnd in
+                let clamped = min(today, max(customStartDate, cal.startOfDay(for: newEnd)))
+                customEndDate = clamped
+                applyCustomDateRange(start: customStartDate, end: customEndDate)
+            }
+        )
+
+        return VStack(spacing: 8) {
+            HStack(spacing: 12) {
+                HStack(spacing: 6) {
+                    Text("开始")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(ctrlSecondary)
+                    DatePicker("开始", selection: startBinding, in: earliestDay...today, displayedComponents: .date)
+                        .labelsHidden()
+                        .datePickerStyle(.compact)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    Haptics.selection()
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showInlineRangePicker = false
+                    }
+                } label: {
+                    Text("完成")
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(RouteKind.all.tint, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            Divider().overlay(ctrlStroke)
+            HStack(spacing: 12) {
+                HStack(spacing: 6) {
+                    Text("结束")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(ctrlSecondary)
+                    DatePicker("结束", selection: endBinding, in: customStartDate...today, displayedComponents: .date)
+                        .labelsHidden()
+                        .datePickerStyle(.compact)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    Haptics.selection()
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        span = .all
+                        showInlineRangePicker = false
+                    }
+                } label: {
+                    Text("全部")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(ctrlPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(ctrlPillBg, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: 310)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(ctrlStroke, lineWidth: 0.8)
+        )
+        .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+        .padding(.horizontal, 16)
     }
 }
 
@@ -1341,59 +1449,6 @@ private struct RouteVisitListSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
-    }
-}
-
-private struct RouteRangePickerSheet: View {
-    let earliest: Date?
-    let onPick: (DateInterval) -> Void
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var startDate: Date
-    @State private var endDate: Date
-
-    init(initial: DateInterval, earliest: Date?, onPick: @escaping (DateInterval) -> Void) {
-        self.earliest = earliest
-        self.onPick = onPick
-        let cal = Calendar.current
-        _startDate = State(initialValue: cal.startOfDay(for: initial.start))
-        let adjustedEnd = max(initial.start, initial.end.addingTimeInterval(-1))
-        _endDate = State(initialValue: cal.startOfDay(for: adjustedEnd))
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    DatePicker("开始日期", selection: $startDate, in: (earliest ?? .distantPast)...Date(), displayedComponents: .date)
-                    DatePicker("结束日期", selection: $endDate, in: startDate...Date(), displayedComponents: .date)
-                } footer: {
-                    Text("将筛选并聚焦在所选起止日期（含当天）内的所有路线。")
-                }
-            }
-            .navigationTitle("自选起止时间")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("应用") {
-                        let cal = Calendar.current
-                        let s = cal.startOfDay(for: startDate)
-                        let eDay = cal.startOfDay(for: max(startDate, endDate))
-                        let e = cal.date(byAdding: .day, value: 1, to: eDay) ?? eDay.addingTimeInterval(86_400)
-                        onPick(DateInterval(start: s, end: e))
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                }
-            }
-            .onChange(of: startDate) { newStart in
-                if endDate < newStart { endDate = newStart }
-            }
-        }
-        .presentationDetents([.medium])
     }
 }
 
