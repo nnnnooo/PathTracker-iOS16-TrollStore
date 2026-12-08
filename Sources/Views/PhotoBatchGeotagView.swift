@@ -24,6 +24,7 @@ struct PhotoBatchGeotagView: View {
     @State private var isScanningModels = false
     @State private var scanDone = 0
     @State private var scanTotal = 0
+    @State private var modelScanGeneration = 0
     @State private var scanTask: Task<Void, Never>?
     @State private var modelScanTask: Task<Void, Never>?
     @State private var rebuildTask: Task<Void, Never>?
@@ -397,6 +398,7 @@ struct PhotoBatchGeotagView: View {
                         .fixedSize()
                     Button("停止") {
                         Haptics.selection()
+                        modelScanGeneration &+= 1
                         modelScanTask?.cancel()
                         isScanningModels = false
                     }
@@ -601,6 +603,7 @@ struct PhotoBatchGeotagView: View {
 
     private func reloadAll(forceRescan: Bool = false) {
         scanTask?.cancel()
+        modelScanGeneration &+= 1
         modelScanTask?.cancel()
         rebuildTask?.cancel()
         isLoadingAssets = true
@@ -644,6 +647,8 @@ struct PhotoBatchGeotagView: View {
         let ids = allItems.map(\.id)
         guard !ids.isEmpty else { return }
         modelScanTask?.cancel()
+        modelScanGeneration &+= 1
+        let gen = modelScanGeneration
         isScanningModels = true
         hasScannedModels = true
         scanDone = 0
@@ -653,12 +658,12 @@ struct PhotoBatchGeotagView: View {
         modelScanTask = Task {
             await PhotoBatchGeotagger.scanCameraModels(assetIDs: ids, allowNetwork: allowNetwork) { done, total, partial in
                 await MainActor.run {
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self.modelScanGeneration == gen else { return }
                     for (id, model) in partial {
                         cameraModels[id] = model
                     }
                     cachedFilterChips = Self.buildFilterChips(totalCount: allItems.count, models: cameraModels)
-                    scanDone = done
+                    scanDone = max(scanDone, done)
                     scanTotal = total
                     if done >= total {
                         isScanningModels = false
@@ -679,6 +684,8 @@ struct PhotoBatchGeotagView: View {
         }
         guard !iCloudIDs.isEmpty else { return }
         modelScanTask?.cancel()
+        modelScanGeneration &+= 1
+        let gen = modelScanGeneration
         isScanningModels = true
         scanDone = 0
         scanTotal = iCloudIDs.count
@@ -687,12 +694,12 @@ struct PhotoBatchGeotagView: View {
         modelScanTask = Task {
             await PhotoBatchGeotagger.scanCameraModels(assetIDs: iCloudIDs, allowNetwork: true) { done, total, partial in
                 await MainActor.run {
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self.modelScanGeneration == gen else { return }
                     for (id, model) in partial {
                         cameraModels[id] = model
                     }
                     cachedFilterChips = Self.buildFilterChips(totalCount: allItems.count, models: cameraModels)
-                    scanDone = done
+                    scanDone = max(scanDone, done)
                     scanTotal = total
                     if done >= total {
                         isScanningModels = false

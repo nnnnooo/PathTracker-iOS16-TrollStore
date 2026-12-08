@@ -174,7 +174,7 @@ enum PhotoBatchGeotagger {
             return
         }
 
-        await Task.detached(priority: .utility) {
+        let innerTask = Task.detached(priority: .utility) {
             let fetched = PHAsset.fetchAssets(withLocalIdentifiers: assetIDs, options: nil)
             var assetByID: [String: PHAsset] = [:]
             assetByID.reserveCapacity(fetched.count)
@@ -200,6 +200,7 @@ enum PhotoBatchGeotagger {
                 if index > 0 && index % 20 == 0 {
                     try? await Task.sleep(nanoseconds: 5_000_000)
                 }
+                if Task.isCancelled { return }
 
                 let now = ProcessInfo.processInfo.systemUptime
                 let isLast = (index == total - 1)
@@ -210,7 +211,12 @@ enum PhotoBatchGeotagger {
                     await onBatchUpdate(index + 1, total, snapshot)
                 }
             }
-        }.value
+        }
+        await withTaskCancellationHandler {
+            await innerTask.value
+        } onCancel: {
+            innerTask.cancel()
+        }
     }
 
     private static func extractCameraModel(from data: Data) -> String {
