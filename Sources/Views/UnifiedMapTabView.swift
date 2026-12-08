@@ -103,6 +103,7 @@ struct UnifiedMapTabView: View {
             .toolbar(.hidden, for: .navigationBar)
             .toolbar(isLandscape ? .hidden : .visible, for: .tabBar)
             .toolbarBackground(isLandscape ? .hidden : .visible, for: .tabBar)
+            .toolbarBackground(.ultraThinMaterial, for: .tabBar)
             .allowLandscapeOrientation(true)
         }
     }

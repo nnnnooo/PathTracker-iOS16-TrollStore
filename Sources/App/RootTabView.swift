@@ -59,6 +59,15 @@ struct RootTabView: View {
     @State private var selectedTab: RootTab = .today
     @State private var tripsReplayToken = 0
 
+    init() {
+        let appearance = UITabBarAppearance()
+        appearance.configureWithDefaultBackground()
+        appearance.backgroundEffect = UIBlurEffect(style: .systemUltraThinMaterial)
+        appearance.backgroundColor = .clear
+        UITabBar.appearance().standardAppearance = appearance
+        UITabBar.appearance().scrollEdgeAppearance = appearance
+    }
+
     private var settingsBinding: Binding<Bool> {
         Binding(
             get: {
