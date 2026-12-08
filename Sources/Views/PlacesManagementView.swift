@@ -12,6 +12,7 @@ struct PlacesManagementView: View {
     @State private var items: [ManagedPlaceItem] = []
     @State private var isLoading = true
     @State private var editingItem: ManagedPlaceItem?
+    @State private var showCategoryPrefs = false
     @State private var reloadTick = 0
 
     enum Filter: String, CaseIterable, Identifiable {
@@ -87,12 +88,17 @@ struct PlacesManagementView: View {
             .padding(.top, 8)
             .padding(.bottom, 28)
         }
+        .allowsHitTesting(editingItem == nil)
         .background(Color(.systemGroupedBackground))
         .navigationTitle("地点")
         .navigationBarTitleDisplayMode(.large)
         .toolbar(.visible, for: .navigationBar)
         .searchable(text: $searchText, prompt: "搜索地点名称或街道")
+        .navigationDestination(isPresented: $showCategoryPrefs) {
+            PlaceCategoryPreferencesView()
+        }
         .sheet(item: $editingItem, onDismiss: {
+            editingItem = nil
             reloadTick += 1
         }) { item in
             PlaceRuleEditorSheet(stay: item.latestStay, preMatchedStayIDs: item.stayIDs)
@@ -113,8 +119,10 @@ struct PlacesManagementView: View {
     private var summaryStrip: some View {
         HStack(spacing: 12) {
             // 左侧归口到「地点类型」管理：筛选胶囊里已有「未标记」，这里不再重复统计
-            NavigationLink {
-                PlaceCategoryPreferencesView()
+            Button {
+                guard editingItem == nil else { return }
+                Haptics.selection()
+                showCategoryPrefs = true
             } label: {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
@@ -262,6 +270,7 @@ struct PlacesManagementView: View {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(shown.enumerated()), id: \.element.id) { idx, item in
                         Button {
+                            guard editingItem == nil, !showCategoryPrefs else { return }
                             Haptics.selection()
                             editingItem = item
                         } label: {
