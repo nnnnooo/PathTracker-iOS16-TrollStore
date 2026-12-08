@@ -160,6 +160,7 @@ private final class RoutesMapCaptureProxy {
 struct AllRoutesMapScreen: View {
     var embeddedInUnifiedMap: Bool = false
     var sharedRegion: Binding<MKCoordinateRegion?> = .constant(nil)
+    var sharedHost: UnifiedSharedMapHost? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -167,6 +168,7 @@ struct AllRoutesMapScreen: View {
     @EnvironmentObject private var store: DataStore
     @EnvironmentObject private var engine: LocationEngine
     @AppStorage("wt16.routesMap.style") private var mapStyleRaw: String = RoutesBaseMapStyle.night.rawValue
+    @AppStorage(UnifiedSharedMapHost.styleStorageKey) private var unifiedStyleRaw: String = UnifiedBaseMapStyle.standard.rawValue
 
     enum RouteSpan: Hashable {
         case today, week, month, year, all
@@ -331,8 +333,19 @@ struct AllRoutesMapScreen: View {
     @State private var recenterToken = 0
     @State private var captureProxy = RoutesMapCaptureProxy()
 
+    private var unifiedStyle: UnifiedBaseMapStyle {
+        UnifiedBaseMapStyle(rawValue: unifiedStyleRaw) ?? .standard
+    }
+
     private var mapStyle: RoutesBaseMapStyle {
-        RoutesBaseMapStyle(rawValue: mapStyleRaw) ?? .night
+        if sharedHost != nil {
+            switch unifiedStyle {
+            case .standard: return .standard
+            case .satellite, .hybrid: return .satellite
+            case .night, .midnightPurple: return .night
+            }
+        }
+        return RoutesBaseMapStyle(rawValue: mapStyleRaw) ?? .night
     }
 
     private var isLandscape: Bool {
@@ -340,7 +353,10 @@ struct AllRoutesMapScreen: View {
     }
 
     private var isDarkMap: Bool {
-        mapStyle != .standard || colorScheme == .dark
+        if sharedHost != nil {
+            return unifiedStyle.isDark || colorScheme == .dark
+        }
+        return mapStyle != .standard || colorScheme == .dark
     }
 
     private var isLightMap: Bool {
@@ -482,27 +498,52 @@ struct AllRoutesMapScreen: View {
     }
 
     var body: some View {
-        let mapSafeEdges: Edge.Set = (embeddedInUnifiedMap && !isLandscape) ? .top : .all
+        let mapSafeEdges: Edge.Set = .all
         ZStack {
-            (isDarkMap ? Color.black : Color(.systemBackground)).ignoresSafeArea(edges: mapSafeEdges)
+            if sharedHost == nil {
+                (isDarkMap ? Color.black : Color(.systemBackground)).ignoresSafeArea(edges: mapSafeEdges)
+            }
 
             if isLoaded {
-                AllRoutesMKMapView(
-                    lines: shown,
-                    kind: kind,
-                    focus: "\(span)|\(selectedPlace?.id ?? "")",
-                    fitsWhole: span.fitsWhole || selectedPlace != nil,
-                    everywhere: allLines,
-                    mapStyle: mapStyle,
-                    isLightMap: isLightMap,
-                    initialRegion: sharedRegion.wrappedValue,
-                    recenterToken: recenterToken,
-                    captureProxy: captureProxy,
-                    onRegionChanged: { reg in
-                        sharedRegion.wrappedValue = reg
-                    }
-                )
-                .ignoresSafeArea(edges: mapSafeEdges)
+                if sharedHost != nil {
+                    AllRoutesMKMapView(
+                        lines: shown,
+                        kind: kind,
+                        focus: "\(span)|\(selectedPlace?.id ?? "")",
+                        fitsWhole: span.fitsWhole || selectedPlace != nil,
+                        everywhere: allLines,
+                        mapStyle: mapStyle,
+                        unifiedStyle: unifiedStyle,
+                        isLightMap: isLightMap,
+                        initialRegion: sharedRegion.wrappedValue,
+                        recenterToken: recenterToken,
+                        captureProxy: captureProxy,
+                        sharedHost: sharedHost,
+                        onRegionChanged: { reg in
+                            sharedRegion.wrappedValue = reg
+                        }
+                    )
+                    .frame(width: 0, height: 0)
+                } else {
+                    AllRoutesMKMapView(
+                        lines: shown,
+                        kind: kind,
+                        focus: "\(span)|\(selectedPlace?.id ?? "")",
+                        fitsWhole: span.fitsWhole || selectedPlace != nil,
+                        everywhere: allLines,
+                        mapStyle: mapStyle,
+                        unifiedStyle: unifiedStyle,
+                        isLightMap: isLightMap,
+                        initialRegion: sharedRegion.wrappedValue,
+                        recenterToken: recenterToken,
+                        captureProxy: captureProxy,
+                        sharedHost: nil,
+                        onRegionChanged: { reg in
+                            sharedRegion.wrappedValue = reg
+                        }
+                    )
+                    .ignoresSafeArea(edges: mapSafeEdges)
+                }
 
                 if shown.isEmpty {
                     emptyOverlay
@@ -694,27 +735,51 @@ struct AllRoutesMapScreen: View {
         }
         .accessibilityLabel("复位轨迹视野")
 
-        Menu {
-            ForEach(RoutesBaseMapStyle.allCases) { style in
-                Button {
-                    Haptics.selection()
-                    mapStyleRaw = style.rawValue
-                } label: {
-                    if mapStyle == style {
-                        Label(style.title, systemImage: "checkmark")
-                    } else {
-                        Label(style.title, systemImage: style.symbol)
+        if sharedHost != nil {
+            Menu {
+                ForEach(UnifiedBaseMapStyle.allCases) { style in
+                    Button {
+                        Haptics.selection()
+                        unifiedStyleRaw = style.rawValue
+                    } label: {
+                        if unifiedStyle == style {
+                            Label(style.title, systemImage: "checkmark")
+                        } else {
+                            Label(style.title, systemImage: style.symbol)
+                        }
                     }
                 }
+            } label: {
+                Image(systemName: "square.3.layers.3d")
+                    .font(.footnote.weight(.bold))
+                    .foregroundColor(.primary)
+                    .frame(width: size, height: size)
+                    .background(.ultraThinMaterial, in: Circle())
             }
-        } label: {
-            Image(systemName: "square.3.layers.3d")
-                .font(.footnote.weight(.bold))
-                .foregroundColor(.primary)
-                .frame(width: size, height: size)
-                .background(.ultraThinMaterial, in: Circle())
+            .accessibilityLabel("切换底图样式")
+        } else {
+            Menu {
+                ForEach(RoutesBaseMapStyle.allCases) { style in
+                    Button {
+                        Haptics.selection()
+                        mapStyleRaw = style.rawValue
+                    } label: {
+                        if mapStyle == style {
+                            Label(style.title, systemImage: "checkmark")
+                        } else {
+                            Label(style.title, systemImage: style.symbol)
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "square.3.layers.3d")
+                    .font(.footnote.weight(.bold))
+                    .foregroundColor(.primary)
+                    .frame(width: size, height: size)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            .accessibilityLabel("切换底图样式")
         }
-        .accessibilityLabel("切换底图样式")
 
         Button {
             Haptics.selection()
@@ -1587,15 +1652,39 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
     let fitsWhole: Bool
     let everywhere: [AllRoutesMapScreen.AtlasLine]
     let mapStyle: RoutesBaseMapStyle
+    var unifiedStyle: UnifiedBaseMapStyle = .night
     let isLightMap: Bool
     let initialRegion: MKCoordinateRegion?
     let recenterToken: Int
     let captureProxy: RoutesMapCaptureProxy
+    var sharedHost: UnifiedSharedMapHost? = nil
     var onRegionChanged: ((MKCoordinateRegion) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> MKMapView {
+    func makeUIView(context: Context) -> UIView {
+        if let host = sharedHost {
+            let map = host.mapView
+            context.coordinator.attachedMap = map
+            map.delegate = context.coordinator
+            map.isScrollEnabled = true
+            map.isZoomEnabled = true
+            map.showsUserLocation = false
+            UnifiedSharedMapHost.applyStyle(unifiedStyle, to: map, excludingPOIs: false)
+            captureProxy.mapView = map
+            if host.hasFramedInitial {
+                context.coordinator.markExternallyFramed()
+            } else if let initialRegion {
+                map.setRegion(initialRegion, animated: false)
+                context.coordinator.markExternallyFramed()
+                host.hasFramedInitial = true
+            }
+            let driver = UIView(frame: .zero)
+            driver.isHidden = true
+            driver.isUserInteractionEnabled = false
+            return driver
+        }
+
         let map = MKMapView()
         map.delegate = context.coordinator
         applyMapStyle(mapStyle, to: map)
@@ -1612,11 +1701,22 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         return map
     }
 
-    func updateUIView(_ map: MKMapView, context: Context) {
+    func updateUIView(_ uiView: UIView, context: Context) {
+        guard let map = sharedHost?.mapView ?? (uiView as? MKMapView) else { return }
+        if map.delegate !== context.coordinator {
+            map.delegate = context.coordinator
+        }
         captureProxy.mapView = map
-        applyMapStyle(mapStyle, to: map)
+        if sharedHost != nil {
+            UnifiedSharedMapHost.applyStyle(unifiedStyle, to: map, excludingPOIs: false)
+        } else {
+            applyMapStyle(mapStyle, to: map)
+        }
         context.coordinator.onRegionChanged = onRegionChanged
         context.coordinator.update(map, lines: lines, kind: kind, isLightMap: isLightMap, focus: focus, fitsWhole: fitsWhole, everywhere: everywhere, recenterToken: recenterToken)
+        if sharedHost != nil && (!lines.isEmpty || !everywhere.isEmpty) {
+            sharedHost?.hasFramedInitial = true
+        }
     }
 
     private func applyMapStyle(_ style: RoutesBaseMapStyle, to map: MKMapView) {
@@ -1647,15 +1747,20 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         }
     }
 
-    static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
         coordinator.isDismantled = true
         coordinator.onRegionChanged = nil
-        map.removeOverlays(map.overlays)
-        map.delegate = nil
+        if let map = coordinator.attachedMap ?? (uiView as? MKMapView) {
+            map.removeOverlays(map.overlays)
+            if map.delegate === coordinator {
+                map.delegate = nil
+            }
+        }
         coordinator.cleanup()
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
+        weak var attachedMap: MKMapView?
         private var lines: [AllRoutesMapScreen.AtlasLine] = []
         private var kind: AllRoutesMapScreen.RouteKind = .all
         private var isLightMap = false
