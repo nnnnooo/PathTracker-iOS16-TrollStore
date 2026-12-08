@@ -324,31 +324,44 @@ private struct RondPlacesMapContent: View {
             }
 
             VStack(spacing: 8) {
-                HStack(alignment: isLandscape ? .center : .top, spacing: 8) {
-                    HStack(spacing: 4) {
-                        filterChip(.all, count: entities.count)
-                        filterChip(.unmarked, count: unmarkedCount)
-                        filterChip(.frequent, count: frequentCount)
-                    }
-                    .frame(minHeight: isLandscape ? 34 : 0)
-                    .padding(.leading, 12)
-
-                    Spacer(minLength: 4)
-
-                    if isLandscape {
-                        HStack(spacing: 6) {
-                            placesActionButtons(size: 32)
+                if isLandscape {
+                    ZStack(alignment: .topLeading) {
+                        HStack(spacing: 4) {
+                            filterChip(.all, count: entities.count)
+                            filterChip(.unmarked, count: unmarkedCount)
+                            filterChip(.frequent, count: frequentCount)
                         }
                         .frame(height: 34)
-                        .padding(.trailing, 12)
-                    } else {
+                        .padding(.leading, 12)
+
+                        GeometryReader { geo in
+                            HStack(spacing: 5) {
+                                placesActionButtons(size: 30)
+                            }
+                            .frame(height: 34)
+                            .padding(.leading, max(0, geo.size.width / 2 + 98))
+                        }
+                        .frame(height: 34)
+                    }
+                    .padding(.top, 6)
+                } else {
+                    HStack(alignment: .top, spacing: 8) {
+                        HStack(spacing: 4) {
+                            filterChip(.all, count: entities.count)
+                            filterChip(.unmarked, count: unmarkedCount)
+                            filterChip(.frequent, count: frequentCount)
+                        }
+                        .padding(.leading, 12)
+
+                        Spacer(minLength: 4)
+
                         VStack(spacing: 8) {
                             placesActionButtons(size: 36)
                         }
                         .padding(.trailing, 12)
                     }
+                    .padding(.top, 56)
                 }
-                .padding(.top, isLandscape ? 6 : 56)
 
                 Spacer()
             }
@@ -994,20 +1007,20 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 return
             }
 
-            // 计算有效点包围盒；若因个别跨洲/漂移点导致跨度过大，自动按中位数主聚集区定框（同走过的路）
+            // 计算有效点包围盒；仅剔除跨洲极端单点漂移，保留国内东西部（如新疆喀什与东南沿海）及周边区域
             let lats = validForFraming.map { $0.coordinate.latitude }.sorted()
             let lons = validForFraming.map { $0.coordinate.longitude }.sorted()
             let latSpan = (lats.last ?? 0) - (lats.first ?? 0)
             let lonSpan = (lons.last ?? 0) - (lons.first ?? 0)
 
             let framingPool: [ProjectedEntity]
-            if latSpan <= 32.0 && lonSpan <= 50.0 {
+            if latSpan <= 45.0 && lonSpan <= 62.0 {
                 framingPool = validForFraming
             } else {
                 let medLat = lats[lats.count / 2]
                 let medLon = lons[lons.count / 2]
                 let mainCluster = validForFraming.filter {
-                    abs($0.coordinate.latitude - medLat) <= 22.0 && abs($0.coordinate.longitude - medLon) <= 32.0
+                    abs($0.coordinate.latitude - medLat) <= 35.0 && abs($0.coordinate.longitude - medLon) <= 52.0
                 }
                 framingPool = mainCluster.isEmpty ? validForFraming : mainCluster
             }
