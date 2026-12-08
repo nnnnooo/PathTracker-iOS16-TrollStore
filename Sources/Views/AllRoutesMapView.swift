@@ -573,51 +573,95 @@ struct AllRoutesMapScreen: View {
         .allowLandscapeOrientation()
     }
 
-    private var topHeader: some View {
-        HStack(alignment: .top) {
-            if !embeddedInUnifiedMap {
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundColor(.white)
-                        .frame(width: 38, height: 38)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
+    @ViewBuilder
+    private var topSummaryCard: some View {
+        if isLoaded {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(totalDistanceText)
+                        .font(.system(.title3, design: .rounded).weight(.bold))
+                        .monospacedDigit()
+                        .foregroundColor(ctrlPrimary)
+                    Text("\(daysCount) 天")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundColor(ctrlSecondary)
                 }
-                .accessibilityLabel("关闭")
-            }
-            if isLandscape && embeddedInUnifiedMap {
-                GeometryReader { geo in
-                    HStack(spacing: 6) {
-                        routesActionButtons(size: 32)
-                    }
-                    .frame(height: 34)
-                    .padding(.leading, max(0, geo.size.width / 2 + 98))
-                }
-                .frame(height: 34)
-            } else {
-                Spacer()
-                if isLandscape {
-                    HStack(spacing: 6) {
-                        routesActionButtons(size: 32)
-                    }
-                    .frame(height: 34)
-                } else {
-                    VStack(spacing: 8) {
-                        routesActionButtons(size: 36)
-                    }
+                .lineLimit(1)
+
+                let subText = [selectedPlace?.name, rangeText ?? span.title]
+                    .compactMap { $0 }
+                    .joined(separator: " · ")
+                if !subText.isEmpty {
+                    Text(subText)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(ctrlSecondary)
+                        .lineLimit(1)
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
         }
-        .overlay(alignment: .top) {
-            if !embeddedInUnifiedMap {
-                Text("走过的路")
-                    .font(.headline.weight(.bold))
-                    .foregroundColor(.white)
-                    .shadow(color: .black.opacity(0.5), radius: 4)
-                    .padding(.top, 8)
+    }
+
+    private var topHeader: some View {
+        Group {
+            if isLandscape && embeddedInUnifiedMap {
+                ZStack(alignment: .topLeading) {
+                    topSummaryCard
+                        .padding(.leading, 12)
+
+                    GeometryReader { geo in
+                        HStack(spacing: 6) {
+                            routesActionButtons(size: 32)
+                        }
+                        .frame(height: 34)
+                        .padding(.leading, max(0, geo.size.width / 2 + 98))
+                    }
+                    .frame(height: 34)
+                }
+            } else {
+                HStack(alignment: .top, spacing: 8) {
+                    if !embeddedInUnifiedMap {
+                        Button {
+                            dismiss()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundColor(.white)
+                                .frame(width: 38, height: 38)
+                                .background(.ultraThinMaterial, in: Circle())
+                                .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
+                        }
+                        .accessibilityLabel("关闭")
+                    }
+
+                    topSummaryCard
+
+                    Spacer(minLength: 4)
+
+                    if isLandscape {
+                        HStack(spacing: 6) {
+                            routesActionButtons(size: 32)
+                        }
+                        .frame(height: 34)
+                    } else {
+                        VStack(spacing: 8) {
+                            routesActionButtons(size: 36)
+                        }
+                    }
+                }
+                .overlay(alignment: .top) {
+                    if !embeddedInUnifiedMap {
+                        Text("走过的路")
+                            .font(.headline.weight(.bold))
+                            .foregroundColor(.white)
+                            .shadow(color: .black.opacity(0.5), radius: 4)
+                            .padding(.top, 8)
+                    }
+                }
             }
         }
         .padding(.horizontal, (isLandscape && embeddedInUnifiedMap) ? 0 : 12)
@@ -957,113 +1001,184 @@ struct AllRoutesMapScreen: View {
 
     private var bottomControls: some View {
         let goldTint = RouteKind.all.tint
-        return VStack(spacing: 8) {
-            if portraitFiltersExpanded {
-                VStack(spacing: 8) {
-                    if !allPlaces.isEmpty {
-                        placeFilterRow
+        let spanLabel: String = {
+            switch span {
+            case .all: return "全部时间"
+            case .custom: return "自选时间"
+            case .past(let y): return "\(y)年"
+            default: return span.title
+            }
+        }()
+        let kindLabel = (kind == .all) ? "全部方式" : kind.title
+
+        return HStack(spacing: 8) {
+            Menu {
+                ForEach(RouteSpan.quick, id: \.self) { option in
+                    Button {
+                        Haptics.selection()
+                        withAnimation(.easeInOut(duration: 0.2)) { span = option }
+                    } label: {
+                        if span == option {
+                            Label(option == .all ? "全部时间" : option.title, systemImage: "checkmark")
+                        } else {
+                            Text(option == .all ? "全部时间" : option.title)
+                        }
                     }
-
-                    spanPicker
-
-                    if availableKinds.count > 2 {
-                        HStack(spacing: 6) {
-                            ForEach(availableKinds) { option in
-                                let selected = (kind == option)
-                                Button {
-                                    Haptics.selection()
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        kind = option
-                                    }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: option.symbol)
-                                        Text(option.title)
-                                            .lineLimit(1)
-                                            .minimumScaleFactor(0.8)
-                                    }
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundColor(selected ? .black : ctrlPrimary)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 7)
-                                    .background(
-                                        selected ? AnyShapeStyle(option.tint) : AnyShapeStyle(.ultraThinMaterial),
-                                        in: Capsule()
-                                    )
-                                    .overlay(
-                                        Capsule().stroke(selected ? Color.clear : ctrlStroke, lineWidth: 0.7)
-                                    )
-                                    .contentShape(Capsule())
-                                }
-                                .buttonStyle(.plain)
+                }
+                Divider()
+                Button {
+                    openInlineRangePicker()
+                } label: {
+                    Label("自选起止时间…", systemImage: "calendar.badge.clock")
+                }
+                if !pastYears.isEmpty {
+                    Divider()
+                    ForEach(pastYears, id: \.self) { y in
+                        Button {
+                            Haptics.selection()
+                            withAnimation(.easeInOut(duration: 0.2)) { span = .past(y) }
+                        } label: {
+                            if span == .past(y) {
+                                Label("\(y)年", systemImage: "checkmark")
+                            } else {
+                                Text("\(y)年")
                             }
                         }
-                        .padding(.horizontal, 16)
                     }
                 }
-                .transition(.opacity)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "calendar")
+                        .font(.caption.weight(.semibold))
+                    Text(spanLabel)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .opacity(0.75)
+                }
+                .font(.footnote.weight(.semibold))
+                .foregroundColor(span == .all ? ctrlPrimary : .black)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 9)
+                .background(
+                    span == .all ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(goldTint),
+                    in: Capsule()
+                )
+                .overlay(Capsule().stroke(span == .all ? ctrlStroke : Color.clear, lineWidth: 0.8))
+                .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
             }
 
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text(totalDistanceText)
-                            .font(.system(size: 16, weight: .bold).monospacedDigit())
-                            .lineLimit(1)
-                        Text("\(daysCount) 天")
-                            .font(.system(size: 16, weight: .bold).monospacedDigit())
-                            .foregroundColor(ctrlSecondary)
-                            .lineLimit(1)
-                    }
-                    if let rangeText {
-                        Text(selectedPlace.map { "\($0.name) · \(rangeText)" } ?? rangeText)
-                            .font(.caption)
-                            .foregroundColor(ctrlSecondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.78)
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                Button {
-                    Haptics.selection()
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
-                        portraitFiltersExpanded.toggle()
+            if availableKinds.count > 2 {
+                Menu {
+                    ForEach(availableKinds) { option in
+                        Button {
+                            Haptics.selection()
+                            withAnimation(.easeInOut(duration: 0.2)) { kind = option }
+                        } label: {
+                            if kind == option {
+                                Label(option == .all ? "全部方式" : option.title, systemImage: "checkmark")
+                            } else {
+                                Label(option == .all ? "全部方式" : option.title, systemImage: option.symbol)
+                            }
+                        }
                     }
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: portraitFiltersExpanded ? "chevron.down" : "line.3.horizontal.decrease.circle")
-                            .font(.caption.weight(.bold))
-                        Text(portraitFiltersExpanded ? "收起" : (hasActiveRouteFilter ? "已筛选" : "筛选"))
+                    HStack(spacing: 4) {
+                        Image(systemName: kind.symbol)
                             .font(.caption.weight(.semibold))
+                        Text(kindLabel)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .opacity(0.75)
                     }
-                    .foregroundColor(hasActiveRouteFilter && !portraitFiltersExpanded ? .black : ctrlPrimary)
-                    .frame(minWidth: 68)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundColor(kind == .all ? ctrlPrimary : .black)
+                    .frame(maxWidth: .infinity)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
+                    .padding(.vertical, 9)
                     .background(
-                        hasActiveRouteFilter && !portraitFiltersExpanded ? AnyShapeStyle(goldTint) : AnyShapeStyle(ctrlPillBg),
+                        kind == .all ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(kind.tint),
                         in: Capsule()
                     )
-                    .contentShape(Capsule())
+                    .overlay(Capsule().stroke(kind == .all ? ctrlStroke : Color.clear, lineWidth: 0.8))
+                    .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
                 }
-                .buttonStyle(.plain)
             }
-            .animation(nil, value: portraitFiltersExpanded)
-            .foregroundColor(ctrlPrimary)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 11)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .stroke(ctrlStroke, lineWidth: 0.8)
-            )
-            .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
-            .padding(.horizontal, 16)
+
+            if !allPlaces.isEmpty {
+                if let place = selectedPlace {
+                    Menu {
+                        Button {
+                            Haptics.selection()
+                            activeSheet = .visitList(place)
+                        } label: {
+                            Label("查看 \(place.visits.count) 次到访", systemImage: "clock")
+                        }
+                        Button {
+                            Haptics.selection()
+                            activeSheet = .placePicker
+                        } label: {
+                            Label("更换地点…", systemImage: "mappin.and.ellipse")
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            Haptics.selection()
+                            withAnimation(.easeInOut(duration: 0.2)) { selectedPlace = nil }
+                        } label: {
+                            Label("清除地点筛选", systemImage: "xmark.circle")
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "mappin.and.ellipse")
+                                .font(.caption.weight(.semibold))
+                            Text(place.name)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                                .opacity(0.75)
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(.black)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
+                        .background(goldTint, in: Capsule())
+                        .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
+                    }
+                } else {
+                    Button {
+                        Haptics.selection()
+                        activeSheet = .placePicker
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "mappin.and.ellipse")
+                                .font(.caption.weight(.semibold))
+                            Text("全部地点")
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                                .opacity(0.75)
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(ctrlPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(ctrlStroke, lineWidth: 0.8))
+                        .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         }
+        .padding(.horizontal, 14)
         .padding(.bottom, 10)
     }
 
