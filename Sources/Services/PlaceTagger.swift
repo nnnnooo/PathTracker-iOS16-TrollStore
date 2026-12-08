@@ -262,8 +262,12 @@ final class PlaceTagger: ObservableObject {
                     return false
                 }
                 if onlySystemFailed {
-                    let isFailedOrUnnamed = (stay.tagState == .failed || stay.tagState == .pending || !hasPlaceName)
-                    if !isFailedOrUnnamed { return false }
+                    let hasCity = !(stay.city?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                    let isFailedOrUnresolved = stay.tagState == .failed
+                        || stay.tagState == .pending
+                        || stay.countryCode == nil
+                        || (!hasCity && !hasPlaceName)
+                    if !isFailedOrUnresolved { return false }
                 }
                 return true
             }
