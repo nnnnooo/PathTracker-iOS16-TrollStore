@@ -2176,7 +2176,8 @@ struct PlaceRuleEditorSheet: View {
 
     var body: some View {
         let coord = effectiveCoord
-        let visits = store.visitCount(near: coord, radius: radius)
+        let allVisits = matchingVisits
+        let visits = allVisits.count
         let regionText = [stay.cityDistrictText ?? stay.city, stay.district == nil ? stay.region : nil].compactMap { $0?.nilIfEmpty }.removingDuplicates().joined(separator: " ")
 
         NavigationStack(path: $navPath) {
@@ -2234,7 +2235,7 @@ struct PlaceRuleEditorSheet: View {
                                             .background(Color.green.opacity(0.16), in: Capsule())
                                     }
                                 }
-                                Text("# \(visits) 次到访（当前半径内）")
+                                Text(isActive ? "# \(visits) 次到访（当前半径内）" : "# \(visits) 次到访")
                                     .font(.caption.monospacedDigit())
                                     .foregroundColor(.secondary)
                             }
@@ -2424,7 +2425,6 @@ struct PlaceRuleEditorSheet: View {
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
 
                     // 5. 所有到访记录入口（对齐 Rond：点击查看按年月分组的清单，再点击单条进入 StayDetailSheet 修改/删除）
-                    let allVisits = matchingVisits
                     NavigationLink {
                         PlaceVisitsListView(
                             placeTitle: activeTitle,

@@ -227,6 +227,11 @@ final class PlaceTagger: ObservableObject {
         if let custom = stay.customName?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
             return false
         }
+        if stay.sourceRaw == "rond_import",
+           let place = stay.placeName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !place.isEmpty {
+            return false
+        }
         if Self.isWaterBodyName(stay.placeName ?? stay.street) {
             return false
         }

@@ -31,6 +31,7 @@ enum RondImporter {
         var dateRange: ClosedRange<Date>? = nil
         var importStays: Bool = true
         var importTrips: Bool = true
+        var allowRegeocodePlaces: Bool = false
     }
 
     struct Preview: Identifiable, Sendable {
@@ -448,15 +449,20 @@ enum RondImporter {
         toInsert.reserveCapacity(selectedStays.count)
         for item in selectedStays {
             var stay = item.stay
+            var isPersonal = false
             if let rawCat = item.rawRondCategory?.trimmingCharacters(in: .whitespacesAndNewlines), !rawCat.isEmpty,
                let mapped = resolvedCategoryMap[rawCat] {
                 stay.categoryRaw = mapped.raw
                 stay.isLandmark = mapped.isLandmark
-                let isPersonal = mapped.raw.map { ["home", "work", "school"].contains($0) } ?? false
+                isPersonal = mapped.raw.map { ["home", "work", "school"].contains($0) } ?? false
                 stay.isUserLabeled = (mapped.raw != nil) || item.locUserAdded || item.visitUserAdded
                 if isPersonal || item.locUserAdded {
                     stay.customName = stay.customName ?? stay.placeName
                 }
+            }
+            if options.allowRegeocodePlaces && !isPersonal && !item.locUserAdded && stay.customName == nil {
+                stay.placeName = nil
+                stay.tagState = .pending
             }
             toInsert.append(stay)
         }

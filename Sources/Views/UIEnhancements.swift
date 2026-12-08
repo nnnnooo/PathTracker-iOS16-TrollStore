@@ -248,8 +248,9 @@ private struct GPSSignalPopoverContent: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .frame(width: 296, alignment: .leading)
+        .frame(width: 296, alignment: .topLeading)
         .fixedSize(horizontal: false, vertical: true)
+        .transaction { $0.animation = nil }
     }
 }
 
@@ -263,7 +264,9 @@ private final class PopoverHostingController<Content: View>: UIHostingController
         let fitted = sizeThatFits(in: CGSize(width: fixedPopoverWidth, height: CGFloat.greatestFiniteMagnitude))
         let target = CGSize(width: fixedPopoverWidth, height: max(44, ceil(fitted.height)))
         if abs(preferredContentSize.width - target.width) > 1 || abs(preferredContentSize.height - target.height) > 1 {
-            preferredContentSize = target
+            UIView.performWithoutAnimation {
+                preferredContentSize = target
+            }
         }
     }
 
@@ -354,11 +357,14 @@ private final class PopoverPresenter: NSObject, UIPopoverPresentationControllerD
 
     func updateIfActive<Content: View>(anchor: UIView, width: CGFloat, content: Content, resize: Bool) {
         guard activeAnchor === anchor, let host = activeController as? PopoverHostingController<Content> else { return }
-        host.rootView = content
-        if resize {
-            host.view.invalidateIntrinsicContentSize()
-            let fitted = host.sizeThatFits(in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
-            host.preferredContentSize = CGSize(width: width, height: max(44, ceil(fitted.height)))
+        UIView.performWithoutAnimation {
+            host.rootView = content
+            if resize {
+                host.view.invalidateIntrinsicContentSize()
+                host.view.layoutIfNeeded()
+                let fitted = host.sizeThatFits(in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
+                host.preferredContentSize = CGSize(width: width, height: max(44, ceil(fitted.height)))
+            }
         }
     }
 

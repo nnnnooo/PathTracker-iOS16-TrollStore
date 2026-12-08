@@ -84,17 +84,13 @@ struct WorldView: View {
         let sampleStay: Stay
     }
 
+    @State private var debouncedSearchResults: [Stay] = []
+    @State private var isSearching = false
+
     private var theme: PassportTheme { PassportTheme(rawValue: themeRaw) ?? .burgundy }
 
     private var searchResults: [Stay] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return [] }
-        return Array(store.stays.filter { stay in
-            stay.displayName.localizedCaseInsensitiveContains(q)
-            || (stay.city?.localizedCaseInsensitiveContains(q) ?? false)
-            || (stay.country?.localizedCaseInsensitiveContains(q) ?? false)
-            || (stay.street?.localizedCaseInsensitiveContains(q) ?? false)
-        }.prefix(50))
+        debouncedSearchResults
     }
 
     var body: some View {
@@ -206,6 +202,40 @@ struct WorldView: View {
                     }
                 }
                 .allowLandscapeOrientation()
+            }
+            .task(id: "\(searchText)|\(store.stays.count)|\(store.placesRevision)") {
+                let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !q.isEmpty else {
+                    debouncedSearchResults = []
+                    isSearching = false
+                    return
+                }
+                isSearching = true
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                guard !Task.isCancelled else { return }
+                let staysSnap = store.stays
+                let matched = await Task.detached(priority: .userInitiated) { () -> [Stay] in
+                    var results: [Stay] = []
+                    results.reserveCapacity(50)
+                    for stay in staysSnap {
+                        if Task.isCancelled { return [] }
+                        if stay.displayName.localizedCaseInsensitiveContains(q)
+                            || (stay.placeName?.localizedCaseInsensitiveContains(q) ?? false)
+                            || (stay.customName?.localizedCaseInsensitiveContains(q) ?? false)
+                            || (stay.city?.localizedCaseInsensitiveContains(q) ?? false)
+                            || (stay.district?.localizedCaseInsensitiveContains(q) ?? false)
+                            || (stay.country?.localizedCaseInsensitiveContains(q) ?? false)
+                            || (stay.street?.localizedCaseInsensitiveContains(q) ?? false)
+                            || (stay.note?.localizedCaseInsensitiveContains(q) ?? false) {
+                            results.append(stay)
+                            if results.count >= 50 { break }
+                        }
+                    }
+                    return results
+                }.value
+                guard !Task.isCancelled else { return }
+                debouncedSearchResults = matched
+                isSearching = false
             }
             .task(id: "\(store.stays.count)-\(tagger.pendingCount)-\(borderOverrides.revision)-\(mustSeeUserStore.revision)") {
                 let staysSnapshot = store.stays
@@ -713,8 +743,15 @@ struct WorldView: View {
 
     private var searchResultsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            SectionHeader(title: "搜索结果", trailing: "\(searchResults.count)")
-            if searchResults.isEmpty {
+            SectionHeader(title: "搜索结果", trailing: isSearching ? "搜索中…" : "\(searchResults.count)")
+            if isSearching && searchResults.isEmpty {
+                WaytraceCard {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("正在搜索地点…").font(.subheadline).foregroundColor(.secondary)
+                    }
+                }
+            } else if searchResults.isEmpty {
                 WaytraceCard {
                     Text("没有找到匹配的地点").font(.subheadline).foregroundColor(.secondary)
                 }
