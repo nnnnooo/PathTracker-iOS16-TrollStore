@@ -255,13 +255,25 @@ struct PlacesManagementView: View {
                 .padding(.vertical, 32)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
             } else if shown.isEmpty {
-                VStack(spacing: 8) {
+                VStack(spacing: 10) {
                     Image(systemName: "mappin.slash")
                         .font(.title2)
                         .foregroundColor(.secondary)
                     Text("没有符合条件的地点")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
+                    let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !q.isEmpty && selectedFilter != .all {
+                        Button("在「全部」中搜索") {
+                            Haptics.selection()
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                selectedFilter = .all
+                            }
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 32)
@@ -318,6 +330,13 @@ struct PlacesManagementView: View {
                     }
                 }
 
+                if let alias = matchedAliasHint(for: item, query: searchText) {
+                    Text("原名/关联：\(alias)")
+                        .font(.caption)
+                        .foregroundColor(.accentColor)
+                        .lineLimit(1)
+                }
+
                 Text("最近活跃：\(Self.relativeActiveText(item.latestDate)) · \(item.visitCount) 次到访")
                     .font(.caption.monospacedDigit())
                     .foregroundColor(.secondary)
@@ -354,6 +373,23 @@ struct PlacesManagementView: View {
         .contentShape(Rectangle())
     }
 
+    private func matchedAliasHint(for item: ManagedPlaceItem, query: String) -> String? {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, !item.name.localizedCaseInsensitiveContains(q) else { return nil }
+        for line in item.searchKeywords.split(separator: "\n") {
+            let s = String(line)
+            if s != item.name && s.localizedCaseInsensitiveContains(q) {
+                return s
+            }
+        }
+        for extra in [item.latestStay.city, item.latestStay.district, item.latestStay.street] {
+            if let extra, !extra.isEmpty, extra.localizedCaseInsensitiveContains(q) {
+                return extra
+            }
+        }
+        return nil
+    }
+
     // MARK: - Fast Off-Main-Thread Clustering
 
     private nonisolated static func fastMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double) -> Double {
@@ -387,7 +423,8 @@ struct PlacesManagementView: View {
         // 1. Seed with all saved PlaceRules first
         for rule in rules {
             let matching = stays.filter {
-                fastMeters(lat1: rule.latitude, lon1: rule.longitude, lat2: $0.latitude, lon2: $0.longitude) <= rule.radius
+                let d = fastMeters(lat1: rule.latitude, lon1: rule.longitude, lat2: $0.latitude, lon2: $0.longitude)
+                return d <= rule.radius || ($0.customName == rule.name && d <= max(rule.radius, 140))
             }
             let latest = matching.max(by: { $0.arrival < $1.arrival }) ?? Stay(
                 arrival: Date.distantPast,
@@ -399,7 +436,7 @@ struct PlacesManagementView: View {
             if displayStay.categoryRaw == nil { displayStay.categoryRaw = rule.categoryRaw }
             var kwSet: Set<String> = [rule.name]
             for s in matching {
-                for kw in [s.displayName, s.placeName, s.customName, s.street, s.district, s.city] {
+                for kw in [s.displayName, s.placeName, s.customName, s.street, s.district, s.city, s.note] {
                     if let kw, !kw.isEmpty { kwSet.insert(kw) }
                 }
             }
@@ -427,7 +464,8 @@ struct PlacesManagementView: View {
             // Skip stays already covered by a PlaceRule bucket
             if buckets.contains(where: { b in
                 guard let rule = b.rule else { return false }
-                return fastMeters(lat1: rule.latitude, lon1: rule.longitude, lat2: stay.latitude, lon2: stay.longitude) <= rule.radius
+                let d = fastMeters(lat1: rule.latitude, lon1: rule.longitude, lat2: stay.latitude, lon2: stay.longitude)
+                return d <= rule.radius || (stay.customName == rule.name && d <= max(rule.radius, 140))
             }) {
                 continue
             }
@@ -441,7 +479,7 @@ struct PlacesManagementView: View {
             }) {
                 buckets[idx].visitCount += 1
                 buckets[idx].stayIDs.insert(stay.id)
-                for kw in [stay.displayName, stay.placeName, stay.customName, stay.street, stay.district, stay.city] {
+                for kw in [stay.displayName, stay.placeName, stay.customName, stay.street, stay.district, stay.city, stay.note] {
                     if let kw, !kw.isEmpty { buckets[idx].keywords.insert(kw) }
                 }
                 if buckets[idx].categoryRaw == nil, let cat = stay.categoryRaw {
@@ -451,7 +489,7 @@ struct PlacesManagementView: View {
                 if stay.isManuallyLabeled { buckets[idx].isUserLabeled = true }
             } else {
                 var kwSet: Set<String> = []
-                for kw in [name, stay.placeName, stay.customName, stay.street, stay.district, stay.city] {
+                for kw in [name, stay.placeName, stay.customName, stay.street, stay.district, stay.city, stay.note] {
                     if let kw, !kw.isEmpty { kwSet.insert(kw) }
                 }
                 buckets.append(Bucket(
@@ -484,7 +522,7 @@ struct PlacesManagementView: View {
                     latestDate: b.latestStay.arrival,
                     latestStay: b.latestStay,
                     stayIDs: b.stayIDs,
-                    searchKeywords: b.keywords.joined(separator: " "),
+                    searchKeywords: b.keywords.joined(separator: "\n"),
                     rule: b.rule
                 )
             }
