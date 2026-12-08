@@ -13,6 +13,7 @@ struct RondImportPreviewSheet: View {
     @State private var customEnd: Date
     @State private var importStays: Bool
     @State private var importTrips: Bool
+    @State private var allowRegeocodePlaces = false
 
     private let defaultStart: Date
     private let defaultEnd: Date
@@ -121,7 +122,8 @@ struct RondImportPreviewSheet: View {
                         let options = RondImporter.ImportOptions(
                             dateRange: activeDateRange,
                             importStays: importStays,
-                            importTrips: importTrips
+                            importTrips: importTrips,
+                            allowRegeocodePlaces: allowRegeocodePlaces
                         )
                         onConfirm(mappings, options)
                     }
@@ -211,6 +213,16 @@ struct RondImportPreviewSheet: View {
                         Spacer()
                         Text("\(preview.filteredTrips(in: activeDateRange).count) 段")
                             .font(.caption.monospacedDigit())
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+            if !preview.newStays.isEmpty && importStays {
+                Toggle(isOn: $allowRegeocodePlaces) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("重新识别地点名称", systemImage: "arrow.triangle.2.circlepath")
+                        Text("关闭时保留 Rond 原有店名，并避免后续批量刷新覆盖；开启后将重新识别未手动命名的地点")
+                            .font(.caption)
                             .foregroundColor(.secondary)
                     }
                 }
