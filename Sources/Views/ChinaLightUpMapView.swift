@@ -105,6 +105,7 @@ struct ChinaLightUpSection: View {
     @Binding var hideChrome: Bool
     var embeddedInUnifiedMap: Bool = false
     var sharedRegion: Binding<MKCoordinateRegion?> = .constant(nil)
+    var sharedHost: UnifiedSharedMapHost? = nil
 
     @EnvironmentObject private var store: DataStore
     @EnvironmentObject private var chinaStore: ChinaRegionsStore
@@ -112,6 +113,7 @@ struct ChinaLightUpSection: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @AppStorage("wt16.chinaMap.style") private var mapStyleRaw: String = ChinaMapLayerStyle.standard.rawValue
+    @AppStorage(UnifiedSharedMapHost.styleStorageKey) private var unifiedStyleRaw: String = UnifiedBaseMapStyle.standard.rawValue
     private enum ActiveSheet: Identifiable {
         case sync
         case share(ChinaShareImageItem)
@@ -137,20 +139,33 @@ struct ChinaLightUpSection: View {
     @State private var selectedInfo: SelectedChinaRegionInfo?
     @State private var captureProxy = ChinaMapCaptureProxy()
 
+    private var unifiedStyle: UnifiedBaseMapStyle {
+        UnifiedBaseMapStyle(rawValue: unifiedStyleRaw) ?? .standard
+    }
+
     private var mapStyle: ChinaMapLayerStyle {
-        ChinaMapLayerStyle(rawValue: mapStyleRaw) ?? .standard
+        if sharedHost != nil {
+            switch unifiedStyle {
+            case .standard: return .standard
+            case .midnightPurple: return .midnightPurple
+            case .night, .satellite, .hybrid: return .night
+            }
+        }
+        return ChinaMapLayerStyle(rawValue: mapStyleRaw) ?? .standard
     }
 
     init(
         isFullScreen: Binding<Bool> = .constant(false),
         hideChrome: Binding<Bool> = .constant(false),
         embeddedInUnifiedMap: Bool = false,
-        sharedRegion: Binding<MKCoordinateRegion?> = .constant(nil)
+        sharedRegion: Binding<MKCoordinateRegion?> = .constant(nil),
+        sharedHost: UnifiedSharedMapHost? = nil
     ) {
         _isFullScreen = isFullScreen
         _hideChrome = hideChrome
         self.embeddedInUnifiedMap = embeddedInUnifiedMap
         self.sharedRegion = sharedRegion
+        self.sharedHost = sharedHost
     }
 
     private var litCountForCurrentLevel: Int {
@@ -259,12 +274,10 @@ struct ChinaLightUpSection: View {
             renderRevision &+= 1
         }
         .onChange(of: mapStyleRaw) { _ in
-            if mapStyle == .midnightPurple && worldBorderRings.isEmpty {
-                Task { await loadWorldBordersIfNeeded() }
-            } else if mapStyle != .midnightPurple && !worldBorderRings.isEmpty {
-                worldBorderRings = []
-            }
-            renderRevision &+= 1
+            handleMapStyleChanged()
+        }
+        .onChange(of: unifiedStyleRaw) { _ in
+            handleMapStyleChanged()
         }
         .sheet(item: $activeSheet, onDismiss: { activeSheet = nil }) { sheet in
             switch sheet {
@@ -279,35 +292,85 @@ struct ChinaLightUpSection: View {
         }
     }
 
+    private func handleMapStyleChanged() {
+        if mapStyle == .midnightPurple {
+            if worldBorderRings.isEmpty {
+                Task { await loadWorldBordersIfNeeded() }
+            }
+            if provinceBaseFeatures.isEmpty {
+                Task {
+                    let base = await Task.detached(priority: .userInitiated) {
+                        ChinaGeoLoader.loadProvinces()
+                    }.value
+                    if !Task.isCancelled {
+                        provinceBaseFeatures = base
+                        renderRevision &+= 1
+                    }
+                }
+            }
+        } else if !worldBorderRings.isEmpty {
+            worldBorderRings = []
+        }
+        renderRevision &+= 1
+    }
+
     @ViewBuilder
     private func mapContainer(interactive: Bool, fullScreen: Bool) -> some View {
         let isPurePurple = (mapStyle == .midnightPurple)
-        let isForcedDark = (mapStyle == .midnightPurple || mapStyle == .night)
+        let isForcedDark = (mapStyle == .midnightPurple || mapStyle == .night || (sharedHost != nil && unifiedStyle.isDark))
         let effectiveIsDark = isForcedDark || colorScheme == .dark
         let hudAccent: Color = isPurePurple ? Color(red: 0.62, green: 0.46, blue: 0.96) : .blue
         let isLandscapeFullScreen = fullScreen && verticalSizeClass == .compact
         ZStack {
-            ChinaRegionsMKMapView(
-                features: features,
-                provinceBaseFeatures: provinceBaseFeatures,
-                worldBorderRings: worldBorderRings,
-                litKeys: currentLitSet,
-                highlightedFeatureID: selectedInfo?.feature.id,
-                fitRegion: sharedRegion.wrappedValue ?? fitRegion,
-                level: level,
-                mapStyle: mapStyle,
-                isEditing: isEditing,
-                isDark: effectiveIsDark,
-                renderRevision: renderRevision,
-                interactive: interactive,
-                captureProxy: captureProxy,
-                onRegionChanged: { reg in
-                    sharedRegion.wrappedValue = reg
+            if sharedHost != nil {
+                ChinaRegionsMKMapView(
+                    features: features,
+                    provinceBaseFeatures: provinceBaseFeatures,
+                    worldBorderRings: worldBorderRings,
+                    litKeys: currentLitSet,
+                    highlightedFeatureID: selectedInfo?.feature.id,
+                    fitRegion: sharedRegion.wrappedValue ?? fitRegion,
+                    level: level,
+                    mapStyle: mapStyle,
+                    unifiedStyle: unifiedStyle,
+                    isEditing: isEditing,
+                    isDark: effectiveIsDark,
+                    renderRevision: renderRevision,
+                    interactive: interactive,
+                    captureProxy: captureProxy,
+                    sharedHost: sharedHost,
+                    onRegionChanged: { reg in
+                        sharedRegion.wrappedValue = reg
+                    }
+                ) { tapped in
+                    handleRegionTap(tapped)
                 }
-            ) { tapped in
-                handleRegionTap(tapped)
+                .frame(width: 0, height: 0)
+            } else {
+                ChinaRegionsMKMapView(
+                    features: features,
+                    provinceBaseFeatures: provinceBaseFeatures,
+                    worldBorderRings: worldBorderRings,
+                    litKeys: currentLitSet,
+                    highlightedFeatureID: selectedInfo?.feature.id,
+                    fitRegion: sharedRegion.wrappedValue ?? fitRegion,
+                    level: level,
+                    mapStyle: mapStyle,
+                    unifiedStyle: unifiedStyle,
+                    isEditing: isEditing,
+                    isDark: effectiveIsDark,
+                    renderRevision: renderRevision,
+                    interactive: interactive,
+                    captureProxy: captureProxy,
+                    sharedHost: nil,
+                    onRegionChanged: { reg in
+                        sharedRegion.wrappedValue = reg
+                    }
+                ) { tapped in
+                    handleRegionTap(tapped)
+                }
+                .ignoresSafeArea(edges: (hideChrome || isLandscapeFullScreen || embeddedInUnifiedMap) ? .all : [])
             }
-            .ignoresSafeArea(edges: (hideChrome || isLandscapeFullScreen) ? .all : (embeddedInUnifiedMap ? .top : []))
 
             if isLoadingLevel {
                 ProgressView("加载\(level.fullTitle)…")
@@ -477,31 +540,59 @@ struct ChinaLightUpSection: View {
         }
         .accessibilityLabel("全国全景视图")
 
-        Menu {
-            ForEach(ChinaMapLayerStyle.allCases) { style in
-                Button {
-                    Haptics.selection()
-                    mapStyleRaw = style.rawValue
-                    showToast("已切换：\(style.title)")
-                } label: {
-                    if mapStyle == style {
-                        Label(style.title, systemImage: "checkmark")
-                    } else {
-                        Label(style.title, systemImage: style.symbol)
+        if sharedHost != nil {
+            Menu {
+                ForEach(UnifiedBaseMapStyle.allCases) { style in
+                    Button {
+                        Haptics.selection()
+                        unifiedStyleRaw = style.rawValue
+                        showToast("已切换：\(style.title)")
+                    } label: {
+                        if unifiedStyle == style {
+                            Label(style.title, systemImage: "checkmark")
+                        } else {
+                            Label(style.title, systemImage: style.symbol)
+                        }
                     }
                 }
+            } label: {
+                Image(systemName: "square.3.layers.3d")
+                    .font(.footnote.weight(.bold))
+                    .foregroundColor(unifiedStyle != .standard ? .white : .primary)
+                    .frame(width: buttonSize, height: buttonSize)
+                    .background(
+                        unifiedStyle != .standard ? AnyShapeStyle(hudAccent) : AnyShapeStyle(.ultraThinMaterial),
+                        in: Circle()
+                    )
             }
-        } label: {
-            Image(systemName: "square.3.layers.3d")
-                .font(.footnote.weight(.bold))
-                .foregroundColor(mapStyle != .standard ? .white : .primary)
-                .frame(width: buttonSize, height: buttonSize)
-                .background(
-                    mapStyle != .standard ? AnyShapeStyle(hudAccent) : AnyShapeStyle(.ultraThinMaterial),
-                    in: Circle()
-                )
+            .accessibilityLabel("切换地图图层")
+        } else {
+            Menu {
+                ForEach(ChinaMapLayerStyle.allCases) { style in
+                    Button {
+                        Haptics.selection()
+                        mapStyleRaw = style.rawValue
+                        showToast("已切换：\(style.title)")
+                    } label: {
+                        if mapStyle == style {
+                            Label(style.title, systemImage: "checkmark")
+                        } else {
+                            Label(style.title, systemImage: style.symbol)
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "square.3.layers.3d")
+                    .font(.footnote.weight(.bold))
+                    .foregroundColor(mapStyle != .standard ? .white : .primary)
+                    .frame(width: buttonSize, height: buttonSize)
+                    .background(
+                        mapStyle != .standard ? AnyShapeStyle(hudAccent) : AnyShapeStyle(.ultraThinMaterial),
+                        in: Circle()
+                    )
+            }
+            .accessibilityLabel("切换地图图层")
         }
-        .accessibilityLabel("切换地图图层")
 
         Button {
             Haptics.selection()
@@ -1426,7 +1517,7 @@ private final class ChinaVectorOverlayView: UIView {
 
 // MARK: - Layout-Aware MKMapView (Prevents Cold-Start Bottom Blank Strip)
 
-private final class SafeChinaMapView: MKMapView {
+final class SafeChinaMapView: MKMapView {
     var pendingInitialRegion: MKCoordinateRegion?
     var onLayout: (() -> Void)?
     private var didApplyInitialLayoutRegion = false
@@ -1453,26 +1544,35 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
     let fitRegion: MKCoordinateRegion?
     let level: ChinaRegionLevel
     let mapStyle: ChinaMapLayerStyle
+    var unifiedStyle: UnifiedBaseMapStyle = .standard
     let isEditing: Bool
     let isDark: Bool
     let renderRevision: Int
     let interactive: Bool
     let captureProxy: ChinaMapCaptureProxy
+    var sharedHost: UnifiedSharedMapHost? = nil
     var onRegionChanged: ((MKCoordinateRegion) -> Void)? = nil
     let onTapFeature: (ChinaGeoFeature) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
-    func makeUIView(context: Context) -> SafeChinaMapView {
-        let map = SafeChinaMapView()
-        let config = MKStandardMapConfiguration(elevationStyle: .flat)
-        config.pointOfInterestFilter = .excludingAll
-        map.preferredConfiguration = config
-        map.overrideUserInterfaceStyle = (mapStyle == .standard) ? .unspecified : .dark
-        map.showsCompass = false
-        map.showsScale = false
-        map.isRotateEnabled = false
-        map.isPitchEnabled = false
+    func makeUIView(context: Context) -> UIView {
+        let map: SafeChinaMapView
+        if let host = sharedHost {
+            map = host.mapView
+            context.coordinator.attachedMap = map
+            UnifiedSharedMapHost.applyStyle(unifiedStyle, to: map, excludingPOIs: true)
+        } else {
+            map = SafeChinaMapView()
+            let config = MKStandardMapConfiguration(elevationStyle: .flat)
+            config.pointOfInterestFilter = .excludingAll
+            map.preferredConfiguration = config
+            map.overrideUserInterfaceStyle = (mapStyle == .standard) ? .unspecified : .dark
+            map.showsCompass = false
+            map.showsScale = false
+            map.isRotateEnabled = false
+            map.isPitchEnabled = false
+        }
         map.isScrollEnabled = interactive
         map.isZoomEnabled = interactive
         map.delegate = context.coordinator
@@ -1492,39 +1592,72 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         tap.cancelsTouchesInView = false
+        context.coordinator.tapGesture = tap
         map.addGestureRecognizer(tap)
 
-        // 等第一次 layoutSubviews 获得真实非零尺寸后再设置 region，避免冷启动底部出现未渲染空白格
-        if let initial = fitRegion {
-            map.pendingInitialRegion = initial
+        if let host = sharedHost, host.hasFramedInitial {
             context.coordinator.hasFramedInitialRegion = true
+            if map.bounds.width > 10 && map.bounds.height > 10 {
+                context.coordinator.redrawVectorOverlay(on: map)
+            }
+        } else if let initial = fitRegion {
+            if sharedHost != nil, map.bounds.width > 10 && map.bounds.height > 10 {
+                map.setRegion(initial, animated: false)
+            } else {
+                map.pendingInitialRegion = initial
+            }
+            context.coordinator.hasFramedInitialRegion = true
+            sharedHost?.hasFramedInitial = true
         } else {
-            map.pendingInitialRegion = MKCoordinateRegion(
+            let fallback = MKCoordinateRegion(
                 center: ChinaMapLayoutConfig.fallbackCenter,
                 span: MKCoordinateSpan(
                     latitudeDelta: ChinaMapLayoutConfig.fallbackLatDelta,
                     longitudeDelta: ChinaMapLayoutConfig.fallbackLonDelta
                 )
             )
+            if sharedHost != nil, map.bounds.width > 10 && map.bounds.height > 10 {
+                map.setRegion(fallback, animated: false)
+            } else {
+                map.pendingInitialRegion = fallback
+            }
+        }
+
+        if sharedHost != nil {
+            let driver = UIView(frame: .zero)
+            driver.isHidden = true
+            driver.isUserInteractionEnabled = false
+            return driver
         }
         return map
     }
 
-    func updateUIView(_ map: SafeChinaMapView, context: Context) {
+    func updateUIView(_ uiView: UIView, context: Context) {
+        guard let map = sharedHost?.mapView ?? (uiView as? SafeChinaMapView) else { return }
         context.coordinator.parent = self
+        if map.delegate !== context.coordinator {
+            map.delegate = context.coordinator
+        }
         captureProxy.mapView = map
-        let desiredUIStyle: UIUserInterfaceStyle = (mapStyle == .standard) ? .unspecified : .dark
-        if map.overrideUserInterfaceStyle != desiredUIStyle {
-            map.overrideUserInterfaceStyle = desiredUIStyle
+        if sharedHost != nil {
+            UnifiedSharedMapHost.applyStyle(unifiedStyle, to: map, excludingPOIs: true)
+        } else {
+            let desiredUIStyle: UIUserInterfaceStyle = (mapStyle == .standard) ? .unspecified : .dark
+            if map.overrideUserInterfaceStyle != desiredUIStyle {
+                map.overrideUserInterfaceStyle = desiredUIStyle
+            }
         }
 
-        if !context.coordinator.hasFramedInitialRegion, let target = fitRegion {
+        if !context.coordinator.hasFramedInitialRegion, !(sharedHost?.hasFramedInitial ?? false), let target = fitRegion {
             context.coordinator.hasFramedInitialRegion = true
+            sharedHost?.hasFramedInitial = true
             if map.bounds.width > 10 && map.bounds.height > 10 {
                 map.setRegion(target, animated: false)
             } else {
                 map.pendingInitialRegion = target
             }
+        } else if sharedHost?.hasFramedInitial == true {
+            context.coordinator.hasFramedInitialRegion = true
         }
 
         let snap = ChinaRenderSnapshot(
@@ -1539,23 +1672,34 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
             isDark: isDark
         )
         context.coordinator.latestSnapshot = snap
-        if context.coordinator.lastRevision != renderRevision || context.coordinator.lastIsDark != isDark || context.coordinator.lastMapStyle != mapStyle {
+        if context.coordinator.lastRevision != renderRevision || context.coordinator.lastIsDark != isDark || context.coordinator.lastMapStyle != mapStyle || context.coordinator.lastUnifiedStyle != unifiedStyle {
             context.coordinator.lastRevision = renderRevision
             context.coordinator.lastIsDark = isDark
             context.coordinator.lastMapStyle = mapStyle
+            context.coordinator.lastUnifiedStyle = unifiedStyle
             context.coordinator.redrawVectorOverlay(on: map)
         }
     }
 
-    static func dismantleUIView(_ map: SafeChinaMapView, coordinator: Coordinator) {
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
         coordinator.isDismantled = true
-        map.onLayout = nil
-        map.delegate = nil
+        if let map = coordinator.attachedMap ?? (uiView as? SafeChinaMapView) {
+            map.onLayout = nil
+            if let tap = coordinator.tapGesture {
+                map.removeGestureRecognizer(tap)
+            }
+            if map.delegate === coordinator {
+                map.delegate = nil
+            }
+        }
+        coordinator.tapGesture = nil
         coordinator.latestSnapshot = ChinaRenderSnapshot(features: [], provinceBaseFeatures: [], worldBorderRings: [], litKeys: [], highlightedID: nil, level: .city, mapStyle: .standard, isEditing: false, isDark: false)
         coordinator.vectorOverlay.removeFromSuperview()
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
+        weak var attachedMap: SafeChinaMapView?
+        weak var tapGesture: UITapGestureRecognizer?
         var parent: ChinaRegionsMKMapView
         var isDismantled = false
         let vectorOverlay = ChinaVectorOverlayView()
@@ -1563,6 +1707,7 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
         var lastRevision = -1
         var lastIsDark = false
         var lastMapStyle: ChinaMapLayerStyle = .standard
+        var lastUnifiedStyle: UnifiedBaseMapStyle = .standard
         var hasFramedInitialRegion = false
 
         init(_ parent: ChinaRegionsMKMapView) {

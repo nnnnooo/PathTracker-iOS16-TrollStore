@@ -21,9 +21,10 @@ enum UnifiedMapMode: String, CaseIterable, Identifiable {
     }
 }
 
-enum PlacesBaseMapStyle: String, CaseIterable, Identifiable {
+enum UnifiedBaseMapStyle: String, CaseIterable, Identifiable {
     case standard
     case night
+    case midnightPurple
     case satellite
     case hybrid
 
@@ -33,6 +34,7 @@ enum PlacesBaseMapStyle: String, CaseIterable, Identifiable {
         switch self {
         case .standard: return "标准地图"
         case .night: return "夜间地图"
+        case .midnightPurple: return "暗紫纯色"
         case .satellite: return "卫星地图"
         case .hybrid: return "混合地图"
         }
@@ -42,10 +44,90 @@ enum PlacesBaseMapStyle: String, CaseIterable, Identifiable {
         switch self {
         case .standard: return "map"
         case .night: return "moon.stars.fill"
+        case .midnightPurple: return "sparkles"
         case .satellite: return "globe.asia.australia.fill"
         case .hybrid: return "square.2.layers.3d.top.filled"
         }
     }
+
+    var isDark: Bool {
+        self != .standard
+    }
+}
+
+@MainActor
+final class UnifiedSharedMapHost {
+    static let styleStorageKey = "wt16.unifiedMap.style"
+    let mapView = SafeChinaMapView()
+    var hasFramedInitial = false
+
+    init() {
+        mapView.showsCompass = false
+        mapView.showsScale = false
+        mapView.isPitchEnabled = false
+        mapView.isRotateEnabled = false
+        mapView.layoutMargins = .zero
+    }
+
+    static func applyStyle(_ style: UnifiedBaseMapStyle, to map: MKMapView, excludingPOIs: Bool) {
+        let desiredUI: UIUserInterfaceStyle = style.isDark ? .dark : .unspecified
+        if map.overrideUserInterfaceStyle != desiredUI {
+            map.overrideUserInterfaceStyle = desiredUI
+        }
+        switch style {
+        case .standard:
+            let desiredFilter: MKPointOfInterestFilter = excludingPOIs ? .excludingAll : .includingAll
+            let needsConfig: Bool
+            if let cur = map.preferredConfiguration as? MKStandardMapConfiguration {
+                needsConfig = cur.emphasisStyle != .default || cur.pointOfInterestFilter != desiredFilter
+            } else {
+                needsConfig = true
+            }
+            if needsConfig {
+                let cfg = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .default)
+                cfg.pointOfInterestFilter = desiredFilter
+                cfg.showsTraffic = false
+                map.preferredConfiguration = cfg
+            }
+        case .night, .midnightPurple:
+            let desiredFilter: MKPointOfInterestFilter = excludingPOIs ? .excludingAll : .includingAll
+            let needsConfig: Bool
+            if let cur = map.preferredConfiguration as? MKStandardMapConfiguration {
+                needsConfig = cur.emphasisStyle != .muted || cur.pointOfInterestFilter != desiredFilter
+            } else {
+                needsConfig = true
+            }
+            if needsConfig {
+                let cfg = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
+                cfg.pointOfInterestFilter = desiredFilter
+                cfg.showsTraffic = false
+                map.preferredConfiguration = cfg
+            }
+        case .satellite:
+            if !(map.preferredConfiguration is MKImageryMapConfiguration) {
+                map.preferredConfiguration = MKImageryMapConfiguration(elevationStyle: .flat)
+            }
+        case .hybrid:
+            let desiredFilter: MKPointOfInterestFilter = excludingPOIs ? .excludingAll : .includingAll
+            let needsConfig: Bool
+            if let cur = map.preferredConfiguration as? MKHybridMapConfiguration {
+                needsConfig = cur.pointOfInterestFilter != desiredFilter
+            } else {
+                needsConfig = true
+            }
+            if needsConfig {
+                let cfg = MKHybridMapConfiguration(elevationStyle: .flat)
+                cfg.pointOfInterestFilter = desiredFilter
+                map.preferredConfiguration = cfg
+            }
+        }
+    }
+}
+
+private struct UnifiedSharedMapCanvas: UIViewRepresentable {
+    let host: UnifiedSharedMapHost
+    func makeUIView(context: Context) -> SafeChinaMapView { host.mapView }
+    func updateUIView(_ uiView: SafeChinaMapView, context: Context) {}
 }
 
 private final class SharedMapRegionBox {
@@ -58,6 +140,7 @@ struct UnifiedMapTabView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var sharedRegionBox = SharedMapRegionBox()
+    @State private var sharedMapHost = UnifiedSharedMapHost()
 
     private var sharedRegionBinding: Binding<MKCoordinateRegion?> {
         Binding(
@@ -77,6 +160,9 @@ struct UnifiedMapTabView: View {
     var body: some View {
         NavigationStack {
             ZStack(alignment: .top) {
+                UnifiedSharedMapCanvas(host: sharedMapHost)
+                    .ignoresSafeArea(edges: .all)
+
                 Group {
                     switch mode {
                     case .regions:
@@ -84,14 +170,19 @@ struct UnifiedMapTabView: View {
                             isFullScreen: .constant(true),
                             hideChrome: .constant(isLandscape),
                             embeddedInUnifiedMap: true,
-                            sharedRegion: sharedRegionBinding
+                            sharedRegion: sharedRegionBinding,
+                            sharedHost: sharedMapHost
                         )
                     case .places:
-                        RondPlacesMapContent(sharedRegion: sharedRegionBinding)
+                        RondPlacesMapContent(
+                            sharedRegion: sharedRegionBinding,
+                            sharedHost: sharedMapHost
+                        )
                     case .routes:
                         AllRoutesMapScreen(
                             embeddedInUnifiedMap: true,
-                            sharedRegion: sharedRegionBinding
+                            sharedRegion: sharedRegionBinding,
+                            sharedHost: sharedMapHost
                         )
                     }
                 }
@@ -237,11 +328,12 @@ private enum PlacesEntityCache {
 
 private struct RondPlacesMapContent: View {
     @Binding var sharedRegion: MKCoordinateRegion?
+    let sharedHost: UnifiedSharedMapHost
 
     @EnvironmentObject private var store: DataStore
     @EnvironmentObject private var engine: LocationEngine
     @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @AppStorage("wt16.placesMap.style") private var mapStyleRaw: String = PlacesBaseMapStyle.standard.rawValue
+    @AppStorage(UnifiedSharedMapHost.styleStorageKey) private var mapStyleRaw: String = UnifiedBaseMapStyle.standard.rawValue
 
     @State private var entities: [MapPlaceEntity] = PlacesEntityCache.entities
     @State private var cachedTrackLines: [PlacesTrackLine] = PlacesEntityCache.trackLines
@@ -269,8 +361,8 @@ private struct RondPlacesMapContent: View {
     @State private var focusCoordinate: CLLocationCoordinate2D?
     @State private var focusToken = 0
 
-    private var mapStyle: PlacesBaseMapStyle {
-        PlacesBaseMapStyle(rawValue: mapStyleRaw) ?? .standard
+    private var mapStyle: UnifiedBaseMapStyle {
+        UnifiedBaseMapStyle(rawValue: mapStyleRaw) ?? .standard
     }
 
     private var isLandscape: Bool {
@@ -296,6 +388,7 @@ private struct RondPlacesMapContent: View {
     var body: some View {
         ZStack {
             RondPlacesClusterMKMapView(
+                sharedHost: sharedHost,
                 entities: filteredEntities,
                 trackLines: showTracksOverlay ? cachedTrackLines : [],
                 mapStyle: mapStyle,
@@ -315,7 +408,7 @@ private struct RondPlacesMapContent: View {
                     activeSheet = .placeRule(entity)
                 }
             )
-            .ignoresSafeArea(edges: isLandscape ? .all : .top)
+            .frame(width: 0, height: 0)
 
             if isLoading && entities.isEmpty {
                 ProgressView("整理地点中…")
@@ -367,7 +460,7 @@ private struct RondPlacesMapContent: View {
 
                 Spacer()
             }
-            .environment(\.colorScheme, (mapStyle == .night || mapStyle == .satellite || mapStyle == .hybrid) ? .dark : .light)
+            .environment(\.colorScheme, mapStyle.isDark ? .dark : .light)
         }
         .task(id: store.placesRevision) {
             await rebuildEntities()
@@ -470,7 +563,7 @@ private struct RondPlacesMapContent: View {
         .accessibilityLabel("查看全部地点")
 
         Menu {
-            ForEach(PlacesBaseMapStyle.allCases) { style in
+            ForEach(UnifiedBaseMapStyle.allCases) { style in
                 Button {
                     Haptics.selection()
                     mapStyleRaw = style.rawValue
@@ -824,9 +917,10 @@ private final class GridClusterAnnotation: NSObject, DiffablePlaceAnnotation {
 }
 
 private struct RondPlacesClusterMKMapView: UIViewRepresentable {
+    let sharedHost: UnifiedSharedMapHost
     let entities: [MapPlaceEntity]
     let trackLines: [PlacesTrackLine]
-    let mapStyle: PlacesBaseMapStyle
+    let mapStyle: UnifiedBaseMapStyle
     let isLandscape: Bool
     let initialRegion: MKCoordinateRegion?
     let recenterToken: Int
@@ -840,30 +934,43 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(onSelectEntity: onSelectEntity) }
 
-    func makeUIView(context: Context) -> MKMapView {
-        let map = MKMapView()
+    func makeUIView(context: Context) -> UIView {
+        let map = sharedHost.mapView
+        context.coordinator.attachedMap = map
         map.delegate = context.coordinator
-        map.showsCompass = false
-        map.showsScale = false
-        map.isPitchEnabled = false
+        map.isScrollEnabled = true
+        map.isZoomEnabled = true
         map.showsUserLocation = true
-        map.layoutMargins = .zero
-        applyStyle(mapStyle, to: map)
+        UnifiedSharedMapHost.applyStyle(mapStyle, to: map, excludingPOIs: false)
         captureProxy.mapView = map
 
-        if let reg = initialRegion,
-           CLLocationCoordinate2DIsValid(reg.center),
-           !(abs(reg.center.latitude) < 1.0 && abs(reg.center.longitude) < 1.0),
-           reg.span.longitudeDelta < 95.0 {
+        if sharedHost.hasFramedInitial {
+            context.coordinator.didFrameInitial = true
+        } else if let reg = initialRegion,
+                  CLLocationCoordinate2DIsValid(reg.center),
+                  !(abs(reg.center.latitude) < 1.0 && abs(reg.center.longitude) < 1.0),
+                  reg.span.longitudeDelta < 95.0 {
             map.setRegion(reg, animated: false)
             context.coordinator.didFrameInitial = true
+            sharedHost.hasFramedInitial = true
         }
-        return map
+
+        let driver = UIView(frame: .zero)
+        driver.isHidden = true
+        driver.isUserInteractionEnabled = false
+        return driver
     }
 
-    func updateUIView(_ map: MKMapView, context: Context) {
+    func updateUIView(_ driver: UIView, context: Context) {
+        let map = sharedHost.mapView
+        if map.delegate !== context.coordinator {
+            map.delegate = context.coordinator
+        }
+        if !map.showsUserLocation {
+            map.showsUserLocation = true
+        }
         captureProxy.mapView = map
-        applyStyle(mapStyle, to: map)
+        UnifiedSharedMapHost.applyStyle(mapStyle, to: map, excludingPOIs: false)
         context.coordinator.onRegionChanged = onRegionChanged
         context.coordinator.onSelectEntity = onSelectEntity
 
@@ -882,13 +989,16 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             context.coordinator.lastEntitySig = sig
             context.coordinator.setEntities(entities)
 
-            if !context.coordinator.didFrameInitial, !context.coordinator.allBoundingRect.isNull {
+            if !sharedHost.hasFramedInitial && !context.coordinator.didFrameInitial, !context.coordinator.allBoundingRect.isNull {
                 context.coordinator.didFrameInitial = true
+                sharedHost.hasFramedInitial = true
                 map.setVisibleMapRect(
                     context.coordinator.allBoundingRect,
                     edgePadding: overviewPadding,
                     animated: false
                 )
+            } else {
+                context.coordinator.didFrameInitial = true
             }
             context.coordinator.reclusterVisible(on: map, force: true)
         }
@@ -933,42 +1043,21 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         }
     }
 
-    private func applyStyle(_ style: PlacesBaseMapStyle, to map: MKMapView) {
-        switch style {
-        case .standard:
-            if map.overrideUserInterfaceStyle != .unspecified { map.overrideUserInterfaceStyle = .unspecified }
-            if !(map.preferredConfiguration is MKStandardMapConfiguration) {
-                let cfg = MKStandardMapConfiguration(elevationStyle: .flat)
-                map.preferredConfiguration = cfg
-            }
-        case .night:
-            if map.overrideUserInterfaceStyle != .dark { map.overrideUserInterfaceStyle = .dark }
-            if !(map.preferredConfiguration is MKStandardMapConfiguration) {
-                let cfg = MKStandardMapConfiguration(elevationStyle: .flat)
-                map.preferredConfiguration = cfg
-            }
-        case .satellite:
-            if map.overrideUserInterfaceStyle != .dark { map.overrideUserInterfaceStyle = .dark }
-            if !(map.preferredConfiguration is MKImageryMapConfiguration) {
-                map.preferredConfiguration = MKImageryMapConfiguration(elevationStyle: .flat)
-            }
-        case .hybrid:
-            if map.overrideUserInterfaceStyle != .dark { map.overrideUserInterfaceStyle = .dark }
-            if !(map.preferredConfiguration is MKHybridMapConfiguration) {
-                map.preferredConfiguration = MKHybridMapConfiguration(elevationStyle: .flat)
+    static func dismantleUIView(_ driver: UIView, coordinator: Coordinator) {
+        coordinator.isDismantled = true
+        coordinator.onRegionChanged = nil
+        if let map = coordinator.attachedMap {
+            map.removeOverlays(map.overlays)
+            map.removeAnnotations(map.annotations)
+            map.showsUserLocation = false
+            if map.delegate === coordinator {
+                map.delegate = nil
             }
         }
     }
 
-    static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
-        coordinator.isDismantled = true
-        coordinator.onRegionChanged = nil
-        map.removeOverlays(map.overlays)
-        map.removeAnnotations(map.annotations)
-        map.delegate = nil
-    }
-
     final class Coordinator: NSObject, MKMapViewDelegate {
+        weak var attachedMap: MKMapView?
         var onSelectEntity: (MapPlaceEntity) -> Void
         var onRegionChanged: ((MKCoordinateRegion) -> Void)?
         var isDismantled = false
