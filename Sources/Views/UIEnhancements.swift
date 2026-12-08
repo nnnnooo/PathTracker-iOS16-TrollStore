@@ -78,7 +78,7 @@ struct GPSSignalBadge: View {
         }
         .buttonStyle(.plain)
         .background(
-            AlwaysPopoverAnchor(trigger: popoverTrigger, layoutTrigger: showHelp, width: 268) {
+            AlwaysPopoverAnchor(trigger: popoverTrigger, layoutTrigger: showHelp, width: 286) {
                 GPSSignalPopoverContent(
                     location: location,
                     level: level,
