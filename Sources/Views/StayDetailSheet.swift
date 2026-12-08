@@ -1051,9 +1051,9 @@ private struct StayChangePlaceSheet: View {
             let name = s.displayName
             guard name != "未知地点" else { continue }
             if let idx = clusters.firstIndex(where: { c in
-                guard abs(c.lat - s.latitude) < 0.0025 && abs(c.lon - s.longitude) < 0.0025 else { return false }
+                guard c.name == name, abs(c.lat - s.latitude) < 0.0025, abs(c.lon - s.longitude) < 0.0025 else { return false }
                 let d = fastMeters(lat1: c.lat, lon1: c.lon, lat2: s.latitude, lon2: s.longitude)
-                return d <= 70 || (c.name == name && d <= 250)
+                return d <= 250
             }) {
                 if !clusters[idx].isActiveRule {
                     clusters[idx].visits += 1
@@ -1241,12 +1241,16 @@ private struct StayChangePlaceSheet: View {
                     Divider()
 
                     // 内嵌可缩放、可直接点选商户或长按落点的交互小地图 + 右上角一键全屏按钮
+                    let matchedRule = store.placeRule(for: stay)
+                    let ruleCircleCenter = matchedRule?.coordinate ?? stay.coordinate
+                    let ruleCircleRadius = matchedRule?.radius ?? 150
                     ZStack(alignment: .topTrailing) {
                         RondPOIPickerMKMapView(
                             originCoordinate: stay.coordinate,
                             originTitle: stay.displayName,
                             originSubtitle: originSub,
-                            originRadius: store.placeRule(for: stay)?.radius ?? 150,
+                            originRadius: ruleCircleRadius,
+                            circleCenter: ruleCircleCenter,
                             onLookupStart: {
                                 isInlineMapLookingUp = true
                             },
@@ -1260,7 +1264,8 @@ private struct StayChangePlaceSheet: View {
                         NavigationLink {
                             MapPOIPickerSheet(
                                 stay: stay,
-                                currentRadius: store.placeRule(for: stay)?.radius ?? 150,
+                                currentRadius: ruleCircleRadius,
+                                circleCenter: ruleCircleCenter,
                                 isPushed: true
                             ) { picked in
                                 selected = picked
@@ -1562,6 +1567,7 @@ private struct MapPOIPickerSheet: View {
     @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
     let stay: Stay
     let currentRadius: Double
+    var circleCenter: CLLocationCoordinate2D? = nil
     /// true 表示由 NavigationLink push 展示（不再自带 NavigationStack）
     var isPushed: Bool = false
     let onPick: (PlaceCandidate) -> Void
@@ -1587,6 +1593,7 @@ private struct MapPOIPickerSheet: View {
                     originTitle: stay.displayName,
                     originSubtitle: [stay.cityDistrictText ?? stay.city, stay.district == nil ? stay.region : nil].compactMap { $0?.nilIfEmpty }.removingDuplicates().joined(separator: " "),
                     originRadius: currentRadius,
+                    circleCenter: circleCenter,
                     onLookupStart: {
                         isLookingUp = true
                     },
@@ -1685,6 +1692,7 @@ private struct RondPOIPickerMKMapView: UIViewRepresentable {
     let originTitle: String
     let originSubtitle: String
     let originRadius: Double
+    var circleCenter: CLLocationCoordinate2D? = nil
     let onLookupStart: () -> Void
     let onSelect: (PlaceCandidate) -> Void
 
@@ -1702,7 +1710,8 @@ private struct RondPOIPickerMKMapView: UIViewRepresentable {
         map.delegate = context.coordinator
 
         let centerOnMap = originCoordinate.onMap
-        let circle = StyledRadiusCircle(center: centerOnMap, radius: originRadius)
+        let circleCenterOnMap = (circleCenter ?? originCoordinate).onMap
+        let circle = StyledRadiusCircle(center: circleCenterOnMap, radius: originRadius)
         circle.isActiveRule = true
         map.addOverlay(circle)
 
@@ -2164,11 +2173,11 @@ struct PlaceRuleEditorSheet: View {
         let activeRule = ruleID.flatMap { id in store.placeRules.first(where: { $0.id == id && $0.isActive }) }
         return store.stays.filter { item in
             if item.id == stay.id { return true }
-            if let seed = preMatchedStayIDs, seed.contains(item.id) { return true }
             if let activeRule {
                 return item.location.distance(from: activeRule.location) <= activeRule.radius
             }
             let d = item.location.distance(from: centerLoc)
+            if let seed = preMatchedStayIDs, seed.contains(item.id), d <= max(radius, 140) { return true }
             return item.displayName == targetName && d <= max(radius, 140)
         }
         .sorted { $0.arrival > $1.arrival }

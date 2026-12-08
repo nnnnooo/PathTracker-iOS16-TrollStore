@@ -1800,11 +1800,11 @@ struct PlaceVisitsListView: View {
             CLLocation(latitude: $0.latitude, longitude: $0.longitude).distance(from: centerLoc) <= max($0.radius, 50)
         }
         return store.stays.filter { item in
-            if seedStayIDs.contains(item.id) { return true }
             let d = item.location.distance(from: centerLoc)
             if let activeRule {
                 return item.location.distance(from: activeRule.location) <= activeRule.radius
             }
+            if seedStayIDs.contains(item.id) && d <= max(radius, 140) { return true }
             return item.displayName == placeTitle && d <= max(radius, 140)
         }
         .sorted { $0.arrival > $1.arrival }
