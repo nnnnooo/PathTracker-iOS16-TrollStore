@@ -1394,7 +1394,7 @@ private struct TimelineStayRow: View {
     @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
     private var isHere: Bool { stay.departure == nil }
     private var isInstantPhotoStay: Bool {
-        stay.isFromPhotos && (stay.departure.map { abs($0.timeIntervalSince(stay.arrival)) < 1 } ?? false)
+        stay.isFromPhotos && stay.duration <= 60
     }
     private var tint: Color { stay.categoryDisplayTint }
 
