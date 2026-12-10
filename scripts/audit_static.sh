@@ -103,6 +103,8 @@ re_content_unavailable = re.compile(r'\bContentUnavailableView\b')
 re_scroll_bounce = re.compile(r'\.scrollBounceBehavior\s*\(')
 re_tipkit = re.compile(r'\bTipKit\b')
 re_short_modal_sleep = re.compile(r'Task\.sleep\s*\(\s*nanoseconds:\s*(80_000_000|120_000_000)\s*\)')
+# 丢弃 sqlite3_step 返回值的裸语句：写库失败时内存仍会被更新，造成"UI 显示已保存但重启后数据消失"
+re_bare_sqlite_step = re.compile(r'^\s*sqlite3_step\s*\(')
 
 for path in swift_files:
     rel = os.path.relpath(path, root)
@@ -150,7 +152,11 @@ for path in swift_files:
             if re_tipkit.search(code):
                 errors.append((rel, line_no, "iOS 16 兼容红线: TipKit 仅支持 iOS 17+"))
 
-        # 3. iOS 16 SwiftUI known traps
+        # 3. 数据安全红线：sqlite3_step 的返回值必须被检查
+        if re_bare_sqlite_step.search(code):
+            errors.append((rel, line_no, "数据安全红线: sqlite3_step(...) 的返回值被丢弃，写库失败时内存仍会更新（UI 显示已保存但重启后数据消失）。请改为 guard/if 判断 SQLITE_DONE，或加 // audit-ignore: 原因"))
+
+        # 4. iOS 16 SwiftUI known traps
         if ".repeatForever" in code and (base == "TodayView.swift" or file_has_nav_stack):
             errors.append((rel, line_no, "iOS 16 SwiftUI 坑位: TodayView / NavigationStack 内禁止使用 .repeatForever 动画（易触发导航/交互锁死）"))
 

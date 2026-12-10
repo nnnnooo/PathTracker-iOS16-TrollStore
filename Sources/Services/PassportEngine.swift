@@ -161,8 +161,8 @@ struct SeededRandom {
 
 // MARK: - Core Stamp Model
 
-struct PassportStamp: Identifiable, Hashable, Sendable {
-    enum Kind: String, Sendable { case entry, exit, province, city, special, set }
+struct PassportStamp: Identifiable, Hashable, Sendable, Codable {
+    enum Kind: String, Sendable, Codable { case entry, exit, province, city, special, set }
 
     let id: String
     let kind: Kind

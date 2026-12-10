@@ -326,12 +326,22 @@ struct AllRoutesMapScreen: View {
 
     @State private var selectedPlace: RoutePlace?
     @State private var activeSheet: ActiveSheet?
-    @State private var allLines: [AtlasLine] = []
-    @State private var allPlaces: [RoutePlace] = []
-    @State private var isLoaded = false
+    @State private var allLines: [AtlasLine] = RoutesAtlasCache.lines
+    @State private var allPlaces: [RoutePlace] = RoutesAtlasCache.places
+    @State private var isLoaded = !RoutesAtlasCache.lines.isEmpty
+    @State private var cachedShown: [AtlasLine] = RoutesAtlasCache.lines
+    @State private var cachedPastYears: [Int] = RoutesAtlasCache.pastYears
+    @State private var cachedAvailableKinds: [RouteKind] = RoutesAtlasCache.availableKinds
+    @State private var cachedDaysCount: Int = RoutesAtlasCache.daysCount
+    @State private var cachedTotalDistanceText: String = RoutesAtlasCache.totalDistanceText
     @State private var landscapeControlsCollapsed = false
     @State private var recenterToken = 0
     @State private var captureProxy = RoutesMapCaptureProxy()
+    #if DEBUG
+    @State private var tuningToken: String = AtlasTuningStore.signature
+    #else
+    private let tuningToken: String = ""
+    #endif
 
     private var unifiedStyle: UnifiedBaseMapStyle {
         UnifiedBaseMapStyle(rawValue: unifiedStyleRaw) ?? .standard
@@ -379,17 +389,7 @@ struct AllRoutesMapScreen: View {
         isDarkMap ? Color.white.opacity(0.12) : Color.primary.opacity(0.08)
     }
 
-    private var inScope: [AtlasLine] {
-        let interval = span.interval()
-        return everything.filter { line in
-            (interval.map { line.start >= $0.start && line.start < $0.end } ?? true)
-                && (selectedPlace?.contains(line) ?? true)
-        }
-    }
-
-    private var shown: [AtlasLine] {
-        inScope.filter { kind.includes($0.mode) }
-    }
+    private var shown: [AtlasLine] { cachedShown }
 
     private var liveLine: AtlasLine? {
         let pts = engine.pendingPoints
@@ -415,28 +415,12 @@ struct AllRoutesMapScreen: View {
         allLines + (liveLine.map { [$0] } ?? [])
     }
 
-    private var pastYears: [Int] {
-        let cal = Calendar.current
-        let current = cal.component(.year, from: Date())
-        return Set(allLines.map { cal.component(.year, from: $0.start) })
-            .filter { $0 != current }
-            .sorted(by: >)
-    }
+    private var pastYears: [Int] { cachedPastYears }
+    private var availableKinds: [RouteKind] { cachedAvailableKinds }
+    private var daysCount: Int { cachedDaysCount }
+    private var totalDistanceText: String { cachedTotalDistanceText }
 
-    private var availableKinds: [RouteKind] {
-        let pool = inScope
-        return RouteKind.allCases.filter { k in
-            k == .all || pool.contains { k.includes($0.mode) }
-        }
-    }
-
-    private var daysCount: Int {
-        let cal = Calendar.current
-        return Set(shown.map { cal.startOfDay(for: $0.start) }).count
-    }
-
-    private var totalDistanceText: String {
-        let meters = shown.reduce(0.0) { $0 + $1.distance }
+    private static func formatDistance(_ meters: Double) -> String {
         let km = meters / 1000.0
         if km >= 100 {
             let formatted = NumberFormatter.localizedString(from: NSNumber(value: Int(km.rounded())), number: .decimal)
@@ -445,6 +429,50 @@ struct AllRoutesMapScreen: View {
             return String(format: "%.1f 公里", km)
         }
         return "\(Int(meters.rounded())) 米"
+    }
+
+    private func recomputeFilteredSummary() {
+        // ⚠️ 原来这里要跑 6 遍全量：`scopeLines` 过滤、`filtered` 过滤、`years` 的 map、
+        // `kinds` 对 6 个枚举各做一次 `scopeLines.contains`（6×n）、`days` 的 map、再加一次 reduce。
+        // 这个函数挂在 span / kind / selectedPlace / pendingPoints.count 四个 onChange 上，
+        // 录制中每来一个新点就会整段重跑，是「打开地图后一直掉帧」的主要来源之一。
+        // 现在压成**两遍**：一遍扫 pool 得出 scope/filtered/天数/里程/出现的交通方式，
+        // 一遍扫 allLines 得年份；`kinds` 改为查已出现的 mode 集合，不再 6×n 线性扫。
+        let pool = everything
+        let interval = span.interval()
+        let cal = Calendar.current
+
+        var scopeLines: [AtlasLine] = []
+        var filtered: [AtlasLine] = []
+        var days = Set<Date>()
+        var totalDistance = 0.0
+        var modesInScope = Set<MovementMode>()
+
+        for line in pool {
+            if let interval, !(line.start >= interval.start && line.start < interval.end) { continue }
+            if let place = selectedPlace, !place.contains(line) { continue }
+            scopeLines.append(line)
+            modesInScope.insert(line.mode)
+            guard kind.includes(line.mode) else { continue }
+            filtered.append(line)
+            days.insert(cal.startOfDay(for: line.start))
+            totalDistance += line.distance
+        }
+
+        let currentYear = cal.component(.year, from: Date())
+        var yearSet = Set<Int>()
+        for line in allLines {
+            let y = cal.component(.year, from: line.start)
+            if y != currentYear { yearSet.insert(y) }
+        }
+
+        cachedShown = filtered
+        cachedPastYears = yearSet.sorted(by: >)
+        cachedAvailableKinds = RouteKind.allCases.filter { k in
+            k == .all || modesInScope.contains { k.includes($0) }
+        }
+        cachedDaysCount = days.count
+        cachedTotalDistanceText = Self.formatDistance(totalDistance)
     }
 
     private var rangeText: String? {
@@ -502,65 +530,91 @@ struct AllRoutesMapScreen: View {
         ZStack {
             if sharedHost == nil {
                 (isDarkMap ? Color.black : Color(.systemBackground)).ignoresSafeArea(edges: mapSafeEdges)
+            } else {
+                // 撑满全屏且不拦截手势，避免 ZStack 仅含 0x0 驱动视图时塌缩到屏幕正中导致 .overlay 按钮错位。
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false)
             }
 
-            if isLoaded {
-                if sharedHost != nil {
-                    AllRoutesMKMapView(
-                        lines: shown,
-                        kind: kind,
-                        focus: "\(span)|\(selectedPlace?.id ?? "")",
-                        fitsWhole: span.fitsWhole || selectedPlace != nil,
-                        everywhere: allLines,
-                        mapStyle: mapStyle,
-                        unifiedStyle: unifiedStyle,
-                        isLightMap: isLightMap,
-                        initialRegion: sharedRegion.wrappedValue,
-                        recenterToken: recenterToken,
-                        captureProxy: captureProxy,
-                        sharedHost: sharedHost,
+            // ⚠️ 地图**不能**被 isLoaded 挡住。原来的写法是 `if isLoaded { 地图 } else { 转圈 }`，
+            // 冷启动时 RoutesAtlasCache 为空 → isLoaded=false → 地图压根没被创建，
+            // 必须等 buildAtlasLines() 把全部轨迹简化完才出现。表现为「打开地图先是空白网格 +
+            // 一直转圈」，瓦片下载也被整段推迟。
+            // 现在地图无条件渲染（空数据也先出来，瓦片立刻开始加载），转圈降级为一个小浮层。
+            if sharedHost != nil {
+                AllRoutesMKMapView(
+                    lines: shown,
+                    kind: kind,
+                    focus: "\(span)|\(selectedPlace?.id ?? "")",
+                    fitsWhole: span.fitsWhole || selectedPlace != nil,
+                    everywhere: allLines,
+                    mapStyle: mapStyle,
+                    unifiedStyle: unifiedStyle,
+                    isLightMap: isLightMap,
+                    initialRegion: sharedRegion.wrappedValue,
+                    recenterToken: recenterToken,
+                    tuningToken: tuningToken,
+                    captureProxy: captureProxy,
+                    sharedHost: sharedHost,
                         onRegionChanged: { reg in
                             sharedRegion.wrappedValue = reg
                         }
                     )
                     .frame(width: 0, height: 0)
-                } else {
-                    AllRoutesMKMapView(
-                        lines: shown,
-                        kind: kind,
-                        focus: "\(span)|\(selectedPlace?.id ?? "")",
-                        fitsWhole: span.fitsWhole || selectedPlace != nil,
-                        everywhere: allLines,
-                        mapStyle: mapStyle,
-                        unifiedStyle: unifiedStyle,
-                        isLightMap: isLightMap,
-                        initialRegion: sharedRegion.wrappedValue,
-                        recenterToken: recenterToken,
-                        captureProxy: captureProxy,
-                        sharedHost: nil,
-                        onRegionChanged: { reg in
-                            sharedRegion.wrappedValue = reg
-                        }
-                    )
-                    .ignoresSafeArea(edges: mapSafeEdges)
-                }
+            } else {
+                AllRoutesMKMapView(
+                    lines: shown,
+                    kind: kind,
+                    focus: "\(span)|\(selectedPlace?.id ?? "")",
+                    fitsWhole: span.fitsWhole || selectedPlace != nil,
+                    everywhere: allLines,
+                    mapStyle: mapStyle,
+                    unifiedStyle: unifiedStyle,
+                    isLightMap: isLightMap,
+                    initialRegion: sharedRegion.wrappedValue,
+                    recenterToken: recenterToken,
+                    tuningToken: tuningToken,
+                    captureProxy: captureProxy,
+                    sharedHost: nil,
+                    onRegionChanged: { reg in
+                        sharedRegion.wrappedValue = reg
+                    }
+                )
+                .ignoresSafeArea(edges: mapSafeEdges)
+            }
 
+            // 空态只在**已加载完**且确实没有可画的东西时才显示；
+            // 加载中不能显示空态（那会让人以为「没有轨迹」而不是「还在算」）。
+            if isLoaded {
                 if shown.isEmpty {
                     emptyOverlay
                 }
             } else {
-                VStack(spacing: 12) {
+                VStack(spacing: 10) {
                     ProgressView().tint(ctrlPrimary)
                     Text("正在整理全部路线…")
                         .font(.footnote)
                         .foregroundColor(ctrlSecondary)
                 }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
         }
         .environment(\.colorScheme, isDarkMap ? .dark : .light)
         .overlay(alignment: .top) {
             topHeader
         }
+        #if DEBUG
+        .overlay(alignment: .topLeading) {
+            if isLoaded {
+                AtlasTuningPanel(token: $tuningToken)
+                    .padding(.leading, 12)
+                    .padding(.top, isLandscape ? (embeddedInUnifiedMap ? 46 : 54) : (embeddedInUnifiedMap ? 116 : 64))
+            }
+        }
+        #endif
         .overlay(alignment: .bottom) {
             if isLoaded {
                 VStack(spacing: 8) {
@@ -605,8 +659,17 @@ struct AllRoutesMapScreen: View {
                 )
             }
         }
-        .task(id: "\(store.chunks.count)|\(store.stays.count)") {
+        .task(id: currentDataSignature) {
             await buildAtlasLines()
+        }
+        .onAppear {
+            if isLoaded { recomputeFilteredSummary() }
+        }
+        .onChange(of: span) { _ in recomputeFilteredSummary() }
+        .onChange(of: selectedPlace?.id) { _ in recomputeFilteredSummary() }
+        .onChange(of: kind) { _ in recomputeFilteredSummary() }
+        .onChange(of: engine.pendingPoints.count) { _ in
+            if engine.isRecording { recomputeFilteredSummary() }
         }
         #if DEBUG
         .debugPerfTrackPage("走过的路")
@@ -1356,28 +1419,51 @@ struct AllRoutesMapScreen: View {
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
     }
 
+    private var currentDataSignature: String {
+        let cFirst = store.chunks.first?.id.uuidString ?? ""
+        let cLast = store.chunks.last?.id.uuidString ?? ""
+        let cMode = store.chunks.last?.modeRaw ?? ""
+        let sFirst = store.stays.first?.id.uuidString ?? ""
+        return "\(store.chunks.count)|\(cFirst)|\(cLast)|\(cMode)|\(store.stays.count)|\(sFirst)"
+    }
+
     private func buildAtlasLines() async {
+        let sig = currentDataSignature
+        if RoutesAtlasCache.signature == sig, !RoutesAtlasCache.lines.isEmpty {
+            allLines = RoutesAtlasCache.lines
+            allPlaces = RoutesAtlasCache.places
+            isLoaded = true
+            recomputeFilteredSummary()
+            return
+        }
         let chunks = store.chunks
         let stays = store.stays
         let built = await Task.detached(priority: .userInitiated) { () -> ([AtlasLine], [RoutePlace]) in
             let lines = chunks.compactMap { chunk -> AtlasLine? in
                 let pts = chunk.points
                 guard pts.count >= 2 else { return nil }
-                let street = pts.simplified(tolerance: 12).map { $0.coordinate.onMap }
-                let city = pts.simplified(tolerance: 60).map { $0.coordinate.onMap }
-                let country = pts.simplified(tolerance: 400).map { $0.coordinate.onMap }
-                guard street.count >= 2 else { return nil }
-                let lats = street.map(\.latitude)
-                let lons = street.map(\.longitude)
+                // ⚠️ 逐级简化：city / country 从**上一级已简化的结果**再简化，
+                // 而不是各自对原始点独立跑一遍 Douglas-Peucker。
+                // 原来每段要跑 3 次全量 DP；现在只有 street 那次碰原始点，
+                // 后两级输入已经小了一到两个数量级。容差是逐级放大的，
+                // 视觉结果与原来几乎一致，但耗时大幅下降。
+                let streetPts = pts.simplified(tolerance: 12)
+                guard streetPts.count >= 2 else { return nil }
+                let cityPts = streetPts.simplified(tolerance: 60)
+                let countryPts = cityPts.simplified(tolerance: 400)
+                let street = streetPts.map { $0.coordinate.onMap }
+                let city = cityPts.map { $0.coordinate.onMap }
+                let country = countryPts.map { $0.coordinate.onMap }
                 return AtlasLine(
                     id: chunk.id.uuidString,
                     start: chunk.startDate,
                     distance: chunk.distance,
                     mode: chunk.mode,
-                    minLat: lats.min() ?? 0,
-                    maxLat: lats.max() ?? 0,
-                    minLon: lons.min() ?? 0,
-                    maxLon: lons.max() ?? 0,
+                    // chunk 自带包围盒，直接用，不必再对坐标做 4 次 map + min/max。
+                    minLat: chunk.minLatitude,
+                    maxLat: chunk.maxLatitude,
+                    minLon: chunk.minLongitude,
+                    maxLon: chunk.maxLongitude,
                     countryCoords: country.count >= 2 ? country : street,
                     cityCoords: city.count >= 2 ? city : street,
                     streetCoords: street
@@ -1390,6 +1476,15 @@ struct AllRoutesMapScreen: View {
         allLines = built.0
         allPlaces = built.1
         isLoaded = true
+        recomputeFilteredSummary()
+        RoutesAtlasCache.signature = sig
+        RoutesAtlasCache.lines = built.0
+        RoutesAtlasCache.places = built.1
+        RoutesAtlasCache.pastYears = cachedPastYears
+        RoutesAtlasCache.availableKinds = cachedAvailableKinds
+        RoutesAtlasCache.daysCount = cachedDaysCount
+        RoutesAtlasCache.totalDistanceText = cachedTotalDistanceText
+        RoutesAtlasCache.countryOverlayCache.removeAll()
     }
 
     private func openInlineRangePicker() {
@@ -1643,6 +1738,18 @@ private struct RouteVisitListSheet: View {
     }
 }
 
+@MainActor
+private enum RoutesAtlasCache {
+    static var signature: String = ""
+    static var lines: [AllRoutesMapScreen.AtlasLine] = []
+    static var places: [RoutePlace] = []
+    static var pastYears: [Int] = []
+    static var availableKinds: [AllRoutesMapScreen.RouteKind] = AllRoutesMapScreen.RouteKind.allCases
+    static var daysCount: Int = 0
+    static var totalDistanceText: String = "0 米"
+    static var countryOverlayCache: [String: [MKOverlay]] = [:]
+}
+
 // MARK: - Multi-Layer Glowing MKMapView
 
 private struct AllRoutesMKMapView: UIViewRepresentable {
@@ -1656,6 +1763,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
     let isLightMap: Bool
     let initialRegion: MKCoordinateRegion?
     let recenterToken: Int
+    var tuningToken: String = ""
     let captureProxy: RoutesMapCaptureProxy
     var sharedHost: UnifiedSharedMapHost? = nil
     var onRegionChanged: ((MKCoordinateRegion) -> Void)? = nil
@@ -1713,7 +1821,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
             applyMapStyle(mapStyle, to: map)
         }
         context.coordinator.onRegionChanged = onRegionChanged
-        context.coordinator.update(map, lines: lines, kind: kind, isLightMap: isLightMap, focus: focus, fitsWhole: fitsWhole, everywhere: everywhere, recenterToken: recenterToken)
+        context.coordinator.update(map, lines: lines, kind: kind, isLightMap: isLightMap, focus: focus, fitsWhole: fitsWhole, everywhere: everywhere, recenterToken: recenterToken, tuningToken: tuningToken)
         if sharedHost != nil && (!lines.isEmpty || !everywhere.isEmpty) {
             sharedHost?.hasFramedInitial = true
         }
@@ -1751,7 +1859,12 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         coordinator.isDismantled = true
         coordinator.onRegionChanged = nil
         if let map = coordinator.attachedMap ?? (uiView as? MKMapView) {
-            map.removeOverlays(map.overlays)
+            // 只移除本 coordinator 加过的覆盖层。三模式共享同一个 MKMapView，
+            // 无条件 map.removeOverlays(map.overlays) 会把别的模式刚画好的图层一起删掉，
+            // 表现为「轨迹 → 地点 → 轨迹」后轨迹消失。
+            if !coordinator.appliedOverlays.isEmpty {
+                map.removeOverlays(coordinator.appliedOverlays)
+            }
             if map.delegate === coordinator {
                 map.delegate = nil
             }
@@ -1768,17 +1881,19 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         private var framed = false
         private var atHome = false
         private var lastRecenterToken = 0
+        private var lastTuningToken = ""
         private var drawnDetail: AllRoutesMapScreen.AtlasLine.Detail?
         private var drawnIsLightMap: Bool?
         private var drawnKind: AllRoutesMapScreen.RouteKind?
         private var drawnBox: (minLat: Double, maxLat: Double, minLon: Double, maxLon: Double)?
+        private var drawnTolerance: Double = 0
+        private var rendererCache: [ObjectIdentifier: MKOverlayRenderer] = [:]
         private var redrawGeneration: Int = 0
         private var countryCache: [String: [MKOverlay]] = [:]
+        var appliedOverlays: [MKOverlay] = []
         private var memoryWarningObserver: NSObjectProtocol?
         var onRegionChanged: ((MKCoordinateRegion) -> Void)?
         var isDismantled = false
-        // 单层 halo + core（共 2 层叠加，相比原先 4x2+1=9 层全球瓦片缓存内存直降 ~80%）
-        private static let layers = 1
 
         override init() {
             super.init()
@@ -1788,6 +1903,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
                 queue: .main
             ) { [weak self] _ in
                 self?.countryCache.removeAll()
+                Task { @MainActor in RoutesAtlasCache.countryOverlayCache.removeAll() }
             }
         }
 
@@ -1805,10 +1921,13 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
             redrawGeneration += 1
             lines = []
             countryCache = [:]
+            appliedOverlays = []
+            rendererCache = [:]
             drawnDetail = nil
             drawnIsLightMap = nil
             drawnKind = nil
             drawnBox = nil
+            drawnTolerance = 0
             if let memoryWarningObserver {
                 NotificationCenter.default.removeObserver(memoryWarningObserver)
                 self.memoryWarningObserver = nil
@@ -1816,7 +1935,12 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         }
 
         func update(_ map: MKMapView, lines: [AllRoutesMapScreen.AtlasLine], kind: AllRoutesMapScreen.RouteKind,
-                    isLightMap: Bool, focus: String, fitsWhole: Bool, everywhere: [AllRoutesMapScreen.AtlasLine], recenterToken: Int) {
+                    isLightMap: Bool, focus: String, fitsWhole: Bool, everywhere: [AllRoutesMapScreen.AtlasLine], recenterToken: Int, tuningToken: String = "") {
+            #if DEBUG
+            AtlasTraceBox.shared.time("updateUIView.call", 0)
+            let updateStart = CFAbsoluteTimeGetCurrent()
+            defer { AtlasTraceBox.shared.time("updateUIView.total", (CFAbsoluteTimeGetCurrent() - updateStart) * 1000) }
+            #endif
             let changed = lines.count != self.lines.count
                 || lines.first?.id != self.lines.first?.id
                 || lines.last?.id != self.lines.last?.id
@@ -1826,6 +1950,17 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
 
             let forceRecenter = recenterToken != lastRecenterToken
             lastRecenterToken = recenterToken
+            if tuningToken != lastTuningToken {
+                lastTuningToken = tuningToken
+                redrawGeneration += 1
+                countryCache = [:]
+                RoutesAtlasCache.countryOverlayCache.removeAll()
+                drawnDetail = nil
+                drawnIsLightMap = nil
+                drawnKind = nil
+                drawnBox = nil
+                drawnTolerance = 0
+            }
             let refilter = (framed && (kind != self.kind || focus != self.focus) && !lines.isEmpty) || (forceRecenter && !lines.isEmpty)
             self.lines = lines
             self.kind = kind
@@ -1838,6 +1973,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
                 drawnIsLightMap = nil
                 drawnKind = nil
                 drawnBox = nil
+                drawnTolerance = 0
             }
 
             let padding = UIEdgeInsets(top: 56, left: 24, bottom: 68, right: 24)
@@ -1873,9 +2009,16 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         }
 
         private func redraw(_ map: MKMapView) {
+            #if DEBUG
+            AtlasTraceBox.shared.time("redraw.call", 0)
+            let redrawStart = CFAbsoluteTimeGetCurrent()
+            defer { AtlasTraceBox.shared.time("redraw.total", (CFAbsoluteTimeGetCurrent() - redrawStart) * 1000) }
+            #endif
             let det = detail(for: map)
             let currentKind = kind
             let currentIsLight = isLightMap
+            let mpp = Self.metersPerPoint(for: map)
+            let params = AtlasParams.current
 
             if det == .country {
                 if drawnDetail == .country, drawnIsLightMap == currentIsLight, drawnKind == currentKind {
@@ -1885,27 +2028,39 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
                 drawnIsLightMap = currentIsLight
                 drawnKind = currentKind
                 drawnBox = nil
+                drawnTolerance = Self.tolerance(for: .country, metersPerPoint: mpp, params: params)
+                let tolBucket = Int((drawnTolerance / 200.0).rounded()) * 200
 
-                let cacheKey = "country|\(currentIsLight)|\(currentKind.rawValue)"
-                if let cached = countryCache[cacheKey] {
+                let cacheKey = "country|\(lines.count)|\(lines.first?.id ?? "")|\(lines.last?.id ?? "")|\(currentIsLight)|\(currentKind.rawValue)|\(tolBucket)"
+                if let cached = countryCache[cacheKey] ?? RoutesAtlasCache.countryOverlayCache[cacheKey] {
+                    countryCache[cacheKey] = cached
                     applyOverlays(cached, to: map)
                     return
                 }
-                let snapshot = lines
-                if snapshot.count > 200 {
+                let snapshotLines = lines
+                let snapshotWeights: [String: Int] = [:]
+                if snapshotLines.count > 200 {
                     redrawGeneration += 1
                     let gen = redrawGeneration
                     DispatchQueue.global(qos: .userInitiated).async { [weak self, weak map] in
-                        let overlays = Self.buildOverlays(snapshot, detail: .country, kind: currentKind, isLightMap: currentIsLight)
+                        let overlays = Self.buildOverlays(snapshotLines, detail: .country, kind: currentKind, isLightMap: currentIsLight, metersPerPoint: mpp, weights: snapshotWeights)
                         DispatchQueue.main.async {
                             guard let self, let map, !self.isDismantled, self.redrawGeneration == gen else { return }
                             self.countryCache[cacheKey] = overlays
+                            if RoutesAtlasCache.countryOverlayCache.count >= 4 {
+                                RoutesAtlasCache.countryOverlayCache.removeAll()
+                            }
+                            RoutesAtlasCache.countryOverlayCache[cacheKey] = overlays
                             self.applyOverlays(overlays, to: map)
                         }
                     }
                 } else {
-                    let overlays = Self.buildOverlays(snapshot, detail: .country, kind: currentKind, isLightMap: currentIsLight)
+                    let overlays = Self.buildOverlays(snapshotLines, detail: .country, kind: currentKind, isLightMap: currentIsLight, metersPerPoint: mpp, weights: snapshotWeights)
                     countryCache[cacheKey] = overlays
+                    if RoutesAtlasCache.countryOverlayCache.count >= 4 {
+                        RoutesAtlasCache.countryOverlayCache.removeAll()
+                    }
+                    RoutesAtlasCache.countryOverlayCache[cacheKey] = overlays
                     applyOverlays(overlays, to: map)
                 }
                 return
@@ -1918,19 +2073,25 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
             let visMaxLat = region.center.latitude + halfLat
             let visMinLon = region.center.longitude - halfLon
             let visMaxLon = region.center.longitude + halfLon
+            let tol = Self.tolerance(for: det, metersPerPoint: mpp, params: params)
 
+            let ratio = drawnTolerance > 0 ? tol / drawnTolerance : 0
+            let toleranceStable = ratio > 0.5 && ratio < 2.0
             if drawnDetail == det,
                drawnIsLightMap == currentIsLight,
                drawnKind == currentKind,
+               toleranceStable,
                let box = drawnBox,
                visMinLat >= box.minLat, visMaxLat <= box.maxLat,
                visMinLon >= box.minLon, visMaxLon <= box.maxLon {
+                #if DEBUG
+                AtlasTraceBox.shared.time("redraw.earlyReturn", 0)
+                #endif
                 return
             }
 
-            // 以 2.8 倍视口作为缓冲包围盒，常规平移和小幅缩放不再重建覆盖层，避免频繁丢弃 MapKit 瓦片缓存
-            let bufLat = max(0.01, region.span.latitudeDelta * 1.4)
-            let bufLon = max(0.01, region.span.longitudeDelta * 1.4)
+            let bufLat = max(0.01, region.span.latitudeDelta * params.bufferScale)
+            let bufLon = max(0.01, region.span.longitudeDelta * params.bufferScale)
             let box = (
                 minLat: region.center.latitude - bufLat,
                 maxLat: region.center.latitude + bufLat,
@@ -1941,76 +2102,226 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
             drawnIsLightMap = currentIsLight
             drawnKind = currentKind
             drawnBox = box
+            drawnTolerance = tol
 
-            let visible = lines.filter {
-                $0.maxLat >= box.minLat && $0.minLat <= box.maxLat &&
-                $0.maxLon >= box.minLon && $0.minLon <= box.maxLon
+            let visible = atlasMeasure("redraw.filter") {
+                lines.filter {
+                    $0.maxLat >= box.minLat && $0.minLat <= box.maxLat &&
+                    $0.maxLon >= box.minLon && $0.minLon <= box.maxLon
+                }
             }
-            let level: AllRoutesMapScreen.AtlasLine.Detail = (det == .street && visible.count > 3_000) ? .city : det
-            if visible.count > 200 {
+            let clustered = atlasMeasure("redraw.cluster") { Self.cluster(visible, metersPerPoint: mpp, params: params) }
+            var drawn = clustered.lines
+            let weights = clustered.weights
+            if drawn.count > params.maxVisibleLines {
+                let sorted: [AllRoutesMapScreen.AtlasLine]
+                switch params.budgetStrategy {
+                case 1: // 冷门优先：经过次数少优先（同次数按里程长优先）
+                    sorted = drawn.sorted {
+                        let w0 = weights[$0.id] ?? 1
+                        let w1 = weights[$1.id] ?? 1
+                        return w0 != w1 ? w0 < w1 : $0.distance > $1.distance
+                    }
+                case 2: // 长途优先
+                    sorted = drawn.sorted { $0.distance > $1.distance }
+                default: // 0: 常走优先
+                    sorted = drawn.sorted { (weights[$0.id] ?? 1) > (weights[$1.id] ?? 1) }
+                }
+                drawn = Array(sorted.prefix(params.maxVisibleLines))
+            }
+            #if DEBUG
+            let merged = visible.count - clustered.lines.count
+            AtlasTraceBox.shared.note("聚类 \(visible.count)→\(clustered.lines.count)条(合并\(merged)) 预算后=\(drawn.count)")
+            #endif
+            let level: AllRoutesMapScreen.AtlasLine.Detail = (det == .street && drawn.count > 3_000) ? .city : det
+            if drawn.count > 200 {
                 redrawGeneration += 1
                 let gen = redrawGeneration
                 DispatchQueue.global(qos: .userInitiated).async { [weak self, weak map] in
-                    let overlays = Self.buildOverlays(visible, detail: level, kind: currentKind, isLightMap: currentIsLight)
+                    let overlays = atlasMeasure("build.async") {
+                        Self.buildOverlays(drawn, detail: level, kind: currentKind, isLightMap: currentIsLight, metersPerPoint: mpp, weights: weights)
+                    }
                     DispatchQueue.main.async {
                         guard let self, let map, !self.isDismantled, self.redrawGeneration == gen else { return }
                         self.applyOverlays(overlays, to: map)
                     }
                 }
             } else {
-                let overlays = Self.buildOverlays(visible, detail: level, kind: currentKind, isLightMap: currentIsLight)
+                let overlays = atlasMeasure("build.sync") {
+                    Self.buildOverlays(drawn, detail: level, kind: currentKind, isLightMap: currentIsLight, metersPerPoint: mpp, weights: weights)
+                }
                 applyOverlays(overlays, to: map)
             }
         }
 
         private func applyOverlays(_ overlays: [MKOverlay], to map: MKMapView) {
-            // 先移除旧覆盖层再添加新覆盖层，避免缩放/平移时新旧两套瓦片缓存同时驻留导致内存翻倍
-            let old = map.overlays
-            if !old.isEmpty {
-                map.removeOverlays(old)
+            if !appliedOverlays.isEmpty {
+                for old in appliedOverlays {
+                    rendererCache.removeValue(forKey: ObjectIdentifier(old))
+                }
+                atlasMeasure("apply.remove") { map.removeOverlays(appliedOverlays) }
             }
+            appliedOverlays = overlays
             if !overlays.isEmpty {
-                map.addOverlays(overlays, level: .aboveRoads)
+                atlasMeasure("apply.add") { map.addOverlays(overlays, level: .aboveRoads) }
             }
+        }
+
+        private static func metersPerPoint(for map: MKMapView) -> Double {
+            let height = map.bounds.height > 10 ? Double(map.bounds.height) : 800.0
+            return map.region.span.latitudeDelta * 111_320.0 / height
+        }
+
+        private static func tolerance(for detail: AllRoutesMapScreen.AtlasLine.Detail,
+                                      metersPerPoint: Double,
+                                      params: AtlasParams) -> Double {
+            let baseline: Double = (detail == .street) ? 12 : ((detail == .city) ? 60 : 400)
+            return Swift.max(baseline, metersPerPoint * params.tolerancePt)
+        }
+
+        static func cluster(_ lines: [AllRoutesMapScreen.AtlasLine],
+                            metersPerPoint: Double,
+                            params: AtlasParams) -> (lines: [AllRoutesMapScreen.AtlasLine], weights: [String: Int]) {
+            guard lines.count > 1 else { return (lines, [:]) }
+            let cellDeg = Swift.max(metersPerPoint * params.clusterCellPt / 111_320.0, 0.0002)
+            var best: [String: AllRoutesMapScreen.AtlasLine] = [:]
+            var counts: [String: Int] = [:]
+            for line in lines {
+                let midLat = (line.minLat + line.maxLat) / 2
+                let midLon = (line.minLon + line.maxLon) / 2
+                let key = "\(Int((midLat / cellDeg).rounded(.down)))|\(Int((midLon / cellDeg).rounded(.down)))"
+                counts[key, default: 0] += 1
+                if let existing = best[key] {
+                    if line.distance > existing.distance { best[key] = line }
+                } else {
+                    best[key] = line
+                }
+            }
+            var weights: [String: Int] = [:]
+            var result: [AllRoutesMapScreen.AtlasLine] = []
+            result.reserveCapacity(best.count)
+            for (key, line) in best {
+                weights[line.id] = counts[key] ?? 1
+                result.append(line)
+            }
+            return (result, weights)
+        }
+
+        static func weightBucket(_ count: Int) -> Int {
+            return count >= 2 ? 1 : 0
         }
 
         private static func buildOverlays(_ lines: [AllRoutesMapScreen.AtlasLine],
                                           detail: AllRoutesMapScreen.AtlasLine.Detail,
                                           kind: AllRoutesMapScreen.RouteKind,
-                                          isLightMap: Bool) -> [MKOverlay] {
-            var groups: [String: (color: UIColor, flying: Bool, lines: [MKPolyline])] = [:]
-            for (index, line) in lines.enumerated() {
-                var coords = line.coordinates(for: detail)
+                                          isLightMap: Bool,
+                                          metersPerPoint: Double,
+                                          weights: [String: Int] = [:]) -> [MKOverlay] {
+            guard !lines.isEmpty else { return [] }
+            let params = AtlasParams.current
+            let densityBoost: Double = {
+                guard detail != .country else { return 1.0 }
+                if lines.count > params.densityHighCount { return params.densityHighBoost }
+                if lines.count > params.densityMidCount { return params.densityMidBoost }
+                return 1.0
+            }()
+            let tol = tolerance(for: detail, metersPerPoint: metersPerPoint, params: params) * densityBoost
+            let haloEnabled = lines.count <= params.haloOffThreshold
+            var minLat = Double.greatestFiniteMagnitude, maxLat = -Double.greatestFiniteMagnitude
+            var minLon = Double.greatestFiniteMagnitude, maxLon = -Double.greatestFiniteMagnitude
+            for l in lines {
+                if l.minLat < minLat { minLat = l.minLat }
+                if l.maxLat > maxLat { maxLat = l.maxLat }
+                if l.minLon < minLon { minLon = l.minLon }
+                if l.maxLon > maxLon { maxLon = l.maxLon }
+            }
+            let cell = Swift.max(Swift.max(maxLat - minLat, maxLon - minLon), 0.0001) / Swift.max(params.gridDivisions, 1)
+            var groups: [String: (color: UIColor, flying: Bool, bucket: Int, lines: [MKPolyline])] = [:]
+            var totalCoords = 0
+            var geodesicCount = 0
+            for line in lines {
+                let raw = line.coordinates(for: detail)
+                let coords = raw.simplifiedCoords(tolerance: tol)
                 guard coords.count > 1 else { continue }
-                let flying = (line.mode == .flying)
-                let poly = flying
-                    ? MKGeodesicPolyline(coordinates: &coords, count: coords.count)
-                    : MKPolyline(coordinates: &coords, count: coords.count)
-                let color = kind.lineColor(for: line.mode, isLightMap: isLightMap)
-                let key = "\(flying)|\(index % layers)"
-                groups[key, default: (color, flying, [])].lines.append(poly)
+                totalCoords += coords.count
+                var mutable = coords
+                let polyline: MKPolyline
+                if line.mode == .flying {
+                    geodesicCount += 1
+                    polyline = MKGeodesicPolyline(coordinates: &mutable, count: mutable.count)
+                } else {
+                    polyline = MKPolyline(coordinates: &mutable, count: mutable.count)
+                }
+                let c = kind.lineColor(for: line.mode, isLightMap: isLightMap)
+                let bucket = weightBucket(weights[line.id] ?? 1)
+                let cLat = Int(((line.minLat + line.maxLat) * 0.5 - minLat) / cell)
+                let cLon = Int(((line.minLon + line.maxLon) * 0.5 - minLon) / cell)
+                let key = "\(line.mode == .flying)|\(bucket)|\(cLat)|\(cLon)|\(c.description)"
+                if var g = groups[key] {
+                    g.lines.append(polyline)
+                    groups[key] = g
+                } else {
+                    groups[key] = (c, line.mode == .flying, bucket, [polyline])
+                }
             }
-            return groups.values.flatMap { group -> [MKOverlay] in
-                [
-                    AtlasRouteOverlay(group.lines, color: group.color, halo: true, flying: group.flying, detail: detail),
-                    AtlasRouteOverlay(group.lines, color: group.color, halo: false, flying: group.flying, detail: detail)
-                ]
+            if groups.count > params.maxGroups {
+                var merged: [String: (color: UIColor, flying: Bool, bucket: Int, lines: [MKPolyline])] = [:]
+                for g in groups.values {
+                    let k = "\(g.flying)|\(g.bucket)|\(g.color.description)"
+                    if var m = merged[k] {
+                        m.lines.append(contentsOf: g.lines)
+                        merged[k] = m
+                    } else {
+                        merged[k] = g
+                    }
+                }
+                groups = merged
             }
+            var halos: [MKOverlay] = []
+            var cores: [MKOverlay] = []
+            for group in groups.values {
+                if haloEnabled {
+                    halos.append(AtlasRouteOverlay(group.lines, color: group.color, halo: true, flying: group.flying, detail: detail, bucket: group.bucket))
+                }
+                cores.append(AtlasRouteOverlay(group.lines, color: group.color, halo: false, flying: group.flying, detail: detail, bucket: group.bucket))
+            }
+            #if DEBUG
+            AtlasTraceBox.shared.record(
+                level: detail.rawValue,
+                stats: "可见折线=\(lines.count) overlay=\(halos.count + cores.count) 分组=\(groups.count) "
+                    + "总坐标点=\(totalCoords) 测地线=\(geodesicCount) 容差=\(Int(tol))m "
+                    + "每pt=\(String(format: "%.1f", metersPerPoint))m halo=\(haloEnabled ? "开" : "关")"
+            )
+            #endif
+            return halos + cores
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             guard let overlay = overlay as? AtlasRouteOverlay else {
                 return MKOverlayRenderer(overlay: overlay)
             }
-            let r = MKMultiPolylineRenderer(multiPolyline: overlay)
+            let key = ObjectIdentifier(overlay)
+            if let cached = rendererCache[key] {
+                #if DEBUG
+                AtlasTraceBox.shared.time("rendererFor.hit", 0)
+                #endif
+                return cached
+            }
+            #if DEBUG
+            AtlasTraceBox.shared.time("rendererFor.miss", 0)
+            #endif
+            let r = atlasMeasure("rendererFor.new") { MKMultiPolylineRenderer(multiPolyline: overlay) }
             let fine = overlay.detail == .street
             r.strokeColor = overlay.color.withAlphaComponent(overlay.halo ? 0.24 : (overlay.flying ? 0.55 : 0.72))
-            r.lineWidth = overlay.halo ? (fine ? 7.0 : 5.0) : (overlay.flying ? 1.2 : (fine ? 2.2 : 1.6))
-            r.lineCap = .round
-            r.lineJoin = .round
+            let weightScale: CGFloat = overlay.bucket >= 1 ? CGFloat(AtlasParams.current.weightScale) : 1.0
+            let baseWidth: CGFloat = overlay.halo ? (fine ? 7.0 : 5.0) : (overlay.flying ? 1.2 : (fine ? 2.2 : 1.6))
+            r.lineWidth = baseWidth * weightScale
+            r.lineCap = fine ? .round : .butt
+            r.lineJoin = fine ? .round : .miter
             if overlay.flying, !overlay.halo {
                 r.lineDashPattern = [3, 6]
             }
+            rendererCache[key] = r
             return r
         }
 
@@ -2098,17 +2409,352 @@ private final class AtlasDuskOverlay: MKPolygon {
     }
 }
 
+/// 轨迹页渲染参数。正式版走默认值（零开销）；DEBUG 下可由调试面板实时改写。
+struct AtlasParams {
+    /// overlay 空间拆分格数（每边）。每个 overlay 都要 MapKit 单独分配一套渲染瓦片，别调太大。
+    var gridDivisions: Double = 2.0
+    /// overlay 分组硬上限，超出就合并。
+    var maxGroups: Int = 4
+    /// 折线条数预算，聚类后仍超出才截断。
+    var maxVisibleLines: Int = 300
+    /// 超过这个条数就关掉 halo 描边层。
+    var haloOffThreshold: Int = 100
+    /// 聚类格子边长（屏幕 pt）。越小合并越少、线条越多；越大合并越多、可能把并排的两条路并成一条。
+    var clusterCellPt: Double = 14.0
+    /// 简化容差 = 每 pt 米数 × 这个系数（再与各级别固定基线取大）。
+    var tolerancePt: Double = 1.5
+    /// 可见折线超过该条数时，容差额外放大（城市/街道级用）。
+    var densityMidCount: Int = 300
+    var densityMidBoost: Double = 4.0
+    var densityHighCount: Int = 800
+    var densityHighBoost: Double = 8.0
+    /// 走过多次的路线宽倍数。
+    var weightScale: Double = 1.9
+    /// 预算截断策略：0=常走优先，1=冷门优先，2=长途优先。
+    var budgetStrategy: Int = 0
+    /// 缓冲包围盒半宽倍数（相对屏幕跨度，默认 1.4 = 总范围 2.8×2.8 屏）。
+    var bufferScale: Double = 1.4
+
+    static var current: AtlasParams {
+        #if DEBUG
+        return AtlasTuningStore.load()
+        #else
+        return AtlasParams()
+        #endif
+    }
+}
+
+#if DEBUG
+/// DEBUG 调试面板的取值存储（UserDefaults）。没有存过就用默认值。
+enum AtlasTuningStore {
+    static let prefix = "wt.atlas.tuning."
+
+    static func load() -> AtlasParams {
+        var p = AtlasParams()
+        let d = UserDefaults.standard
+        func f(_ k: String, _ def: Double) -> Double {
+            d.object(forKey: prefix + k) == nil ? def : d.double(forKey: prefix + k)
+        }
+        p.gridDivisions = f("gridDivisions", p.gridDivisions)
+        p.maxGroups = Int(f("maxGroups", Double(p.maxGroups)))
+        p.maxVisibleLines = Int(f("maxVisibleLines", Double(p.maxVisibleLines)))
+        p.haloOffThreshold = Int(f("haloOffThreshold", Double(p.haloOffThreshold)))
+        p.clusterCellPt = f("clusterCellPt", p.clusterCellPt)
+        p.tolerancePt = f("tolerancePt", p.tolerancePt)
+        p.densityMidCount = Int(f("densityMidCount", Double(p.densityMidCount)))
+        p.densityMidBoost = f("densityMidBoost", p.densityMidBoost)
+        p.densityHighCount = Int(f("densityHighCount", Double(p.densityHighCount)))
+        p.densityHighBoost = f("densityHighBoost", p.densityHighBoost)
+        p.weightScale = f("weightScale", p.weightScale)
+        p.budgetStrategy = Int(f("budgetStrategy", Double(p.budgetStrategy)))
+        p.bufferScale = f("bufferScale", p.bufferScale)
+        return p
+    }
+
+    static func set(_ key: String, _ value: Double) {
+        UserDefaults.standard.set(value, forKey: prefix + key)
+    }
+
+    static func reset() {
+        let d = UserDefaults.standard
+        for k in ["gridDivisions", "maxGroups", "maxVisibleLines", "haloOffThreshold", "clusterCellPt",
+                  "tolerancePt", "densityMidCount", "densityMidBoost", "densityHighCount",
+                  "densityHighBoost", "weightScale", "budgetStrategy", "bufferScale"] {
+            d.removeObject(forKey: prefix + k)
+        }
+    }
+
+    /// 用于让地图强制重绘的签名——任何参数变了签名就变。
+    static var signature: String {
+        let p = load()
+        return "\(p.gridDivisions)|\(p.maxGroups)|\(p.maxVisibleLines)|\(p.haloOffThreshold)|"
+            + "\(p.clusterCellPt)|\(p.tolerancePt)|\(p.densityMidCount)|\(p.densityMidBoost)|"
+            + "\(p.densityHighCount)|\(p.densityHighBoost)|\(p.weightScale)|\(p.budgetStrategy)|\(p.bufferScale)"
+    }
+}
+#endif
+
+#if DEBUG
+/// 轨迹页参数调试面板：拖滑块实时改渲染参数，地图立即按新参数重建。
+/// 仅 DEBUG 编译；正式版零开销。
+struct AtlasTuningPanel: View {
+    @Binding var token: String
+    @State private var expanded = false
+    @State private var p = AtlasParams()
+
+    private func bind(_ key: String, _ get: @escaping (AtlasParams) -> Double,
+                      _ set: @escaping (inout AtlasParams, Double) -> Void) -> Binding<Double> {
+        Binding(
+            get: { get(p) },
+            set: { newValue in
+                var copy = p
+                set(&copy, newValue)
+                p = copy
+                AtlasTuningStore.set(key, newValue)
+                token = AtlasTuningStore.signature
+            }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { expanded.toggle() }
+                    if expanded { p = AtlasTuningStore.load() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: expanded ? "chevron.down" : "slider.horizontal.3")
+                        Text(expanded ? "轨迹参数" : "调参")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundColor(.primary)
+                }
+                .buttonStyle(.plain)
+
+                if expanded {
+                    Spacer()
+                    Button("重置") {
+                        AtlasTuningStore.reset()
+                        p = AtlasTuningStore.load()
+                        token = AtlasTuningStore.signature
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.orange)
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if expanded {
+                Picker("", selection: Binding(
+                    get: { p.budgetStrategy },
+                    set: { val in
+                        p.budgetStrategy = val
+                        AtlasTuningStore.set("budgetStrategy", Double(val))
+                        token = AtlasTuningStore.signature
+                    }
+                )) {
+                    Text("常走").tag(0)
+                    Text("冷门").tag(1)
+                    Text("长途").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        slider("缓冲盒倍数", "bufferScale", 0.6, 2.0, 0.1,
+                               { $0.bufferScale }, { $0.bufferScale = $1 })
+                        slider("聚类格子(pt)", "clusterCellPt", 4, 40, 1,
+                               { $0.clusterCellPt }, { $0.clusterCellPt = $1 })
+                        slider("条数预算", "maxVisibleLines", 50, 1500, 50,
+                               { Double($0.maxVisibleLines) }, { $0.maxVisibleLines = Int($1) })
+                        slider("halo阈值", "haloOffThreshold", 0, 800, 10,
+                               { Double($0.haloOffThreshold) }, { $0.haloOffThreshold = Int($1) })
+                        slider("常走线宽倍数", "weightScale", 1.0, 4.0, 0.1,
+                               { $0.weightScale }, { $0.weightScale = $1 })
+                        slider("容差系数(pt)", "tolerancePt", 0.5, 6.0, 0.1,
+                               { $0.tolerancePt }, { $0.tolerancePt = $1 })
+                        slider("网格拆分格数", "gridDivisions", 1, 8, 1,
+                               { $0.gridDivisions }, { $0.gridDivisions = $1 })
+                        slider("分组上限", "maxGroups", 1, 12, 1,
+                               { Double($0.maxGroups) }, { $0.maxGroups = Int($1) })
+                        slider("密集阈值·中", "densityMidCount", 50, 1000, 50,
+                               { Double($0.densityMidCount) }, { $0.densityMidCount = Int($1) })
+                        slider("密集放大·中", "densityMidBoost", 1, 16, 0.5,
+                               { $0.densityMidBoost }, { $0.densityMidBoost = $1 })
+                        slider("密集阈值·高", "densityHighCount", 100, 3000, 50,
+                               { Double($0.densityHighCount) }, { $0.densityHighCount = Int($1) })
+                        slider("密集放大·高", "densityHighBoost", 1, 32, 0.5,
+                               { $0.densityHighBoost }, { $0.densityHighBoost = $1 })
+                    }
+                }
+                .frame(maxHeight: 280)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(width: expanded ? 232 : nil)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .shadow(color: .black.opacity(0.12), radius: 5, y: 2)
+        .onAppear { p = AtlasTuningStore.load() }
+    }
+
+    private func slider(_ title: String, _ key: String, _ lo: Double, _ hi: Double, _ step: Double,
+                        _ get: @escaping (AtlasParams) -> Double,
+                        _ set: @escaping (inout AtlasParams, Double) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            HStack {
+                Text(title).font(.caption2).foregroundColor(.primary.opacity(0.85))
+                Spacer()
+                Text(String(format: step >= 1 ? "%.0f" : "%.1f", get(p)))
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundColor(.orange)
+            }
+            Slider(value: bind(key, get, set), in: lo...hi, step: step)
+                .tint(.orange)
+        }
+    }
+}
+#endif
+
+#if DEBUG
+/// 轨迹页渲染探针：按 LOD 级别分别记录「最近一次构建规模 + 累计重建次数」，
+/// 并对主线程关键路径做耗时累计（调用次数 / 总耗时 / 单次最大）。
+/// 目的：区分「我们的代码慢」和「MapKit 内部慢」——如果所有自有路径都只有几毫秒
+/// 而主线程仍被阻塞 200ms+，那就是 MapKit 在 addOverlays / rendererFor 内部同步干活。
+final class AtlasTraceBox {
+    static let shared = AtlasTraceBox()
+    private let lock = NSLock()
+    private var byLevel: [String: String] = [:]
+    private var rebuilds: [String: Int] = [:]
+    private var timings: [String: (count: Int, total: Double, max: Double)] = [:]
+    private var lastPublish: CFAbsoluteTime = 0
+    private var notes: [String] = []
+
+    /// 记录一次性事件说明（如预算裁剪丢弃了多少条）。
+    func note(_ text: String) {
+        lock.lock()
+        if notes.last != text {
+            notes.append(text)
+            if notes.count > 6 { notes.removeFirst() }
+        }
+        lock.unlock()
+        publish()
+    }
+
+    func record(level: String, stats: String) {
+        lock.lock()
+        byLevel[level] = stats
+        rebuilds[level, default: 0] += 1
+        lock.unlock()
+        publish()
+    }
+
+    /// 累计某个自有路径的耗时（毫秒）。
+    func time(_ label: String, _ ms: Double) {
+        lock.lock()
+        var entry = timings[label] ?? (0, 0, 0)
+        entry.count += 1
+        entry.total += ms
+        entry.max = Swift.max(entry.max, ms)
+        timings[label] = entry
+        let now = CFAbsoluteTimeGetCurrent()
+        let shouldPublish = now - lastPublish > 0.5
+        if shouldPublish { lastPublish = now }
+        lock.unlock()
+        if shouldPublish { publish() }
+    }
+
+    func publish() {
+        lock.lock()
+        let levels = ["street", "city", "country"].compactMap { lvl -> String? in
+            guard let s = byLevel[lvl] else { return nil }
+            return "\(lvl)[重建\(rebuilds[lvl] ?? 0)次] \(s)"
+        }
+        let sorted = timings.keys.sorted()
+        let timingText = sorted.map { key -> String in
+            let t = timings[key]!
+            return "\(key)=\(t.count)次/\(Int(t.total))ms/最大\(Int(t.max))ms"
+        }
+        let noteText = notes
+        lock.unlock()
+        var parts: [String] = []
+        if !levels.isEmpty { parts.append(levels.joined(separator: " ‖ ")) }
+        if !noteText.isEmpty { parts.append("✂ " + noteText.joined(separator: " · ")) }
+        if !timingText.isEmpty { parts.append("⏱ " + timingText.joined(separator: " · ")) }
+        let text = parts.isEmpty ? "(轨迹页尚未重绘)" : parts.joined(separator: "\n  ")
+        DispatchQueue.main.async { DebugPerfMonitor.shared.setTraceProbe(text) }
+    }
+}
+#endif
+
+/// DEBUG 计时包装：测完把耗时记进探针。非 DEBUG 下退化为直接调用，零开销。
+/// 注意本函数不能被 `#if DEBUG` 包住——调用点是无条件的，正式版也必须能编译。
+@inline(__always)
+func atlasMeasure<T>(_ label: String, _ body: () -> T) -> T {
+    #if DEBUG
+    let t0 = CFAbsoluteTimeGetCurrent()
+    let result = body()
+    AtlasTraceBox.shared.time(label, (CFAbsoluteTimeGetCurrent() - t0) * 1000)
+    return result
+    #else
+    return body()
+    #endif
+}
+
+private extension Array where Element == CLLocationCoordinate2D {
+    /// Douglas–Peucker 简化（与 `TrackPoint.simplified` 同一算法）。
+    /// 用于在已预计算的 street/city/country 坐标之上，按当前屏幕像素密度再做一次二次精简。
+    func simplifiedCoords(tolerance meters: Double) -> [CLLocationCoordinate2D] {
+        guard count > 2, meters > 0 else { return self }
+        var keep = [Bool](repeating: false, count: count)
+        keep[0] = true
+        keep[count - 1] = true
+        var stack: [(Int, Int)] = [(0, count - 1)]
+        let origin = self[0]
+        let metersPerDegLat = 111_320.0
+        let metersPerDegLon = 111_320.0 * cos(origin.latitude * .pi / 180)
+        func xy(_ c: CLLocationCoordinate2D) -> (Double, Double) {
+            ((c.longitude - origin.longitude) * metersPerDegLon, (c.latitude - origin.latitude) * metersPerDegLat)
+        }
+        while let (start, end) = stack.popLast() {
+            guard end > start + 1 else { continue }
+            let (x1, y1) = xy(self[start]), (x2, y2) = xy(self[end])
+            let dx = x2 - x1, dy = y2 - y1
+            let length = Swift.max((dx * dx + dy * dy).squareRoot(), 0.0001)
+            var maxDistance = 0.0
+            var index = start
+            for i in (start + 1)..<end {
+                let (x0, y0) = xy(self[i])
+                let d = abs(dy * x0 - dx * y0 + x2 * y1 - y2 * x1) / length
+                if d > maxDistance { maxDistance = d; index = i }
+            }
+            if maxDistance > meters {
+                keep[index] = true
+                stack.append((start, index))
+                stack.append((index, end))
+            }
+        }
+        return enumerated().compactMap { keep[$0.offset] ? $0.element : nil }
+    }
+}
+
 private final class AtlasRouteOverlay: MKMultiPolyline {
     let color: UIColor
     let halo: Bool
     let flying: Bool
     let detail: AllRoutesMapScreen.AtlasLine.Detail
+    /// 走过次数对应的线宽档位：0=只走过一次，1=走过多次。
+    let bucket: Int
 
-    init(_ lines: [MKPolyline], color: UIColor, halo: Bool, flying: Bool, detail: AllRoutesMapScreen.AtlasLine.Detail) {
+    init(_ lines: [MKPolyline], color: UIColor, halo: Bool, flying: Bool,
+         detail: AllRoutesMapScreen.AtlasLine.Detail, bucket: Int = 0) {
         self.color = color
         self.halo = halo
         self.flying = flying
         self.detail = detail
+        self.bucket = bucket
         super.init(lines)
     }
 }

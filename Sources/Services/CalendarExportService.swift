@@ -193,11 +193,26 @@ final class CalendarExportService: ObservableObject {
     // MARK: - 权限（iOS 16 兼容）
 
     var hasAccess: Bool {
-        EKEventStore.authorizationStatus(for: .event) == .authorized
+        let status = EKEventStore.authorizationStatus(for: .event)
+        if #available(iOS 17.0, *) {
+            // iOS 17 起授权成功后的状态是 .fullAccess，旧的 == .authorized 判断会永远返回 false。
+            return status == .fullAccess || status == .authorized
+        }
+        return status == .authorized
     }
 
     func requestAccessIfNeeded() async -> Bool {
         let status = EKEventStore.authorizationStatus(for: .event)
+        if #available(iOS 17.0, *) {
+            switch status {
+            case .fullAccess:
+                return true
+            case .notDetermined:
+                return (try? await eventStore.requestFullAccessToEvents()) ?? false
+            default:
+                return false
+            }
+        }
         switch status {
         case .authorized:
             return true

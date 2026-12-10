@@ -924,7 +924,7 @@ struct StayDetailSheet: View {
 
 // MARK: - Rond-style Change Place Sheet (Nearby Places + Live POI Search + Pick on Map)
 
-private struct PlaceCandidate: Identifiable, Equatable {
+struct PlaceCandidate: Identifiable, Equatable {
     let id: String
     let name: String
     let subtitle: String
@@ -943,16 +943,24 @@ private struct PlaceCandidate: Identifiable, Equatable {
     }
 }
 
-private struct StayChangePlaceSheet: View {
+struct StayChangePlaceSheet: View {
     @EnvironmentObject private var store: DataStore
     @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
     @Environment(\.dismiss) private var dismiss
 
     let stay: Stay
     let onCommit: (PlaceCandidate) -> Void
+    /// 「补录」模式：没有"当前停留"这个锚点，所以不显示「所选地点 + 气泡指针」，
+    /// 改成一整块标出附近位置的地图，点一下直接选中。搜索范围也不再局限于锚点周边 4km。
+    let isPickingNewPlace: Bool
+    /// 「取消」的出口。**补录模式必须传**，否则本页面会用自己的 `dismiss()` 关掉整个补录弹窗，
+    /// 与外层 `.sheet(item:)` 的 `onDismiss` 抢同一个呈现层（见 `cancel()` 注释）。
+    let onCancel: (() -> Void)?
 
     @State private var searchText = ""
     @State private var selected: PlaceCandidate
+    /// 补录模式下用户是否已经真正选过点（初始的锚点候选不算）。
+    @State private var hasExplicitSelection = false
     @State private var showAllPlaces = false
     @State private var expandedNearby = false
     @State private var visibleAllLimit = 40
@@ -962,9 +970,19 @@ private struct StayChangePlaceSheet: View {
     @State private var searchTask: Task<Void, Never>?
     @State private var cachedAllPlaces: [PlaceCandidate] = []
     @State private var isLoadingPlaces = true
+    /// 退场已发起。`.task` / `searchTask` 返回后先看这个标志，
+    /// 避免往一个正在销毁的视图写 `@State`（会打断 sheet 的退场动画，表现为整页假死）。
+    @State private var isDismissing = false
 
-    init(stay: Stay, onCommit: @escaping (PlaceCandidate) -> Void) {
+    init(
+        stay: Stay,
+        isPickingNewPlace: Bool = false,
+        onCancel: (() -> Void)? = nil,
+        onCommit: @escaping (PlaceCandidate) -> Void
+    ) {
         self.stay = stay
+        self.isPickingNewPlace = isPickingNewPlace
+        self.onCancel = onCancel
         self.onCommit = onCommit
         _selected = State(initialValue: PlaceCandidate(
             id: "current_\(stay.id.uuidString)",
@@ -987,7 +1005,10 @@ private struct StayChangePlaceSheet: View {
     private var isSearchActive: Bool { !trimmedSearch.isEmpty }
 
     private var selectedRuleInfo: (isActive: Bool, visits: Int) {
-        let rule = store.placeRule(for: stay)
+        // 补录模式下没有锚点停留，规则要按「当前选中的候选点」来找，而不是锚点。
+        let rule: PlaceRule? = isPickingNewPlace
+            ? store.activePlaceRule(containing: CLLocation(latitude: selected.coordinate.latitude, longitude: selected.coordinate.longitude))
+            : store.placeRule(for: stay)
         let r = rule?.radius ?? 150
         let count = store.visitCount(near: selected.coordinate, radius: r)
         return (rule?.isActive ?? false, max(1, count))
@@ -1143,20 +1164,26 @@ private struct StayChangePlaceSheet: View {
                 }
                 .background(Color(.systemGroupedBackground))
             }
-            .navigationTitle(isSearchActive ? "" : "更改地点")
+            .navigationTitle(isSearchActive ? "" : (isPickingNewPlace ? "添加去过的地方" : "更改地点"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if !isSearchActive {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("取消") { dismiss() }
+                        Button("取消") { cancel() }
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("完成") {
-                            // 先同步暂存候选地点再关闭弹窗，由父级 sheet 的 onDismiss 在退场完成后统一落库或弹确认框
+                            // 「更改地点」模式下本页面是自己被 present 出来的，回传候选后要自己 dismiss()。
+                            // 「补录」模式下本页面是**直接嵌在 AddVisitSheet 里**的，这里的 dismiss()
+                            // 关掉的是整个补录弹窗 —— 选完地点就整个消失，永远到不了「确认时间与类型」那一步。
+                            // 所以补录模式只回传候选，由父级切换到确认步骤。
+                            beginTeardown()
                             onCommit(selected)
-                            dismiss()
+                            if !isPickingNewPlace { dismiss() }
                         }
                         .fontWeight(.semibold)
+                        // 补录必须先真的选一个点，否则会把锚点（当前定位）当成新地点写进去
+                        .disabled(isPickingNewPlace && !hasExplicitSelection)
                     }
                 }
             }
@@ -1170,11 +1197,13 @@ private struct StayChangePlaceSheet: View {
                 }
                 searchTask = Task {
                     try? await Task.sleep(nanoseconds: 320_000_000)
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, !isDismissing else { return }
                     await performPOISearch(query: q)
                 }
             }
             .task {
+                // 补录是"我要记一个去过的地方"，默认就该看到全部历史地点，而不是只给锚点周边 1.5km 的。
+                if isPickingNewPlace { showAllPlaces = true }
                 let originLat = stay.latitude
                 let originLon = stay.longitude
                 let staysSnap = store.stays
@@ -1182,8 +1211,14 @@ private struct StayChangePlaceSheet: View {
                 let built = await Task.detached(priority: .userInitiated) {
                     Self.computeAllPlaces(originLat: originLat, originLon: originLon, stays: staysSnap, rules: rulesSnap)
                 }.value
+                // sheet 可能已经开始退场：这时写 @State 会让正在销毁的视图收到状态更新，
+                // 打断退场动画并让整页失去响应（17:2x「补录→取消后假死」的方向 3）。
+                guard !Task.isCancelled, !isDismissing else { return }
                 cachedAllPlaces = built
                 isLoadingPlaces = false
+            }
+            .onDisappear {
+                beginTeardown()
             }
         }
     }
@@ -1202,6 +1237,9 @@ private struct StayChangePlaceSheet: View {
             .joined(separator: " ")
 
         return Group {
+            if isPickingNewPlace {
+                newPlaceMapSection
+            } else {
             VStack(alignment: .leading, spacing: 8) {
                 Text("所选地点")
                     .font(.footnote.weight(.medium))
@@ -1306,6 +1344,7 @@ private struct StayChangePlaceSheet: View {
                     .foregroundColor(.secondary)
                     .padding(.leading, 12)
             }
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -1337,6 +1376,7 @@ private struct StayChangePlaceSheet: View {
                             Button {
                                 Haptics.selection()
                                 selected = item
+                                hasExplicitSelection = true
                             } label: {
                                 HStack(spacing: 12) {
                                     placeBadgeIcon(categoryRaw: item.categoryRaw)
@@ -1391,10 +1431,76 @@ private struct StayChangePlaceSheet: View {
         }
     }
 
+    // MARK: - 补录模式：附近位置地图（不画当前选中点的气泡指针）
+
+    /// 补录时没有"当前停留"这个锚点，所以顶部不显示「所选地点 + 气泡指针 + 半径圈」，
+    /// 改成一整块把附近的历史停留/地点规则都标出来的地图：点一下直接选中，不弹 callout。
+    /// 这样像「鹤城东路46号」这种只存在于自己足迹里、地图 POI 搜不到的地点也能直接补录。
+    private var newPlaceMapSection: some View {
+        let info = selectedRuleInfo
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(hasExplicitSelection ? "所选地点" : "附近的位置")
+                .font(.footnote.weight(.medium))
+                .foregroundColor(.secondary)
+                .padding(.leading, 12)
+
+            VStack(spacing: 0) {
+                if hasExplicitSelection {
+                    HStack(spacing: 12) {
+                        placeBadgeIcon(categoryRaw: selected.categoryRaw)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(selected.name)
+                                .font(.headline)
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                            Text(info.isActive ? "活跃地点 · \(info.visits) 次到访" : "\(info.visits) 次到访")
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "checkmark")
+                            .font(.body.weight(.semibold))
+                            .foregroundColor(.accentColor)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+
+                    Divider()
+                }
+
+                NearbyPlacesMapView(
+                    origin: stay.coordinate,
+                    candidates: cachedAllPlaces,
+                    selectedID: hasExplicitSelection ? selected.id : nil,
+                    onSelect: { picked in
+                        Haptics.selection()
+                        selected = picked
+                        hasExplicitSelection = true
+                    }
+                )
+                .frame(height: 260)
+                .overlay(alignment: .bottomLeading) {
+                    Text("点一下地图上的位置直接选中 · 也可以在下方搜索")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(.primary.opacity(0.85))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(10)
+                        .allowsHitTesting(false)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        }
+    }
+
     // MARK: - Search Mode (Rename Option + Create New Place from MapKit POI)
 
     private var searchContentView: some View {
         Group {
+            // 「重命名为」只在修改已有停留时才有意义；补录是新建地点，不显示这一项。
+            if !isPickingNewPlace {
             VStack(alignment: .leading, spacing: 8) {
                 Text("选项")
                     .font(.footnote.weight(.medium))
@@ -1415,6 +1521,7 @@ private struct StayChangePlaceSheet: View {
                         replacesLocation: false
                     )
                     onCommit(renamed)
+                    beginTeardown()
                     dismiss()
                 } label: {
                     HStack(spacing: 12) {
@@ -1434,10 +1541,11 @@ private struct StayChangePlaceSheet: View {
                 }
                 .buttonStyle(.plain)
             }
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("创建新地点")
+                    Text(isPickingNewPlace ? "地图上的地点" : "创建新地点")
                         .font(.footnote.weight(.medium))
                         .foregroundColor(.secondary)
                     if isSearching {
@@ -1447,7 +1555,9 @@ private struct StayChangePlaceSheet: View {
                 .padding(.leading, 12)
 
                 if searchResults.isEmpty && !isSearching {
-                    Text("未找到匹配的地图地点，可以直接点击上方“重命名为”保存。")
+                    Text(isPickingNewPlace
+                         ? "地图上没搜到这个地点。可以回上一页，在「附近的位置」里直接点选自己足迹里的地点。"
+                         : "未找到匹配的地图地点，可以直接点击上方“重命名为”保存。")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1458,7 +1568,10 @@ private struct StayChangePlaceSheet: View {
                         ForEach(Array(searchResults.enumerated()), id: \.element.id) { idx, item in
                             Button {
                                 onCommit(item)
-                                dismiss()
+                                // 同「完成」按钮：补录模式下本页面嵌在 AddVisitSheet 里，
+                                // dismiss() 关的是整个补录弹窗，选完就什么都没了。
+                                beginTeardown()
+                                if !isPickingNewPlace { dismiss() }
                             } label: {
                                 HStack(spacing: 12) {
                                     placeBadgeIcon(categoryRaw: item.categoryRaw)
@@ -1511,17 +1624,50 @@ private struct StayChangePlaceSheet: View {
         searchTask = Task { await performPOISearch(query: query) }
     }
 
+    /// 标记退场开始：停掉在飞的任务，之后任何异步返回都不再写 `@State`。
+    private func beginTeardown() {
+        guard !isDismissing else { return }
+        isDismissing = true
+        searchTask?.cancel()
+        searchTask = nil
+    }
+
+    /// 「取消」的唯一出口。
+    ///
+    /// 补录模式下本页面**直接嵌在 `AddVisitSheet` 的 body 里**，不是自己被 present 的，
+    /// 所以这里的 `dismiss()` 关掉的是**整个补录弹窗**，同时外层 `.sheet(item:)` 的
+    /// `onDismiss` 又会把 `activeSheet` 置 nil —— dismiss 环境与 item 绑定同时动作，
+    /// 退场动画会卡在半途、残留一层吞掉全部触摸的呈现层。
+    /// 现象就是 17:2x 报告的「主线程活着（时间线动画还在播）但任何触摸都无效」。
+    ///
+    /// 因此补录模式必须把关闭动作**交回父级**，由 `AddVisitSheet` 统一 dismiss 一次。
+    private func cancel() {
+        beginTeardown()
+        if let onCancel {
+            onCancel()
+        } else {
+            dismiss()
+        }
+    }
+
     @MainActor
     private func performPOISearch(query: String) async {
+        guard !isDismissing else { return }
         isSearching = true
         defer { isSearching = false }
         let req = MKLocalSearch.Request()
         req.naturalLanguageQuery = query
-        req.region = MKCoordinateRegion(center: stay.coordinate.onMap, latitudinalMeters: 4_000, longitudinalMeters: 4_000)
+        // 补录是"我要记一个去过的地方"，不该被锚点周边 4km 框住；改地点时保持原逻辑。
+        if !isPickingNewPlace {
+            req.region = MKCoordinateRegion(center: stay.coordinate.onMap, latitudinalMeters: 4_000, longitudinalMeters: 4_000)
+        }
         guard let response = try? await MKLocalSearch(request: req).start() else {
+            guard !isDismissing else { return }
             searchResults = []
             return
         }
+        // 网络请求返回时 sheet 可能已经在退场
+        guard !Task.isCancelled, !isDismissing else { return }
         let originMapLoc = CLLocation(latitude: stay.coordinate.onMap.latitude, longitude: stay.coordinate.onMap.longitude)
         let mapped: [PlaceCandidate] = response.mapItems.compactMap { item in
             guard let name = item.name?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty else { return nil }
@@ -1557,6 +1703,150 @@ private struct StayChangePlaceSheet: View {
         }
         let rounded = max(10, Int((meters / 10.0).rounded()) * 10)
         return "\(rounded) 米"
+    }
+}
+
+// MARK: - 补录用「附近的位置」地图（不画气泡指针，点一下直接选中）
+
+/// 把附近的历史停留点与地点规则都标出来。**不画当前选中点的气泡指针**，也不弹 callout ——
+/// 点一下直接选中。补录时没有"当前停留"这个锚点，所以不能沿用带原点指针 + 半径圈的
+/// `RondPOIPickerMKMapView`。
+struct NearbyPlacesMapView: UIViewRepresentable {
+    let origin: CLLocationCoordinate2D
+    let candidates: [PlaceCandidate]
+    let selectedID: String?
+    let onSelect: (PlaceCandidate) -> Void
+
+    /// 只画锚点周边这个范围内的点；全量候选可能遍布全国，画出来没有意义。
+    private static let nearbyLimitMeters: Double = 5_000
+
+    final class CandidateAnnotation: NSObject, MKAnnotation {
+        let candidate: PlaceCandidate
+        let coordinate: CLLocationCoordinate2D
+        var title: String? { candidate.name }
+        init(candidate: PlaceCandidate) {
+            self.candidate = candidate
+            self.coordinate = candidate.coordinate.onMap
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
+        // 先立旗：退场动画期间 updateUIView / 代理回调仍会进来，必须立刻停手，
+        // 否则会继续往一张正在拆除的地图上增删标注。
+        coordinator.isTornDown = true
+        coordinator.byID.removeAll()
+        // iOS 16 上不释放 delegate / 标注会残留图层，表现为内存上涨与偶发假死；
+        // 但**同步**在 sheet 退场动画中途摘 delegate + 删标注，会和仍在加载瓦片的 MKMapView
+        // 抢同一把内部锁，退场动画可能卡在半途 → 残留 dimming view 吞掉全部触摸。
+        // 因此把拆除推迟到下一轮 RunLoop。
+        DispatchQueue.main.async { [weak map] in
+            guard let map else { return }
+            map.delegate = nil
+            map.removeAnnotations(map.annotations)
+        }
+    }
+
+    func makeUIView(context: Context) -> MKMapView {
+        let map = MKMapView()
+        map.delegate = context.coordinator
+        map.pointOfInterestFilter = .excludingAll
+        map.showsCompass = false
+        map.isRotateEnabled = false
+        map.isPitchEnabled = false
+        return map
+    }
+
+    func updateUIView(_ map: MKMapView, context: Context) {
+        let coordinator = context.coordinator
+        guard !coordinator.isTornDown else { return }
+        coordinator.parent = self
+        let nearby = candidates.filter { ($0.distanceMeters ?? .greatestFiniteMagnitude) <= Self.nearbyLimitMeters }
+        let sig = nearby.map(\.id).joined(separator: "|")
+        guard coordinator.lastSignature != sig else {
+            applySelection(on: map, coordinator: coordinator)
+            return
+        }
+        coordinator.lastSignature = sig
+
+        map.removeAnnotations(map.annotations)
+        let items = Array(nearby.prefix(120)).map(CandidateAnnotation.init)
+        map.addAnnotations(items)
+        coordinator.byID = Dictionary(items.map { ($0.candidate.id, $0) }, uniquingKeysWith: { a, _ in a })
+
+        if items.isEmpty {
+            map.setRegion(
+                MKCoordinateRegion(center: origin.onMap, latitudinalMeters: 3_000, longitudinalMeters: 3_000),
+                animated: false
+            )
+        } else {
+            let lats = items.map(\.coordinate.latitude)
+            let lons = items.map(\.coordinate.longitude)
+            let minLat = lats.min() ?? origin.onMap.latitude
+            let maxLat = lats.max() ?? origin.onMap.latitude
+            let minLon = lons.min() ?? origin.onMap.longitude
+            let maxLon = lons.max() ?? origin.onMap.longitude
+            let region = MKCoordinateRegion(
+                center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2),
+                span: MKCoordinateSpan(
+                    // 至少留 0.02°（约 2km）视野，避免只有一个点时把地图放到街道级
+                    latitudeDelta: max((maxLat - minLat) * 1.7, 0.02),
+                    longitudeDelta: max((maxLon - minLon) * 1.7, 0.02)
+                )
+            )
+            map.setRegion(region, animated: false)
+        }
+        applySelection(on: map, coordinator: coordinator)
+    }
+
+    private func applySelection(on map: MKMapView, coordinator: Coordinator) {
+        guard !coordinator.isTornDown else { return }
+        if let selectedID, let ann = coordinator.byID[selectedID] {
+            if map.selectedAnnotations.first !== ann {
+                map.selectAnnotation(ann, animated: false)
+            }
+        } else if let current = map.selectedAnnotations.first {
+            map.deselectAnnotation(current, animated: false)
+        }
+    }
+
+    final class Coordinator: NSObject, MKMapViewDelegate {
+        var parent: NearbyPlacesMapView
+        var lastSignature = ""
+        var byID: [String: CandidateAnnotation] = [:]
+        /// `dismantleUIView` 之后置 true：退场动画期间 updateUIView / 代理回调仍会进来，
+        /// 继续增删标注会与 MKMapView 的瓦片加载抢锁，表现为整页假死。
+        var isTornDown = false
+
+        init(_ parent: NearbyPlacesMapView) { self.parent = parent }
+
+        func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            guard !isTornDown else { return nil }
+            guard let ann = annotation as? CandidateAnnotation else { return nil }
+            let reuseID = "wt16.nearby.candidate"
+            let view = (mapView.dequeueReusableAnnotationView(withIdentifier: reuseID) as? MKMarkerAnnotationView)
+                ?? MKMarkerAnnotationView(annotation: ann, reuseIdentifier: reuseID)
+            view.annotation = ann
+            view.canShowCallout = false
+            view.displayPriority = .defaultHigh
+            view.markerTintColor = UIColor(PlaceCategory.displayTint(forRawValue: ann.candidate.categoryRaw))
+            view.glyphImage = UIImage(systemName: PlaceCategory.displaySymbol(forRawValue: ann.candidate.categoryRaw))
+            return view
+        }
+
+        func mapView(_ mapView: MKMapView, didSelect view: MKAnnotationView) {
+            guard !isTornDown else { return }
+            guard let ann = view.annotation as? CandidateAnnotation else { return }
+            let candidate = ann.candidate
+            // `updateUIView` 里的 `selectAnnotation` 会**同步**回调到这里，
+            // 直接写 @State 属于「视图更新期间修改状态」，SwiftUI 未定义行为，
+            // 会把呈现层卡在半途。推迟到下一轮 RunLoop，避开 updateUIView 的调用栈。
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isTornDown else { return }
+                self.parent.onSelect(candidate)
+            }
+        }
     }
 }
 
@@ -2035,6 +2325,32 @@ struct PlaceCategoryMoreMenu: View {
 
     var body: some View {
         Menu {
+            ForEach(prefs.customGroups) { customGroup in
+                let groupEntries = prefs.entries(in: customGroup)
+                if !groupEntries.isEmpty {
+                    Menu {
+                        ForEach(groupEntries) { entry in
+                            Button {
+                                if let kindRaw = entry.kindRawValue {
+                                    onSelect(.kind(kindRaw))
+                                } else {
+                                    onSelect(.raw(entry.id))
+                                }
+                            } label: {
+                                HStack {
+                                    Label(entry.title, systemImage: entry.symbol)
+                                    if currentRaw == entry.id {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(customGroup.title, systemImage: customGroup.symbol)
+                    }
+                }
+            }
+
             if !prefs.remainingCustomEntries.isEmpty {
                 Menu {
                     ForEach(prefs.remainingCustomEntries) { entry in

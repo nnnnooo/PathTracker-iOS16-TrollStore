@@ -1572,7 +1572,13 @@ private struct TimelineStayRow: View {
             photos = []
             try? await Task.sleep(nanoseconds: 140_000_000)
             guard !Task.isCancelled else { return }
-            photos = await StintPhotoFetcher.shared.stayPhotoItems(for: stay, among: dayStays)
+            // 分批渐进：每批缩略图出来就先显示，不用等 36 张全部拉完
+            photos = await StintPhotoFetcher.shared.stayPhotoItems(for: stay, among: dayStays) { partial in
+                Task { @MainActor in
+                    guard !Task.isCancelled else { return }
+                    photos = partial
+                }
+            }
         }
     }
 
@@ -1679,7 +1685,12 @@ private struct TimelineMoveRow: View {
                 excluding: dayStays,
                 moveID: moveID,
                 among: peerMoves
-            )
+            ) { partial in
+                Task { @MainActor in
+                    guard !Task.isCancelled else { return }
+                    photos = partial
+                }
+            }
         }
     }
 }

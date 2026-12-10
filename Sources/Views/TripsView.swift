@@ -19,6 +19,7 @@ struct TripsView: View {
     @Binding var showingSettings: Bool
     var replayToken: Int = 0
     @EnvironmentObject private var store: DataStore
+    @Environment(\.colorScheme) private var colorScheme
 
     fileprivate struct DiscoveredCardData: Identifiable, Sendable {
         let item: TripFinder.DiscoveredTrip
@@ -103,20 +104,12 @@ struct TripsView: View {
         return matched.isEmpty ? yearGroups : matched
     }
 
+    /// `.task(id:)` 的签名。必须是 O(1)：它在每次 body 求值时都会被重算，
+    /// 而 body 会随 store 的任意 @Published 变化重算（包括本 tab 不可见时）。
+    /// 原实现遍历全部 trips 做 6 次 hasher.combine，trips 多了就是持续的主线程开销。
+    /// 改用 store.tripsRevision（任何 trips 变更都会 +1），语义不变但不再遍历。
     private var tripsContentSignature: String {
-        var hasher = Hasher()
-        hasher.combine(store.stays.count)
-        hasher.combine(store.chunks.count)
-        hasher.combine(store.trips.count)
-        for t in store.trips {
-            hasher.combine(t.id)
-            hasher.combine(t.title)
-            hasher.combine(t.coverEmoji)
-            hasher.combine(t.startDate.timeIntervalSince1970)
-            hasher.combine(t.endDate?.timeIntervalSince1970 ?? -1)
-            hasher.combine(t.notes)
-        }
-        return String(hasher.finalize())
+        "\(store.stays.count)|\(store.chunks.count)|\(store.tripsRevision)"
     }
 
     var body: some View {
@@ -173,14 +166,11 @@ struct TripsView: View {
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 34)
-                        } else if !hasLoadedOnce && yearGroups.isEmpty {
-                            HStack {
-                                Spacer()
-                                ProgressView("正在整理旅程…")
-                                Spacer()
-                            }
-                            .padding(.vertical, 36)
                         } else {
+                            // ⚠️ 这里曾经有一个 `ProgressView("正在整理旅程…")` 的加载态。
+                            // 首次计算通常几十毫秒就结束，加载态只会「闪一下」然后被卡片顶掉，
+                            // 观感比空白更难受。计算结果直接来自 TripsComputedCache（跨页面常驻），
+                            // 所以这里直接渲染内容，算完自然出现即可。
                             // 原版年份筛选横向胶囊栏（全部 N | 2026 M | 2025 K ...）
                             if yearGroups.count > 1 {
                                 yearFilterStrip
@@ -365,6 +355,26 @@ struct TripsView: View {
                 yearGroups = computed.1
                 recordingCards = computed.2
                 hasLoadedOnce = true
+            }
+            // 卡片地图快照预热：先只烘当前配色下的前几张。卡片 init 会直接读内存缓存，
+            // 命中就是「一打开就已经有图」，不用等 MKMapSnapshotter 现拉瓦片。
+            .task(id: tripsContentSignature) {
+                let isDark = colorScheme == .dark
+                let all = recordingCards + yearGroups.flatMap(\.cards)
+                // 第一遍：把磁盘里已有的快照读回内存（纯文件读，很快）。
+                // 内存缓存是 36 条 LRU，所以只预读最靠前的 24 张 —— 也就是用户马上会看到的那几屏。
+                let keys = all.prefix(24).map { OriginalTripCardView.mapCacheKey(for: $0, isDark: isDark) }
+                await Task.detached(priority: .utility) {
+                    for key in keys {
+                        if Task.isCancelled { return }
+                        _ = TripCardMapCache.shared.loadFromDisk(key)
+                    }
+                }.value
+                // 第二遍：只给最靠前的几张现渲染磁盘里没有的图。
+                for card in all.prefix(6) {
+                    if Task.isCancelled { return }
+                    await OriginalTripCardView.prewarmMap(for: card, isDark: isDark)
+                }
             }
         }
     }
@@ -653,6 +663,23 @@ private final class TripCardPhotoCache {
     static let shared = TripCardPhotoCache()
     private var cache: [String: (count: Int, photos: [UIImage])] = [:]
     private let lock = NSLock()
+    private let diskDir: URL
+
+    private struct DiskMeta: Codable {
+        let count: Int
+        let imageCount: Int
+    }
+
+    private init() {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        diskDir = caches.appendingPathComponent("TripCardPhotos", isDirectory: true)
+        try? FileManager.default.createDirectory(at: diskDir, withIntermediateDirectories: true)
+    }
+
+    private func safeKey(_ key: String) -> String {
+        key.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+    }
 
     func clearMemory() {
         lock.lock()
@@ -665,10 +692,51 @@ private final class TripCardPhotoCache {
         return cache[key]
     }
 
+    /// 从磁盘读回上次的「张数 + 三张缩略图」。
+    /// 旅程卡片右下角那三张小照片原来是**纯内存缓存** —— 每次冷启动都要重新枚举整段行程的相册、
+    /// 再逐张取缩略图，这正是「打开旅程页照片要等一会儿」的原因。落盘之后第二次打开直接秒出，
+    /// 相册枚举退化成后台刷新（照片变了才会更新）。
+    func loadFromDisk(_ key: String) -> (count: Int, photos: [UIImage])? {
+        if let mem = get(key) { return mem }
+        let safe = safeKey(key)
+        let metaURL = diskDir.appendingPathComponent("\(safe).json")
+        guard let data = try? Data(contentsOf: metaURL),
+              let meta = try? JSONDecoder().decode(DiskMeta.self, from: data) else { return nil }
+        var images: [UIImage] = []
+        for idx in 0..<meta.imageCount {
+            let url = diskDir.appendingPathComponent("\(safe)-\(idx).jpg")
+            guard let imgData = try? Data(contentsOf: url), let img = UIImage(data: imgData) else { continue }
+            images.append(img)
+        }
+        guard images.count == meta.imageCount else { return nil }
+        let value = (meta.count, images)
+        lock.lock()
+        cache[key] = value
+        lock.unlock()
+        return value
+    }
+
     func set(_ value: (count: Int, photos: [UIImage]), for key: String) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         if cache.count > 48 { cache.removeAll() }
         cache[key] = value
+        lock.unlock()
+
+        let safe = safeKey(key)
+        let metaURL = diskDir.appendingPathComponent("\(safe).json")
+        let meta = DiskMeta(count: value.count, imageCount: value.photos.count)
+        let images = value.photos
+        DispatchQueue.global(qos: .utility).async {
+            for (idx, img) in images.enumerated() {
+                let url = self.diskDir.appendingPathComponent("\(safe)-\(idx).jpg")
+                if let data = img.jpegData(compressionQuality: 0.82) {
+                    try? data.write(to: url, options: .atomic)
+                }
+            }
+            if let data = try? JSONEncoder().encode(meta) {
+                try? data.write(to: metaURL, options: .atomic)
+            }
+        }
     }
 
     func remove(_ key: String) {
@@ -694,6 +762,36 @@ private final class TripDetailAssetsCache {
     }
 }
 
+/// 限制同时运行的 MKMapSnapshotter 数量。
+/// 卡片一多（可见卡片 + 预热）会同时开十几个快照器，互相抢瓦片渲染资源，
+/// 每一张都变慢；排队后总时长反而更短，可见卡片也能先出图。
+private actor TripMapRenderGate {
+    static let shared = TripMapRenderGate()
+    private let limit = 3
+    private var running = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if running < limit {
+            running += 1
+            return
+        }
+        await withCheckedContinuation { cont in
+            waiters.append(cont)
+        }
+    }
+
+    func release() {
+        // 有等待者就直接把名额让给它（running 不变），否则归还名额
+        if let next = waiters.first {
+            waiters.removeFirst()
+            next.resume()
+        } else if running > 0 {
+            running -= 1
+        }
+    }
+}
+
 private struct OriginalTripCardView: View {
     let model: TripsView.TripCardModel
     let replayToken: Int
@@ -711,19 +809,30 @@ private struct OriginalTripCardView: View {
         "\(trip.id.uuidString)-\(Int(trip.startDate.timeIntervalSince1970))-\(Int((trip.endDate ?? trip.startDate).timeIntervalSince1970))-\(StintPhotoFetcher.locatedOnly)"
     }
 
-    private static func mapCacheKey(for model: TripsView.TripCardModel, isDark: Bool) -> String {
-        var hasher = Hasher()
+    fileprivate static func mapCacheKey(for model: TripsView.TripCardModel, isDark: Bool) -> String {
+        // ⚠️ 这里原来用的是 `Hasher()`。Swift 的 Hasher **每个进程随机播种**，
+        // 同一个输入在不同次启动里算出来的 finalize() 完全不一样 —— 结果就是磁盘缓存
+        // 跨启动永远命中不了，每次打开旅程页所有卡片都要重新跑一遍 MKMapSnapshotter
+        // （实测单张 300~500ms，还互相抢瓦片资源），表现就是「打开先是一片蓝，等一会儿才出图」。
+        // 换成跨进程稳定的 FNV-1a，磁盘缓存才能真正复用。
+        var parts: [String] = []
         let topCities = Array(model.cities.prefix(4))
-        hasher.combine(topCities.count)
         for city in topCities {
-            hasher.combine(city.name)
-            hasher.combine(Int((city.center.latitude * 1000).rounded()))
-            hasher.combine(Int((city.center.longitude * 1000).rounded()))
+            parts.append("\(city.name)@\(Int((city.center.latitude * 1000).rounded()))_\(Int((city.center.longitude * 1000).rounded()))")
         }
         if topCities.isEmpty {
-            hasher.combine(model.coordinates.count)
+            parts.append("n\(model.coordinates.count)")
         }
-        return "v2-\(model.trip.id.uuidString)-\(isDark)-\(abs(hasher.finalize()))"
+        return "v3-\(model.trip.id.uuidString)-\(isDark ? "d" : "l")-\(stableHash(parts.joined(separator: "|")))"
+    }
+
+    /// FNV-1a 64 位：跨进程、跨版本稳定（Swift 的 Hasher 不是）。
+    private static func stableHash(_ text: String) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in text.utf8 {
+            hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
+        }
+        return String(hash, radix: 16)
     }
 
     init(model: TripsView.TripCardModel, replayToken: Int = 0) {
@@ -822,12 +931,9 @@ private struct OriginalTripCardView: View {
         .task(id: "\(trip.id.uuidString)-\(trip.startDate.timeIntervalSince1970)-\(trip.endDate?.timeIntervalSince1970 ?? 0)-\(colorScheme == .dark)") {
             await loadMapAndPhotos()
         }
-        .onAppear {
-            Task { await refreshPhotosIfNeeded() }
-        }
-        .onChange(of: replayToken) { _ in
-            Task { await refreshPhotosIfNeeded() }
-        }
+        // 这里原来还有一个 `.onAppear { refreshPhotosIfNeeded() }`，和 `.task` 里的 loadPhotos()
+        // 是**同一次出现跑两遍完整相册枚举**。`.task` 在卡片消失时取消、重新出现时会重跑，
+        // 已经完整覆盖 onAppear 的场景，留着只是白白把 PhotoKit 的工作量翻倍。
     }
 
     private func tripFactChip(symbol: String, text: String) -> some View {
@@ -856,24 +962,66 @@ private struct OriginalTripCardView: View {
         return placed
     }
 
+    /// 页面出现时把卡片的地图快照提前烘好。卡片 `init` 会直接读内存缓存，
+    /// 命中就是「一打开就已经有图」，不用等 MKMapSnapshotter 现拉瓦片。
+    fileprivate static func prewarmMap(for model: TripsView.TripCardModel, isDark: Bool) async {
+        let key = mapCacheKey(for: model, isDark: isDark)
+        if TripCardMapCache.shared.get(key) != nil { return }
+        if await Task.detached(priority: .utility, operation: { TripCardMapCache.shared.loadFromDisk(key) }).value != nil { return }
+        let topCities = Array(model.cities.prefix(4))
+        let fallbackCoords = topCities.isEmpty ? model.coordinates : topCities.map(\.center)
+        guard let region = region(around: fallbackCoords) else { return }
+        let size = CGSize(width: max(UIScreen.main.bounds.width - 32, 300), height: 200)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        if let rendered = await renderMap(region: region, size: size, cities: topCities, dark: isDark) {
+            TripCardMapCache.shared.set(rendered, for: key)
+        }
+        let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        if ms > 500 {
+            wtPerfLog("旅程地图慢", String(format: "预热%.0fms", ms))
+        }
+    }
+
     private func loadMapAndPhotos() async {
+        // 地图快照（MKMapSnapshotter 要拉瓦片）和照片抓取互不依赖，旧实现是串行的，
+        // 卡片要等地图出来才开始找照片。改成并发，两边同时跑。
+        async let mapTask: Void = loadMap()
+        async let photoTask: Void = loadPhotos()
+        _ = await (mapTask, photoTask)
+    }
+
+    private func loadMap() async {
         let isDark = colorScheme == .dark
         let topCities = Array(model.cities.prefix(4))
         let fallbackCoords = topCities.isEmpty ? model.coordinates : topCities.map(\.center)
         let key = Self.mapCacheKey(for: model, isDark: isDark)
+        let t0 = CFAbsoluteTimeGetCurrent()
 
         if let mem = TripCardMapCache.shared.get(key) {
             mapResult = mem
-        } else if let disk = await Task.detached(priority: .userInitiated, operation: { TripCardMapCache.shared.loadFromDisk(key) }).value {
-            mapResult = disk
-        } else if let region = Self.region(around: fallbackCoords) {
-            let size = CGSize(width: max(UIScreen.main.bounds.width - 32, 300), height: mapHeight)
-            if let rendered = await Self.renderMap(region: region, size: size, cities: topCities, dark: isDark) {
-                TripCardMapCache.shared.set(rendered, for: key)
-                mapResult = rendered
-            }
+            return
         }
+        if let disk = await Task.detached(priority: .userInitiated, operation: { TripCardMapCache.shared.loadFromDisk(key) }).value {
+            mapResult = disk
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+            if ms > 300 {
+                wtPerfLog("旅程地图慢", String(format: "磁盘读图%.0fms", ms))
+            }
+            return
+        }
+        guard let region = Self.region(around: fallbackCoords) else { return }
+        let size = CGSize(width: max(UIScreen.main.bounds.width - 32, 300), height: mapHeight)
+        if let rendered = await Self.renderMap(region: region, size: size, cities: topCities, dark: isDark) {
+            TripCardMapCache.shared.set(rendered, for: key)
+            mapResult = rendered
+        }
+        let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        if ms > 500 {
+            wtPerfLog("旅程地图慢", String(format: "卡片现渲染%.0fms（含磁盘读图）", ms))
+        }
+    }
 
+    private func loadPhotos() async {
         let pKey = Self.photoCacheKey(for: trip)
         if let cachedPhotos = TripCardPhotoCache.shared.get(pKey) {
             photoCount = cachedPhotos.count
@@ -886,11 +1034,36 @@ private struct OriginalTripCardView: View {
         let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard auth == .authorized || auth == .limited else { return }
         let pKey = Self.photoCacheKey(for: trip)
-        let start = trip.startDate
-        let end = trip.endDate ?? Date()
-        let tripCoords = model.coordinates.isEmpty ? model.cities.map(\.center) : model.coordinates
-        let found = await TripPhotoFetcher.fetchAssets(from: start, to: end, nearCoordinates: tripCoords)
-        TripDetailAssetsCache.shared.set(found, for: pKey)
+        // 先把上次落盘的三张缩略图顶上去，卡片立刻有照片；相册枚举退到后台做刷新。
+        if TripCardPhotoCache.shared.get(pKey) == nil {
+            if let disk = await Task.detached(priority: .userInitiated, operation: { TripCardPhotoCache.shared.loadFromDisk(pKey) }).value {
+                photoCount = disk.count
+                pilePhotos = disk.photos
+            }
+        }
+        // 同一趟旅程的相册枚举整个 App 会话只做一次。
+        // 旧实现每次卡片出现都把「整段行程日期范围」的照片全量枚举一遍（长旅程上千张，
+        // 还要逐张算到锚点坐标的距离），卡片一多就是 N 遍全库扫描 —— 旅程页照片变慢的主因。
+        // 详情页（loadTripPhotos）打开时仍会重新枚举并刷新这份缓存，新拍的照片不会漏。
+        let found: [PHAsset]
+        if let cachedAssets = TripDetailAssetsCache.shared.get(pKey) {
+            found = cachedAssets
+        } else {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let start = trip.startDate
+            let end = trip.endDate ?? Date()
+            let tripCoords = model.coordinates.isEmpty ? model.cities.map(\.center) : model.coordinates
+            found = await TripPhotoFetcher.fetchAssets(from: start, to: end, nearCoordinates: tripCoords)
+            TripDetailAssetsCache.shared.set(found, for: pKey)
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+            if ms > 400 {
+                wtPerfLog(
+                    "旅程照片慢",
+                    String(format: "相册枚举%.0fms · 命中%d张 · 跨度%.1f天 · 锚点%d个",
+                           ms, found.count, end.timeIntervalSince(start) / 86_400, tripCoords.count)
+                )
+            }
+        }
         let count = found.count
         if let cached = TripCardPhotoCache.shared.get(pKey), cached.count == count {
             if photoCount != count || pilePhotos.count != cached.photos.count {
@@ -909,17 +1082,20 @@ private struct OriginalTripCardView: View {
         let pool = favs.count >= 3 ? favs : found
         let step = max(1, pool.count / 3)
         let picked = stride(from: 0, to: pool.count, by: step).prefix(3).map { pool[$0] }
-        var thumbs: [UIImage] = []
-        for asset in picked {
-            if let img = await TripPhotoFetcher.thumbnail(for: asset, side: 150) {
-                thumbs.append(img)
+        // 三张缩略图并发取，不再一张一张串行等
+        let thumbs = await withTaskGroup(of: (Int, UIImage?).self) { group -> [UIImage] in
+            for (idx, asset) in picked.enumerated() {
+                group.addTask { (idx, await TripPhotoFetcher.thumbnail(for: asset, side: 150)) }
             }
+            var ordered = [UIImage?](repeating: nil, count: picked.count)
+            for await (idx, img) in group { ordered[idx] = img }
+            return ordered.compactMap { $0 }
         }
         TripCardPhotoCache.shared.set((count, thumbs), for: pKey)
         pilePhotos = thumbs
     }
 
-    private static func region(around coordinates: [CLLocationCoordinate2D]) -> MKCoordinateRegion? {
+    fileprivate static func region(around coordinates: [CLLocationCoordinate2D]) -> MKCoordinateRegion? {
         let valid = coordinates.filter { CLLocationCoordinate2DIsValid($0) && $0.latitude.isFinite && $0.longitude.isFinite }
         guard !valid.isEmpty else { return nil }
         let lats = valid.map(\.latitude)
@@ -945,16 +1121,24 @@ private struct OriginalTripCardView: View {
     }
 
     @MainActor
-    private static func renderMap(region: MKCoordinateRegion, size: CGSize, cities: [TripsView.TripCityPin], dark: Bool) async -> TripCardMapResult? {
+    fileprivate static func renderMap(region: MKCoordinateRegion, size: CGSize, cities: [TripsView.TripCityPin], dark: Bool) async -> TripCardMapResult? {
         guard size.width > 0, size.height > 0, size.width.isFinite, size.height.isFinite,
               CLLocationCoordinate2DIsValid(region.center),
               region.center.latitude.isFinite, region.center.longitude.isFinite,
               region.span.latitudeDelta.isFinite, region.span.longitudeDelta.isFinite,
               region.span.latitudeDelta > 0, region.span.longitudeDelta > 0 else { return nil }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        // 限制同时进行的快照器数量：可见卡片 + 预热一起开十几个 MKMapSnapshotter 时，
+        // 它们互相抢瓦片渲染资源，结果是每一张都变慢。排队总时长反而更短。
+        await TripMapRenderGate.shared.acquire()
+        let tGate = CFAbsoluteTimeGetCurrent()
         let options = MKMapSnapshotter.Options()
         options.region = region
         options.size = size
-        options.scale = UIScreen.main.scale
+        // 卡片地图只有 200pt 高，2x 已经足够清晰；3x 要多渲染 2.25 倍像素，
+        // 实测单张快照 508ms 里有相当大一部分就是这多出来的像素。降到 2x 后单张明显变快。
+        // （地图缓存键不变，磁盘里已有的旧图继续命中，不会因为这次改动触发全量重渲染。）
+        options.scale = 2
         options.mapType = .mutedStandard
         options.pointOfInterestFilter = .excludingAll
         options.traitCollection = UITraitCollection(traitsFrom: [
@@ -962,7 +1146,7 @@ private struct OriginalTripCardView: View {
             UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
         ])
         let snapshotter = MKMapSnapshotter(options: options)
-        return await withTaskCancellationHandler {
+        let rendered: TripCardMapResult? = await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
                 snapshotter.start(with: DispatchQueue.global(qos: .userInitiated)) { snapshot, _ in
                     guard let snapshot else {
@@ -982,6 +1166,18 @@ private struct OriginalTripCardView: View {
         } onCancel: {
             snapshotter.cancel()
         }
+        await TripMapRenderGate.shared.release()
+        let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        if totalMs > 300 {
+            wtPerfLog(
+                "旅程地图慢",
+                String(format: "快照%.0fms · 排队%.0fms · %dx%d@%.0fx · %@",
+                       totalMs, (tGate - t0) * 1000,
+                       Int(size.width), Int(size.height), options.scale,
+                       rendered == nil ? "失败" : "成功")
+            )
+        }
+        return rendered
     }
 
     private static func formattedInt(_ n: Int) -> String {
@@ -1087,26 +1283,22 @@ private enum TripPhotoFetcher {
         let requireLocation = StintPhotoFetcher.locatedOnly
         let anchors = nearCoordinates.filter { CLLocationCoordinate2DIsValid($0) && ($0.latitude != 0 || $0.longitude != 0) }
             .map { CLLocation(latitude: $0.latitude, longitude: $0.longitude) }
+        // 走 `StintPhotoFetcher` 的按天索引：同一段日期范围无论被多少张卡片 / 详情页请求，
+        // 相册只查一次，并且与时间线共用同一份缓存。
+        // 旧实现在这里各发一次**无 fetchLimit** 的全量 `PHAsset.fetchAssets`，
+        // 多张卡片同时出现就是 N 遍全库扫描（实测日志：单次 1~3.6 秒，命中 300~600 张）。
+        let raw = await StintPhotoFetcher.shared.assets(from: start, to: end, limit: 3_000)
         return await Task.detached(priority: .utility) { () -> [PHAsset] in
-            let opts = PHFetchOptions()
-            opts.predicate = NSPredicate(
-                format: "mediaType == %d AND creationDate >= %@ AND creationDate <= %@",
-                PHAssetMediaType.image.rawValue,
-                start as NSDate,
-                end as NSDate
-            )
-            opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
-            let res = PHAsset.fetchAssets(with: opts)
             var arr: [PHAsset] = []
-            arr.reserveCapacity(res.count)
-            res.enumerateObjects { asset, _, _ in
-                guard !asset.mediaSubtypes.contains(.photoScreenshot) else { return }
+            arr.reserveCapacity(raw.count)
+            for asset in raw {
+                guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
                 let hasLoc = StintPhotoFetcher.hasValidLocation(asset.location)
-                if requireLocation && !hasLoc { return }
+                if requireLocation && !hasLoc { continue }
                 // 若照片带有有效 GPS 坐标且该旅程有地点坐标，则校验距离，防止把异地拍摄的照片（如青田县）误归入杭州旅程
                 if hasLoc, let loc = asset.location, !anchors.isEmpty {
                     let nearTrip = anchors.contains { loc.distance(from: $0) <= maxDistanceMeters }
-                    guard nearTrip else { return }
+                    guard nearTrip else { continue }
                 }
                 arr.append(asset)
             }

@@ -141,6 +141,9 @@ struct UnifiedMapTabView: View {
 
     @State private var sharedRegionBox = SharedMapRegionBox()
     @State private var sharedMapHost = UnifiedSharedMapHost()
+    /// 每次切换模式 +1，交给各模式自己决定「切过来时缩放到哪」。
+    /// 只有轨迹模式原来会自动缩放，地点 / 省市县切过去时地图不动。
+    @State private var modeSwitchToken = 0
 
     private var sharedRegionBinding: Binding<MKCoordinateRegion?> {
         Binding(
@@ -171,12 +174,14 @@ struct UnifiedMapTabView: View {
                             hideChrome: .constant(isLandscape),
                             embeddedInUnifiedMap: true,
                             sharedRegion: sharedRegionBinding,
-                            sharedHost: sharedMapHost
+                            sharedHost: sharedMapHost,
+                            activationToken: modeSwitchToken
                         )
                     case .places:
                         RondPlacesMapContent(
                             sharedRegion: sharedRegionBinding,
-                            sharedHost: sharedMapHost
+                            sharedHost: sharedMapHost,
+                            activationToken: modeSwitchToken
                         )
                     case .routes:
                         AllRoutesMapScreen(
@@ -196,6 +201,12 @@ struct UnifiedMapTabView: View {
             .toolbarBackground(isLandscape ? .hidden : .visible, for: .tabBar)
             .toolbarBackground(.ultraThinMaterial, for: .tabBar)
             .allowLandscapeOrientation(true)
+            .onChange(of: mode) { newMode in
+                // 只有「地点」模式要显示当前定位蓝点；省市县 / 轨迹都不显示。
+                // 三个模式共享同一个 MKMapView，谁后跑 updateUIView 谁说了算，
+                // 所以这里在模式切换完成后统一再压一次，避免被上一个模式的设置盖掉。
+                sharedMapHost.mapView.showsUserLocation = (newMode == .places)
+            }
         }
     }
 
@@ -207,6 +218,7 @@ struct UnifiedMapTabView: View {
                     Button {
                         guard mode != item else { return }
                         Haptics.selection()
+                        modeSwitchToken &+= 1
                         withAnimation(.easeInOut(duration: 0.2)) {
                             modeRaw = item.rawValue
                         }
@@ -329,6 +341,8 @@ private enum PlacesEntityCache {
 private struct RondPlacesMapContent: View {
     @Binding var sharedRegion: MKCoordinateRegion?
     let sharedHost: UnifiedSharedMapHost
+    /// 模式切换计数：变化时把视野重新缩放到全部地点
+    var activationToken: Int = 0
 
     @EnvironmentObject private var store: DataStore
     @EnvironmentObject private var engine: LocationEngine
@@ -395,6 +409,7 @@ private struct RondPlacesMapContent: View {
                 isLandscape: isLandscape,
                 initialRegion: sharedRegion,
                 recenterToken: recenterToken,
+                activationToken: activationToken,
                 locateUserToken: locateUserToken,
                 userLocation: engine.currentLocation?.coordinate,
                 focusCoordinate: focusCoordinate,
@@ -410,13 +425,9 @@ private struct RondPlacesMapContent: View {
             )
             .frame(width: 0, height: 0)
 
-            if isLoading && entities.isEmpty {
-                ProgressView("整理地点中…")
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: Capsule())
-            }
+            // ⚠️ 这里曾经有一个 `ProgressView("整理地点中…")` 胶囊。
+            // 地点聚类通常几十毫秒就结束，胶囊只会「闪一下」然后消失，比没有更难受。
+            // 结果直接来自 PlacesEntityCache（跨页面常驻），地图本身已经渲染，不缺这个提示。
 
             VStack(spacing: 8) {
                 if isLandscape {
@@ -924,6 +935,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
     let isLandscape: Bool
     let initialRegion: MKCoordinateRegion?
     let recenterToken: Int
+    let activationToken: Int
     let locateUserToken: Int
     let userLocation: CLLocationCoordinate2D?
     let focusCoordinate: CLLocationCoordinate2D?
@@ -1012,15 +1024,13 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         }
 
         // 3. Recenter all places (uses primary-cluster bounding rect, immune to (0,0) / overseas outliers)
+        if context.coordinator.lastActivationToken != activationToken {
+            context.coordinator.lastActivationToken = activationToken
+            context.coordinator.pendingAutoFrame = true
+        }
         if context.coordinator.lastRecenterToken != recenterToken {
             context.coordinator.lastRecenterToken = recenterToken
-            if !context.coordinator.allBoundingRect.isNull {
-                map.setVisibleMapRect(
-                    context.coordinator.allBoundingRect,
-                    edgePadding: overviewPadding,
-                    animated: true
-                )
-            }
+            context.coordinator.pendingAutoFrame = true
         }
 
         // 4. Center on user location
@@ -1041,29 +1051,62 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 map.setRegion(reg, animated: true)
             }
         }
+
+        // 6. 模式切换 / 点「回到全部地点」时缩放到全部地点。
+        // 放在最后：包围盒要等本轮投影算完才有值，而且要盖过上面的定位/搜索聚焦。
+        if context.coordinator.pendingAutoFrame, !context.coordinator.allBoundingRect.isNull {
+            context.coordinator.pendingAutoFrame = false
+            map.setVisibleMapRect(
+                context.coordinator.allBoundingRect,
+                edgePadding: overviewPadding,
+                animated: true
+            )
+        }
     }
 
     static func dismantleUIView(_ driver: UIView, coordinator: Coordinator) {
         coordinator.isDismantled = true
         coordinator.onRegionChanged = nil
         if let map = coordinator.attachedMap {
-            map.removeOverlays(map.overlays)
-            map.removeAnnotations(map.annotations)
-            map.showsUserLocation = false
+            // 只清自己加过的东西：省市县 / 地点 / 轨迹三模式共享同一个 MKMapView。
+            // 无条件 map.removeOverlays(map.overlays) / removeAnnotations(map.annotations)
+            // 会把别的模式刚画好的图层一起删掉——这正是「轨迹 → 地点 → 轨迹」后轨迹消失的原因：
+            // SwiftUI 同一事务里先建好新的轨迹视图并加回折线，随后才回收旧分支触发这里。
+            map.removeOverlays(coordinator.appliedOverlays)
+            coordinator.appliedOverlays = []
+            let ownAnnotations = map.annotations.filter { $0 is DiffablePlaceAnnotation }
+            if !ownAnnotations.isEmpty {
+                map.removeAnnotations(ownAnnotations)
+            }
             if map.delegate === coordinator {
+                map.showsUserLocation = false
                 map.delegate = nil
             }
         }
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
+        /// 聚合/散开动画的「一次最多变动多少个标注」阈值，可在设置 → 调试里实时调。
+        static let clusterAnimThresholdKey = "wt16.debug.clusterAnimThreshold"
+        static func clusterAnimThreshold() -> Int {
+            let stored = UserDefaults.standard.object(forKey: clusterAnimThresholdKey) as? Int
+            return max(0, stored ?? 200)
+        }
+
         weak var attachedMap: MKMapView?
+        /// 本 coordinator 当前加到（共享）地图上的轨迹覆盖层，销毁时只移除这一批。
+        var appliedOverlays: [MKOverlay] = []
         var onSelectEntity: (MapPlaceEntity) -> Void
         var onRegionChanged: ((MKCoordinateRegion) -> Void)?
         var isDismantled = false
         var lastEntitySig = ""
         var lastTrackSig = ""
         var lastRecenterToken = 0
+        /// 模式切换计数；-1 保证第一次进入也会自动缩放到全部地点
+        var lastActivationToken = -1
+        /// 待执行的「缩放到全部地点」。包围盒要等本轮投影算完才有值，
+        /// 所以标记留到 updateUIView 末尾再消费。
+        var pendingAutoFrame = false
         var lastLocateToken = 0
         var lastFocusToken = 0
         var didFrameInitial = false
@@ -1074,8 +1117,9 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         private var lastClusterKey = ""
         private var lastTrackViewKey = ""
         private var wasStreetFanOut = false
-        private var singlePinCache: [String: UIImage] = [:]
-        private var clusterCache: [String: UIImage] = [:]
+        /// 正在播放退场动画、尚未真正从地图移除的标注。下一次重算聚合前必须先清掉，
+        /// 否则它们会被当成「已存在」而让同 diffKey 的新标注不再补建，屏幕上就留下一个隐形标记。
+        private var dyingAnnotations: [MKAnnotation] = []
 
         init(onSelectEntity: @escaping (MapPlaceEntity) -> Void) {
             self.onSelectEntity = onSelectEntity
@@ -1152,8 +1196,9 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         /// 视口裁剪 + 两档 LOD 叠加轨迹（仅绘制当前视野内轨迹，彻底消除叠加轨迹卡顿）
         func updateVisibleTracks(on mapView: MKMapView, force: Bool = false) {
             if trackLines.isEmpty {
-                if !mapView.overlays.isEmpty {
-                    mapView.removeOverlays(mapView.overlays)
+                if !appliedOverlays.isEmpty {
+                    mapView.removeOverlays(appliedOverlays)
+                    appliedOverlays = []
                 }
                 lastTrackViewKey = ""
                 return
@@ -1186,12 +1231,15 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 }
             }
 
-            let old = mapView.overlays
-            if !old.isEmpty {
-                mapView.removeOverlays(old)
+            // 只移除本 coordinator 自己加过的覆盖层，绝不能清空 mapView.overlays（共享地图）。
+            if !appliedOverlays.isEmpty {
+                mapView.removeOverlays(appliedOverlays)
+                appliedOverlays = []
             }
             if !polys.isEmpty {
-                mapView.addOverlay(MKMultiPolyline(polys), level: .aboveRoads)
+                let overlay = MKMultiPolyline(polys)
+                mapView.addOverlay(overlay, level: .aboveRoads)
+                appliedOverlays = [overlay]
             }
         }
 
@@ -1344,6 +1392,12 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             }
 
             // 增量 Diff：已存在的同 diffKey 标注原地更新，仅移除离开视野的、添加新进入视野的
+            // 上一次退场动画还没播完的标注先清掉，避免被误判为「已存在」而漏建同 diffKey 的新标注
+            if !dyingAnnotations.isEmpty {
+                mapView.removeAnnotations(dyingAnnotations)
+                dyingAnnotations.removeAll()
+            }
+
             var existingKeys = Set<String>()
             var toRemove: [MKAnnotation] = []
             for ann in mapView.annotations {
@@ -1351,12 +1405,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 if var diffable = ann as? DiffablePlaceAnnotation {
                     if let desired = desiredByKey[diffable.diffKey] {
                         existingKeys.insert(diffable.diffKey)
-                        if diffable.showLabel != desired.showLabel {
-                            diffable.showLabel = desired.showLabel
-                            if let rondView = mapView.view(for: diffable) as? RondPlaceAnnotationView {
-                                rondView.setLabelVisible(desired.showLabel)
-                            }
-                        }
+                        diffable.showLabel = desired.showLabel
                     } else {
                         toRemove.append(ann)
                     }
@@ -1370,32 +1419,69 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 toAdd.append(ann)
             }
 
-            if !toRemove.isEmpty {
-                mapView.removeAnnotations(toRemove)
-            }
-            if !toAdd.isEmpty {
-                mapView.addAnnotations(toAdd)
-            }
-        }
+            guard !toRemove.isEmpty || !toAdd.isEmpty else { return }
 
-        private func configureAnnotationView(_ view: RondPlaceAnnotationView, for annotation: DiffablePlaceAnnotation) {
-            if let cluster = annotation as? GridClusterAnnotation {
-                let subtitle = "\(cluster.topEntity.name)\n+还有\(max(1, cluster.count - 1))条"
-                let diameter: CGFloat = cluster.count >= 100 ? 38 : (cluster.count >= 10 ? 34 : 30)
-                let pointerH: CGFloat = 5
-                let topY: CGFloat = 2
-                let tipY = topY + diameter + pointerH
-                let pinImg = clusterBubbleImage(count: cluster.count, tint: cluster.dominantTint)
-                let lblImg = clusterLabelImage(label: subtitle)
-                view.configure(pinImage: pinImg, labelImage: lblImg, showLabel: cluster.showLabel, tipY: tipY)
-            } else if let ann = annotation as? PlaceEntityAnnotation {
-                let diameter: CGFloat = 30
-                let pointerH: CGFloat = 5
-                let topY: CGFloat = 2
-                let tipY = topY + diameter + pointerH
-                let pinImg = singlePinBubbleImage(for: ann.entity)
-                let lblImg = singlePinLabelImage(for: ann.entity)
-                view.configure(pinImage: pinImg, labelImage: lblImg, showLabel: ann.showLabel, tipY: tipY)
+            // 聚合/散开过渡动画。MapKit 对自定义网格聚合没有原生动画
+            // （原生只有 MKAnnotationView.animatesDrop 的掉落，以及系统 clusteringIdentifier 聚合自带的合并/散开），
+            // 这里用屏幕空间 transform 做「飞入/飞出」：新增标注从最近的旧标注位置弹入，移除标注飞向最近的新标注并淡出。
+            // 一次性变动过多（首次加载/大范围跳变）时不做动画，避免几百个视图同时跑动画拖垮帧率。
+            // 阈值可在「设置 → 调试」里实时调（wt16.debug.clusterAnimThreshold），默认 200。
+            let animBudget = Self.clusterAnimThreshold()
+            let shouldAnimate = (toRemove.count + toAdd.count) <= animBudget
+            guard shouldAnimate else {
+                if !toRemove.isEmpty { mapView.removeAnnotations(toRemove) }
+                if !toAdd.isEmpty { mapView.addAnnotations(toAdd) }
+                return
+            }
+
+            let addPoints = toAdd.map { mapView.convert($0.coordinate, toPointTo: mapView) }
+            let removePoints = toRemove.map { mapView.convert($0.coordinate, toPointTo: mapView) }
+
+            // 退场：飞向最近的新标注并缩小淡出
+            for (idx, ann) in toRemove.enumerated() {
+                guard let v = mapView.view(for: ann) else { continue }
+                let from = removePoints[idx]
+                let to = addPoints.min(by: {
+                    hypot($0.x - from.x, $0.y - from.y) < hypot($1.x - from.x, $1.y - from.y)
+                }) ?? from
+                UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseIn, .beginFromCurrentState]) {
+                    v.transform = CGAffineTransform(translationX: to.x - from.x, y: to.y - from.y).scaledBy(x: 0.35, y: 0.35)
+                    v.alpha = 0
+                }
+            }
+            dyingAnnotations = toRemove
+            mapView.addAnnotations(toAdd)
+
+            // 入场：从最近的旧标注位置弹到位（等 MapKit 完成本轮布局后再取视图）
+            DispatchQueue.main.async { [weak self, weak mapView] in
+                guard let self, let mapView, !self.isDismantled else { return }
+                for ann in toAdd {
+                    guard let v = mapView.view(for: ann) else { continue }
+                    let to = mapView.convert(ann.coordinate, toPointTo: mapView)
+                    let from = removePoints.min(by: {
+                        hypot($0.x - to.x, $0.y - to.y) < hypot($1.x - to.x, $1.y - to.y)
+                    }) ?? to
+                    v.transform = CGAffineTransform(translationX: from.x - to.x, y: from.y - to.y).scaledBy(x: 0.35, y: 0.35)
+                    v.alpha = 0
+                    UIView.animate(
+                        withDuration: 0.46,
+                        delay: 0.06,
+                        usingSpringWithDamping: 0.74,
+                        initialSpringVelocity: 0.5,
+                        options: [.allowUserInteraction, .beginFromCurrentState]
+                    ) {
+                        v.transform = .identity
+                        v.alpha = 1
+                    }
+                }
+            }
+
+            // 退场动画播完再真正移除，MapKit 才会把视图回收进复用队列
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) { [weak self, weak mapView] in
+                guard let self, let mapView else { return }
+                mapView.removeAnnotations(toRemove)
+                let ids = Set(toRemove.map { ObjectIdentifier($0) })
+                self.dyingAnnotations.removeAll { ids.contains(ObjectIdentifier($0)) }
             }
         }
 
@@ -1426,25 +1512,38 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
             if annotation is MKUserLocation { return nil }
 
+            // 与「今天」页统一：全部使用原生 MKMarkerAnnotationView，
+            // 不再使用自绘 RondPlaceAnnotationView。
             if let cluster = annotation as? GridClusterAnnotation {
                 let id = "rondGridCluster"
-                let view = (mapView.dequeueReusableAnnotationView(withIdentifier: id) as? RondPlaceAnnotationView)
-                    ?? RondPlaceAnnotationView(annotation: cluster, reuseIdentifier: id)
+                let view = (mapView.dequeueReusableAnnotationView(withIdentifier: id) as? MKMarkerAnnotationView)
+                    ?? MKMarkerAnnotationView(annotation: cluster, reuseIdentifier: id)
+                // 复用视图可能刚播完聚合退场动画（缩小+透明），必须复位，否则新标注会隐形
+                view.layer.removeAllAnimations()
+                view.transform = .identity
+                view.alpha = 1
                 view.annotation = cluster
+                // 聚合点点击即缩放散开，不需要气泡
                 view.canShowCallout = false
                 view.displayPriority = .required
-                configureAnnotationView(view, for: cluster)
+                view.markerTintColor = cluster.dominantTint
+                view.glyphText = cluster.count > 999 ? "999+" : "\(cluster.count)"
                 return view
             }
 
             if let ann = annotation as? PlaceEntityAnnotation {
                 let id = "rondSinglePlace"
-                let view = (mapView.dequeueReusableAnnotationView(withIdentifier: id) as? RondPlaceAnnotationView)
-                    ?? RondPlaceAnnotationView(annotation: ann, reuseIdentifier: id)
+                let view = (mapView.dequeueReusableAnnotationView(withIdentifier: id) as? MKMarkerAnnotationView)
+                    ?? MKMarkerAnnotationView(annotation: ann, reuseIdentifier: id)
+                view.layer.removeAllAnimations()
+                view.transform = .identity
+                view.alpha = 1
                 view.annotation = ann
+                // 点击直接进详情，不需要系统气泡
                 view.canShowCallout = false
                 view.displayPriority = .required
-                configureAnnotationView(view, for: ann)
+                view.markerTintColor = ann.entity.displayTint
+                view.glyphImage = UIImage(systemName: ann.entity.displaySymbol)
                 return view
             }
 
@@ -1472,225 +1571,14 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 }
                 return
             }
+            // 单个地点：点一下直接进详情（方便改名/改分类），不再先弹气泡
             if let ann = view.annotation as? PlaceEntityAnnotation {
                 mapView.deselectAnnotation(ann, animated: false)
+                Haptics.selection()
                 onSelectEntity(ann.entity)
             }
         }
 
-        private func drawRondBubblePin(
-            in cg: CGContext,
-            circleRect: CGRect,
-            pointerHeight: CGFloat,
-            tint: UIColor
-        ) {
-            let radius = circleRect.width / 2
-            let center = CGPoint(x: circleRect.midX, y: circleRect.midY)
-            let delta = asin(min(0.65, 5.2 / max(1, radius)))
-            let startAngle = CGFloat.pi / 2 + delta
-            let endAngle = CGFloat.pi / 2 - delta
-            let tipPoint = CGPoint(x: circleRect.midX, y: circleRect.maxY + pointerHeight)
-
-            // 单一连续闭合矢量路径（圆弧 + 底部指针），无重叠加减环绕穿帮
-            let outerPath = UIBezierPath(
-                arcCenter: center,
-                radius: radius,
-                startAngle: startAngle,
-                endAngle: endAngle,
-                clockwise: true
-            )
-            outerPath.addLine(to: tipPoint)
-            outerPath.close()
-
-            cg.saveGState()
-            cg.setShadow(offset: CGSize(width: 0, height: 2), blur: 4.5, color: UIColor.black.withAlphaComponent(0.28).cgColor)
-            UIColor.white.setFill()
-            outerPath.fill()
-            cg.restoreGState()
-
-            // 内部渐变色圆面
-            let innerRect = circleRect.insetBy(dx: 2.2, dy: 2.2)
-            let innerPath = UIBezierPath(ovalIn: innerRect)
-            cg.saveGState()
-            innerPath.addClip()
-
-            var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-            let topColor: UIColor
-            let bottomColor: UIColor
-            if tint.getHue(&h, saturation: &s, brightness: &b, alpha: &a) {
-                topColor = UIColor(hue: h, saturation: max(0, s * 0.82), brightness: min(1.0, b * 1.18), alpha: a)
-                bottomColor = UIColor(hue: h, saturation: min(1.0, s * 1.08), brightness: max(0.18, b * 0.78), alpha: a)
-            } else {
-                topColor = tint
-                bottomColor = tint.withAlphaComponent(0.85)
-            }
-
-            let colors = [topColor.cgColor, tint.cgColor, bottomColor.cgColor] as CFArray
-            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 0.52, 1.0]) {
-                cg.drawLinearGradient(
-                    gradient,
-                    start: CGPoint(x: innerRect.minX, y: innerRect.minY),
-                    end: CGPoint(x: innerRect.maxX, y: innerRect.maxY),
-                    options: []
-                )
-            } else {
-                tint.setFill()
-                innerPath.fill()
-            }
-            cg.restoreGState()
-        }
-
-        private func singlePinBubbleImage(for entity: MapPlaceEntity) -> UIImage {
-            let key = "pin|\(entity.displaySymbol)|\(entity.isMarked)|\(entity.displayTint.description)"
-            if let cached = singlePinCache[key] { return cached }
-
-            let circleSize: CGFloat = 30
-            let pointerH: CGFloat = 5
-            let topY: CGFloat = 2
-            let w: CGFloat = circleSize + 10
-            let h: CGFloat = topY + circleSize + pointerH + 4
-            let img = UIGraphicsImageRenderer(size: CGSize(width: w, height: h)).image { ctx in
-                let cg = ctx.cgContext
-                let circleRect = CGRect(x: (w - circleSize) / 2, y: topY, width: circleSize, height: circleSize)
-                drawRondBubblePin(in: cg, circleRect: circleRect, pointerHeight: pointerH, tint: entity.displayTint)
-                if let sym = UIImage(
-                    systemName: entity.displaySymbol,
-                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)
-                )?.withTintColor(.white, renderingMode: .alwaysOriginal) {
-                    let s = sym.size
-                    sym.draw(in: CGRect(
-                        x: circleRect.midX - s.width / 2,
-                        y: circleRect.midY - s.height / 2,
-                        width: s.width,
-                        height: s.height
-                    ))
-                }
-            }
-            if singlePinCache.count > 500 { singlePinCache.removeAll(keepingCapacity: true) }
-            singlePinCache[key] = img
-            return img
-        }
-
-        private func singlePinLabelImage(for entity: MapPlaceEntity) -> UIImage {
-            let shortName = String(entity.name.prefix(10))
-            let sub = entity.displayCategoryTitle
-            let key = "lbl|\(shortName)|\(sub)"
-            if let cached = singlePinCache[key] { return cached }
-
-            let maxLabelW: CGFloat = 104
-            let img = UIGraphicsImageRenderer(size: CGSize(width: maxLabelW, height: 26)).image { _ in
-                let para = NSMutableParagraphStyle()
-                para.alignment = .center
-                para.lineBreakMode = .byTruncatingTail
-                let titleAttr: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 10.5, weight: .semibold),
-                    .foregroundColor: UIColor.label,
-                    .strokeColor: UIColor.systemBackground.withAlphaComponent(0.92),
-                    .strokeWidth: -3.5,
-                    .paragraphStyle: para
-                ]
-                let subAttr: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 9.5, weight: .medium),
-                    .foregroundColor: UIColor.secondaryLabel,
-                    .strokeColor: UIColor.systemBackground.withAlphaComponent(0.92),
-                    .strokeWidth: -3.0,
-                    .paragraphStyle: para
-                ]
-                (shortName as NSString).draw(in: CGRect(x: 2, y: 0, width: maxLabelW - 4, height: 13), withAttributes: titleAttr)
-                (sub as NSString).draw(in: CGRect(x: 2, y: 12, width: maxLabelW - 4, height: 12), withAttributes: subAttr)
-            }
-            if singlePinCache.count > 500 { singlePinCache.removeAll(keepingCapacity: true) }
-            singlePinCache[key] = img
-            return img
-        }
-
-        private func clusterBubbleImage(count: Int, tint: UIColor) -> UIImage {
-            let key = "cpin|\(count)|\(tint.description)"
-            if let cached = clusterCache[key] { return cached }
-
-            let diameter: CGFloat = count >= 100 ? 38 : (count >= 10 ? 34 : 30)
-            let pointerH: CGFloat = 5
-            let topY: CGFloat = 2
-            let w: CGFloat = diameter + 10
-            let h: CGFloat = topY + diameter + pointerH + 4
-            let img = UIGraphicsImageRenderer(size: CGSize(width: w, height: h)).image { ctx in
-                let cg = ctx.cgContext
-                let circleRect = CGRect(x: (w - diameter) / 2, y: topY, width: diameter, height: diameter)
-                drawRondBubblePin(in: cg, circleRect: circleRect, pointerHeight: pointerH, tint: tint)
-                let numStr = "\(count)" as NSString
-                let numAttr: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.monospacedDigitSystemFont(ofSize: count >= 1000 ? 10.5 : (count >= 100 ? 11.5 : 13), weight: .bold),
-                    .foregroundColor: UIColor.white
-                ]
-                let ns = numStr.size(withAttributes: numAttr)
-                numStr.draw(at: CGPoint(x: circleRect.midX - ns.width / 2, y: circleRect.midY - ns.height / 2), withAttributes: numAttr)
-            }
-            if clusterCache.count > 250 { clusterCache.removeAll(keepingCapacity: true) }
-            clusterCache[key] = img
-            return img
-        }
-
-        private func clusterLabelImage(label: String) -> UIImage {
-            let key = "clbl|\(label)"
-            if let cached = clusterCache[key] { return cached }
-
-            let maxW: CGFloat = 114
-            let img = UIGraphicsImageRenderer(size: CGSize(width: maxW, height: 26)).image { _ in
-                let para = NSMutableParagraphStyle()
-                para.alignment = .center
-                para.lineBreakMode = .byTruncatingTail
-                let labelAttr: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 10, weight: .semibold),
-                    .foregroundColor: UIColor.label,
-                    .strokeColor: UIColor.systemBackground.withAlphaComponent(0.92),
-                    .strokeWidth: -3.2,
-                    .paragraphStyle: para
-                ]
-                (label as NSString).draw(in: CGRect(x: 2, y: 0, width: maxW - 4, height: 26), withAttributes: labelAttr)
-            }
-            if clusterCache.count > 250 { clusterCache.removeAll(keepingCapacity: true) }
-            clusterCache[key] = img
-            return img
-        }
-    }
-}
-
-/// 独立气泡与文字双图层标注视图：文字显隐仅切换 labelImageView.isHidden，bounds 与 centerOffset 恒定不变，彻底杜绝平移地图时圆泡拉伸变形或位置跳动。
-private final class RondPlaceAnnotationView: MKAnnotationView {
-    private let pinImageView = UIImageView()
-    private let labelImageView = UIImageView()
-
-    override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
-        super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
-        clipsToBounds = false
-        backgroundColor = .clear
-        addSubview(pinImageView)
-        addSubview(labelImageView)
-    }
-
-    required init?(coder aDecoder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func configure(pinImage: UIImage, labelImage: UIImage, showLabel: Bool, tipY: CGFloat) {
-        let pinSize = pinImage.size
-        let lblSize = labelImage.size
-        image = nil
-        bounds = CGRect(origin: .zero, size: pinSize)
-        centerOffset = CGPoint(x: 0, y: pinSize.height / 2 - tipY)
-        pinImageView.image = pinImage
-        pinImageView.frame = CGRect(origin: .zero, size: pinSize)
-        labelImageView.image = labelImage
-        labelImageView.frame = CGRect(x: (pinSize.width - lblSize.width) / 2, y: tipY + 1, width: lblSize.width, height: lblSize.height)
-        labelImageView.isHidden = !showLabel
-    }
-
-    func setLabelVisible(_ visible: Bool) {
-        labelImageView.isHidden = !visible
-    }
-
-    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        bounds.contains(point)
     }
 }
 

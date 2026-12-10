@@ -52,6 +52,8 @@
 	<string>用于读取每日步数和体能训练路线，在时间线与统计中展示你的步行记录和历史运动轨迹，数据仅保存在本机。</string>
 	<key>NSCalendarsUsageDescription</key>
 	<string>用于将你的地点到访记录导出并同步到系统日历中。</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>用于将你的地点到访记录导出并同步到系统日历中（iOS 17 及以上需要完整访问权限）。</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>CFBundleURLTypes</key>

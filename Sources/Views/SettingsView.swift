@@ -100,6 +100,7 @@ struct SettingsView: View {
     @State private var tidyProgressText: String?
     @State private var isScanningPhotoFix = false
     @State private var photoFixProgressText: String?
+    @State private var isCalibratingPhotoTimes = false
     @State private var isImportingWorkouts = false
     @State private var workoutProgressText: String?
     @State private var blockingTaskTitle: String?
@@ -116,9 +117,9 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                diagnosticsSection
                 accountSection
                 trackingSection
-                diagnosticsSection
                 photosEntrySection
                 dataSection
                 generalAndPrivacySection
@@ -178,11 +179,21 @@ struct SettingsView: View {
                         }
                         if scope == .all && dateRange == nil {
                             retagged = false
-                            store.deleteAllData()
-                            engine.reloadAfterClear()
-                            alertMessage = "已清空全部本机数据（清空前已自动创建本地快照）。"
+                            if store.deleteAllData() {
+                                engine.reloadAfterClear()
+                                alertMessage = "已清空全部本机数据（清空前已自动创建本地快照）。"
+                            } else {
+                                Haptics.warning()
+                                alertMessage = "清空数据时写入本地数据库失败（常见原因：磁盘空间不足或数据库被占用），数据未完全清除，请稍后重试。"
+                                return
+                            }
                         } else {
                             let removed = store.deleteData(scope: scope, dateRange: dateRange)
+                            guard removed.success else {
+                                Haptics.warning()
+                                alertMessage = "删除所选数据时写入本地数据库失败（常见原因：磁盘空间不足或数据库被占用），数据未完全删除，请稍后重试。"
+                                return
+                            }
                             engine.reloadAfterRestore()
                             alertMessage = "已删除所选数据（清理 \(removed.chunks) 段轨迹、\(removed.stays) 个地点、\(removed.trips) 段旅程）。"
                         }
@@ -390,8 +401,6 @@ struct SettingsView: View {
                         .lineLimit(1)
                 }
             }
-        } header: {
-            Text("记录与定位")
         }
     }
 
@@ -512,8 +521,6 @@ struct SettingsView: View {
             } label: {
                 SettingsRowLabel(title: "相册与照片管理", symbol: "photo.on.rectangle.angled", color: .orange)
             }
-        } header: {
-            Text("相册与照片")
         }
     }
 
@@ -573,8 +580,21 @@ struct SettingsView: View {
                     }
                 }
                 .disabled(isScanningPhotoFix || store.stays.isEmpty)
+
+                Button {
+                    runPhotoTimeCalibration()
+                } label: {
+                    HStack(spacing: 8) {
+                        SettingsRowLabel(title: "校准新疆/西藏等照片时间", symbol: "clock.arrow.2.circlepath", color: .orange, titleColor: .accentColor)
+                        Spacer(minLength: 6)
+                        if isCalibratingPhotoTimes {
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(isCalibratingPhotoTimes || store.stays.isEmpty)
             } footer: {
-                Text("「无定位筛选与批量补定位」支持按相机型号筛选无 GPS 照片、在地图上选点直接写入标准 WGS-84 EXIF（导出永久有效，且支持撤销）。")
+                Text("「无定位筛选与批量补定位」支持按相机型号筛选无 GPS 照片、在地图上选点直接写入标准 WGS-84 EXIF（导出永久有效，且支持撤销）；「校准新疆/西藏等照片时间」可修正其他手机按北京时间拍摄但缺少时区标签时被相册按东六区推断导致的时间差 2 小时问题。")
             }
         }
         .navigationTitle("相册与照片管理")
@@ -626,8 +646,6 @@ struct SettingsView: View {
                     }
                 }
             }
-        } header: {
-            Text("数据管理")
         }
     }
 
@@ -940,8 +958,6 @@ struct SettingsView: View {
             } label: {
                 SettingsRowLabel(title: "系统权限", symbol: "hand.raised.fill", color: .blue)
             }
-        } header: {
-            Text("通用与隐私")
         }
     }
 
@@ -1229,6 +1245,31 @@ struct SettingsView: View {
             }
         }
         return text
+    }
+
+    private func runPhotoTimeCalibration() {
+        guard !isCalibratingPhotoTimes else { return }
+        let auth = PhotoFootprints.authorization
+        guard auth == .authorized || auth == .limited else {
+            Haptics.warning()
+            alertMessage = "需要先授予漫迹16「照片」读取权限，才能校准照片 EXIF 时间。"
+            return
+        }
+        Haptics.selection()
+        isCalibratingPhotoTimes = true
+        let snapshot = store.stays
+        Task { @MainActor in
+            let updated = await PhotoFootprints.calibrateChinaPhotoStayTimes(in: snapshot)
+            isCalibratingPhotoTimes = false
+            if updated.isEmpty {
+                alertMessage = "未发现需要校准时间的西部照片停留记录（均已与原图北京时间一致）。"
+            } else {
+                store.updateStaysBatch(updated)
+                engine.reloadAfterRestore()
+                Haptics.success()
+                alertMessage = "已校准 \(updated.count) 条照片停留记录的北京时间。"
+            }
+        }
     }
 
     private func runPhotoManualLocationFixScan() {
@@ -2929,11 +2970,16 @@ struct LocationDiagnosticsView: View {
 
     #if DEBUG
     @AppStorage("wt16.debug.perfHUD.enabled") private var debugPerfHUDEnabled: Bool = true
+    @AppStorage("wt16.debug.clusterAnimThreshold") private var debugClusterAnimThreshold: Int = 200
 
     private var debugSimulatorSection: some View {
         Section {
             Toggle(isOn: $debugPerfHUDEnabled) {
                 Label("性能监控悬浮窗（FPS / CPU / 内存 / 卡顿日志）", systemImage: "gauge.with.dots.needle.67percent")
+            }
+
+            Stepper(value: $debugClusterAnimThreshold, in: 0...1000, step: 20) {
+                Label("地图聚合动画阈值：\(debugClusterAnimThreshold) 个", systemImage: "sparkles")
             }
 
             Button {
@@ -3237,11 +3283,15 @@ struct PlaceCategoryPreferencesView: View {
     private enum ActiveSheet: Identifiable {
         case editor(CategoryEditorTarget)
         case reassign(CustomPlaceCategory)
+        case groupEditor(CustomCategoryGroup?)
+        case pinPicker
 
         var id: String {
             switch self {
             case .editor(let target): return "editor.\(target.id)"
             case .reassign(let custom): return "reassign.\(custom.id)"
+            case .groupEditor(let group): return "group.\(group?.id ?? "new")"
+            case .pinPicker: return "pinPicker"
             }
         }
     }
@@ -3329,10 +3379,69 @@ struct PlaceCategoryPreferencesView: View {
                     prefs.move(from: source, to: destination)
                 }
                 .deleteDisabled(true)
+
+                Button {
+                    Haptics.selection()
+                    activeSheet = .pinPicker
+                } label: {
+                    Label("从现有类型添加…", systemImage: "checklist")
+                        .foregroundColor(.accentColor)
+                }
             } header: {
                 Text("主菜单常用类型（\(prefs.pinned.count)）")
             } footer: {
                 Text("左滑可取消置顶（至少保留 1 项），点击可改名/图标/颜色；长按行或点右上角「排序」可拖动调整顺序。所有配置都会随本地数据库一起备份。")
+            }
+
+            // 1.5 我的自定义分组区（可自由创建分组并往里添加任意已有内置/自定义类型）
+            Section {
+                ForEach(prefs.customGroups) { group in
+                    Button {
+                        Haptics.selection()
+                        activeSheet = .groupEditor(group)
+                    } label: {
+                        HStack(spacing: 12) {
+                            categoryBadge(symbol: group.symbol, tint: .accentColor)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(group.title)
+                                    .foregroundColor(.primary)
+                                Text("\(group.itemIDs.count) 个类型")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(Color(.tertiaryLabel))
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button(role: .destructive) {
+                            Haptics.selection()
+                            prefs.deleteCustomGroup(id: group.id)
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                    }
+                }
+                .onMove { source, destination in
+                    prefs.moveCustomGroups(from: source, to: destination)
+                }
+                .deleteDisabled(true)
+
+                Button {
+                    Haptics.selection()
+                    activeSheet = .groupEditor(nil)
+                } label: {
+                    Label("新建自定义分组", systemImage: "folder.badge.plus")
+                        .foregroundColor(.accentColor)
+                }
+            } header: {
+                Text("我的自定义分组（\(prefs.customGroups.count)）")
+            } footer: {
+                Text("可把常用的内置或自定义类型归入自己的分组，选择地点类型时会在「更多类型」最上方显示。")
             }
 
             // 2. 我的自定义类型区（支持新建、原生左滑安全删除、长按或点「排序」拖动、编辑、置顶）
@@ -3422,48 +3531,86 @@ struct PlaceCategoryPreferencesView: View {
 
             // 3. 内置类型全列表（支持长按或点「排序」拖动排序 + 点左侧改样式 + 点右侧置顶）
             ForEach(allSections) { section in
+                let groupHidden: Bool = {
+                    if case .group(let g) = section.kind { return prefs.isGroupHidden(g) }
+                    return false
+                }()
                 Section {
-                    ForEach(section.entries) { entry in
-                        HStack(spacing: 12) {
-                            Button {
-                                Haptics.selection()
-                                activeSheet = .editor(.editBuiltIn(entry.id))
-                            } label: {
-                                HStack(spacing: 12) {
-                                    categoryBadge(symbol: entry.symbol, tint: entry.tint)
-                                    Text(entry.title)
-                                        .foregroundColor(.primary)
-                                    if prefs.hasOverride(for: entry.id) {
-                                        tagPill("已改", color: .orange)
+                    if !groupHidden {
+                        ForEach(section.entries) { entry in
+                            let hidden = prefs.isHidden(entry.id)
+                            HStack(spacing: 10) {
+                                Button {
+                                    Haptics.selection()
+                                    activeSheet = .editor(.editBuiltIn(entry.id))
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        categoryBadge(symbol: entry.symbol, tint: entry.tint)
+                                        Text(entry.title)
+                                            .foregroundColor(hidden ? .secondary : .primary)
+                                        if hidden {
+                                            tagPill("已隐藏", color: .secondary)
+                                        } else if prefs.hasOverride(for: entry.id) {
+                                            tagPill("已改", color: .orange)
+                                        }
+                                        Spacer(minLength: 4)
                                     }
-                                    Spacer(minLength: 4)
+                                    .opacity(hidden ? 0.55 : 1)
+                                    .contentShape(Rectangle())
                                 }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
+                                .buttonStyle(.plain)
 
+                                Button {
+                                    Haptics.selection()
+                                    prefs.toggleHidden(entry.id)
+                                } label: {
+                                    Image(systemName: hidden ? "eye.slash" : "eye")
+                                        .font(.subheadline)
+                                        .foregroundColor(hidden ? .orange : Color(.tertiaryLabel))
+                                        .frame(width: 28, height: 28)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(hidden ? "显示类型" : "隐藏类型")
+
+                                Button {
+                                    Haptics.selection()
+                                    prefs.togglePin(entry.id)
+                                } label: {
+                                    Image(systemName: prefs.isPinned(entry.id) ? "checkmark.circle.fill" : "circle")
+                                        .font(.title3)
+                                        .foregroundColor(prefs.isPinned(entry.id) ? .accentColor : Color(.tertiaryLabel))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .onMove { source, destination in
+                            switch section.kind {
+                            case .kind:
+                                prefs.moveKindEntries(from: source, to: destination)
+                            case .group(let group):
+                                prefs.moveEntries(in: group, from: source, to: destination)
+                            }
+                        }
+                        .deleteDisabled(true)
+                    }
+                } header: {
+                    HStack {
+                        Text(section.title)
+                        Spacer()
+                        if case .group(let g) = section.kind {
                             Button {
                                 Haptics.selection()
-                                prefs.togglePin(entry.id)
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    prefs.toggleGroupHidden(g)
+                                }
                             } label: {
-                                Image(systemName: prefs.isPinned(entry.id) ? "checkmark.circle.fill" : "circle")
-                                    .font(.title3)
-                                    .foregroundColor(prefs.isPinned(entry.id) ? .accentColor : Color(.tertiaryLabel))
+                                Text(groupHidden ? "已隐藏·显示" : "隐藏整组")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundColor(groupHidden ? .accentColor : .secondary)
                             }
                             .buttonStyle(.plain)
                         }
                     }
-                    .onMove { source, destination in
-                        switch section.kind {
-                        case .kind:
-                            prefs.moveKindEntries(from: source, to: destination)
-                        case .group(let group):
-                            prefs.moveEntries(in: group, from: source, to: destination)
-                        }
-                    }
-                    .deleteDisabled(true)
-                } header: {
-                    Text(section.title)
                 }
             }
 
@@ -3509,6 +3656,11 @@ struct PlaceCategoryPreferencesView: View {
                         activeDialog = .resetStyles
                     }
                     .disabled(prefs.overrides.isEmpty)
+                    Button("显示全部已隐藏类型") {
+                        Haptics.selection()
+                        for id in Array(prefs.hiddenIDs) { prefs.toggleHidden(id) }
+                    }
+                    .disabled(prefs.hiddenIDs.isEmpty)
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
@@ -3538,6 +3690,10 @@ struct PlaceCategoryPreferencesView: View {
                     prefs.deleteCustomCategory(id: custom.id)
                     Haptics.success()
                 }
+            case .groupEditor(let group):
+                CustomGroupEditorSheet(group: group)
+            case .pinPicker:
+                CategoryPinMultiSelectSheet()
             }
         }
         .confirmationDialog(
@@ -3651,6 +3807,173 @@ struct PlaceCategoryPreferencesView: View {
     private func requestDelete(_ custom: CustomPlaceCategory) {
         let used = usageCount(for: custom.id)
         activeDialog = .deleteCustom(PendingCustomDelete(category: custom, stayCount: used.stays, ruleCount: used.rules))
+    }
+}
+
+// MARK: - 多选添加已有类型到主菜单
+
+private struct CategoryPinMultiSelectSheet: View {
+    @ObservedObject private var prefs = PlaceCategoryPreferences.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var selectedIDs: Set<String> = Set(PlaceCategoryPreferences.shared.pinned)
+
+    private var candidates: [PlaceTypeEntry] {
+        let all = prefs.allSelectableEntries()
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return all }
+        return all.filter { $0.title.localizedCaseInsensitiveContains(q) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(candidates) { entry in
+                    let checked = selectedIDs.contains(entry.id)
+                    Button {
+                        Haptics.selection()
+                        if checked {
+                            if selectedIDs.count > 1 { selectedIDs.remove(entry.id) }
+                        } else {
+                            selectedIDs.insert(entry.id)
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: entry.symbol)
+                                .foregroundColor(entry.tint)
+                                .frame(width: 24)
+                            Text(entry.title)
+                                .foregroundColor(.primary)
+                            Spacer()
+                            Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                                .foregroundColor(checked ? .accentColor : Color(.tertiaryLabel))
+                        }
+                    }
+                }
+            }
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索地点类型")
+            .navigationTitle("选择常用类型")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        let orderedExisting = prefs.pinned.filter { selectedIDs.contains($0) }
+                        let added = prefs.allSelectableEntries().map(\.id).filter { selectedIDs.contains($0) && !orderedExisting.contains($0) }
+                        prefs.setPinned(orderedExisting + added)
+                        Haptics.success()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(selectedIDs.isEmpty)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 新建 / 编辑自定义分组
+
+private struct CustomGroupEditorSheet: View {
+    @ObservedObject private var prefs = PlaceCategoryPreferences.shared
+    @Environment(\.dismiss) private var dismiss
+
+    let group: CustomCategoryGroup?
+    @State private var title: String
+    @State private var symbol: String
+    @State private var selectedIDs: [String]
+    @State private var query = ""
+
+    private let groupSymbols = ["folder.fill", "star.fill", "heart.fill", "sparkles", "fork.knife", "cup.and.saucer.fill", "bag.fill", "car.fill", "airplane", "binoculars.fill", "house.fill", "briefcase.fill"]
+
+    init(group: CustomCategoryGroup?) {
+        self.group = group
+        _title = State(initialValue: group?.title ?? "")
+        _symbol = State(initialValue: group?.symbol ?? "folder.fill")
+        _selectedIDs = State(initialValue: group?.itemIDs ?? [])
+    }
+
+    private var candidates: [PlaceTypeEntry] {
+        let all = prefs.allSelectableEntries()
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return all }
+        return all.filter { $0.title.localizedCaseInsensitiveContains(q) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("分组信息") {
+                    TextField("分组名称（如：日常高频、旅行清单）", text: $title)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(groupSymbols, id: \.self) { s in
+                                Button {
+                                    Haptics.selection()
+                                    symbol = s
+                                } label: {
+                                    Image(systemName: s)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(symbol == s ? .white : .primary)
+                                        .frame(width: 34, height: 34)
+                                        .background(symbol == s ? Color.accentColor : Color(.tertiarySystemFill), in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                Section("包含的类型（已选 \(selectedIDs.count)）") {
+                    ForEach(candidates) { entry in
+                        let idx = selectedIDs.firstIndex(of: entry.id)
+                        Button {
+                            Haptics.selection()
+                            if let idx {
+                                selectedIDs.remove(at: idx)
+                            } else {
+                                selectedIDs.append(entry.id)
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: entry.symbol)
+                                    .foregroundColor(entry.tint)
+                                    .frame(width: 24)
+                                Text(entry.title)
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                Image(systemName: idx != nil ? "checkmark.circle.fill" : "circle")
+                                    .foregroundColor(idx != nil ? .accentColor : Color(.tertiaryLabel))
+                            }
+                        }
+                    }
+                }
+            }
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索已有类型加入分组")
+            .navigationTitle(group == nil ? "新建自定义分组" : "编辑分组")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        if let group {
+                            prefs.updateCustomGroup(id: group.id, title: title, symbol: symbol, itemIDs: selectedIDs)
+                        } else {
+                            prefs.addCustomGroup(title: title, symbol: symbol, itemIDs: selectedIDs)
+                        }
+                        Haptics.success()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
     }
 }
 

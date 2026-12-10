@@ -106,6 +106,8 @@ struct ChinaLightUpSection: View {
     var embeddedInUnifiedMap: Bool = false
     var sharedRegion: Binding<MKCoordinateRegion?> = .constant(nil)
     var sharedHost: UnifiedSharedMapHost? = nil
+    /// 模式切换计数：变化时把视野重新缩放到当前层级的全景
+    var activationToken: Int = 0
 
     @EnvironmentObject private var store: DataStore
     @EnvironmentObject private var chinaStore: ChinaRegionsStore
@@ -159,13 +161,15 @@ struct ChinaLightUpSection: View {
         hideChrome: Binding<Bool> = .constant(false),
         embeddedInUnifiedMap: Bool = false,
         sharedRegion: Binding<MKCoordinateRegion?> = .constant(nil),
-        sharedHost: UnifiedSharedMapHost? = nil
+        sharedHost: UnifiedSharedMapHost? = nil,
+        activationToken: Int = 0
     ) {
         _isFullScreen = isFullScreen
         _hideChrome = hideChrome
         self.embeddedInUnifiedMap = embeddedInUnifiedMap
         self.sharedRegion = sharedRegion
         self.sharedHost = sharedHost
+        self.activationToken = activationToken
     }
 
     private var litCountForCurrentLevel: Int {
@@ -339,6 +343,8 @@ struct ChinaLightUpSection: View {
                     interactive: interactive,
                     captureProxy: captureProxy,
                     sharedHost: sharedHost,
+                    activationToken: activationToken,
+                    refitRegion: fitRegion,
                     onRegionChanged: { reg in
                         sharedRegion.wrappedValue = reg
                     }
@@ -1551,6 +1557,10 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
     let interactive: Bool
     let captureProxy: ChinaMapCaptureProxy
     var sharedHost: UnifiedSharedMapHost? = nil
+    /// 模式切换计数：变化时把视野重新缩放到当前层级全景
+    var activationToken: Int = 0
+    /// 切换过来时要缩放到的全景区域。不能用 `fitRegion`—— 共享地图下它是别的模式留下的当前区域。
+    var refitRegion: MKCoordinateRegion? = nil
     var onRegionChanged: ((MKCoordinateRegion) -> Void)? = nil
     let onTapFeature: (ChinaGeoFeature) -> Void
 
@@ -1562,6 +1572,8 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
             map = host.mapView
             context.coordinator.attachedMap = map
             UnifiedSharedMapHost.applyStyle(unifiedStyle, to: map, excludingPOIs: true)
+            // 省市县模式不显示当前定位蓝点（共享地图会被上一个模式打开）
+            map.showsUserLocation = false
         } else {
             map = SafeChinaMapView()
             let config = MKStandardMapConfiguration(elevationStyle: .flat)
@@ -1641,6 +1653,42 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
         captureProxy.mapView = map
         if sharedHost != nil {
             UnifiedSharedMapHost.applyStyle(unifiedStyle, to: map, excludingPOIs: true)
+            map.showsUserLocation = false
+            // 模式切换过来时重新缩放到当前层级全景（原来切过来地图不动）。
+            // ⚠️ 不能只在 token 变化的那一轮直接 setRegion：全景区域 `refitRegion` 来自
+            // ChinaLightUpSection 的 `.task` 异步加载，刚切过来的第一轮 updateUIView 里它还是 nil。
+            // 旧实现记下 token 后就再也不重试 —— 地点↔省市县 切换因此完全不缩放；
+            // 而「省市县→地点→省市县 快速连点」时上一轮加载刚好已完成，区域已就绪，所以看起来正常。
+            // 改成「记标记 + 区域到位就消费」，fitRegion 算出来后的下一轮 updateUIView 就会执行。
+            if context.coordinator.lastActivationToken != activationToken {
+                context.coordinator.lastActivationToken = activationToken
+                context.coordinator.pendingRefit = true
+            }
+            if context.coordinator.pendingRefit,
+               let target = refitRegion,
+               map.bounds.width > 10, map.bounds.height > 10 {
+                context.coordinator.pendingRefit = false
+                // 已经基本在这个视野上就不必再动一次，避免无意义的抖动
+                let cur = map.region
+                let centerClose = abs(cur.center.latitude - target.center.latitude) < target.span.latitudeDelta * 0.02
+                    && abs(cur.center.longitude - target.center.longitude) < target.span.longitudeDelta * 0.02
+                let spanClose = abs(cur.span.latitudeDelta - target.span.latitudeDelta) < target.span.latitudeDelta * 0.02
+                    && abs(cur.span.longitudeDelta - target.span.longitudeDelta) < target.span.longitudeDelta * 0.02
+                if !(centerClose && spanClose) {
+                    map.setRegion(target, animated: true)
+                }
+            } else if context.coordinator.pendingRefit {
+                // 地图还没布局好（或全景区域还没算出来）：下一轮 updateUIView 再试
+                DispatchQueue.main.async { [weak map] in
+                    guard let map, !context.coordinator.isDismantled else { return }
+                    if context.coordinator.pendingRefit,
+                       let t = context.coordinator.parent.refitRegion,
+                       map.bounds.width > 10, map.bounds.height > 10 {
+                        context.coordinator.pendingRefit = false
+                        map.setRegion(t, animated: true)
+                    }
+                }
+            }
         } else {
             let desiredUIStyle: UIUserInterfaceStyle = (mapStyle == .standard) ? .unspecified : .dark
             if map.overrideUserInterfaceStyle != desiredUIStyle {
@@ -1684,11 +1732,13 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
         coordinator.isDismantled = true
         if let map = coordinator.attachedMap ?? (uiView as? SafeChinaMapView) {
-            map.onLayout = nil
-            if let tap = coordinator.tapGesture {
-                map.removeGestureRecognizer(tap)
-            }
+            // 共享地图上只有仍持有 delegate 时才允许拆自己的钩子，
+            // 否则会把别的模式刚装上的 onLayout / 点击手势一并拆掉。
             if map.delegate === coordinator {
+                map.onLayout = nil
+                if let tap = coordinator.tapGesture {
+                    map.removeGestureRecognizer(tap)
+                }
                 map.delegate = nil
             }
         }
@@ -1709,6 +1759,12 @@ private struct ChinaRegionsMKMapView: UIViewRepresentable {
         var lastMapStyle: ChinaMapLayerStyle = .standard
         var lastUnifiedStyle: UnifiedBaseMapStyle = .standard
         var hasFramedInitialRegion = false
+        /// 模式切换计数；-1 保证第一次进入也会自动缩放到全景
+        var lastActivationToken = -1
+        /// 待执行的「缩放到当前层级全景」。
+        /// 全景区域是 `.task` 异步算出来的，刚切过来的第一轮 updateUIView 里它还是 nil，
+        /// 所以必须留标记等它到位，不能只在 token 变化的那一轮尝试一次。
+        var pendingRefit = false
 
         init(_ parent: ChinaRegionsMKMapView) {
             self.parent = parent
