@@ -2,19 +2,29 @@
 set -euo pipefail
 
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
-REPO_ROOT="$( cd "$SCRIPT_DIR/.." && pwd )"
+# 本脚本位于仓库根目录，因此 REPO_ROOT 就是 SCRIPT_DIR 本身。
+# 旧实现写成 "$SCRIPT_DIR/.." 会指向仓库父目录，导致默认 IPA 输出到仓库外、且三个 RecordPath 兜底路径全部失效。
+REPO_ROOT="$SCRIPT_DIR"
 BUNDLE_ID="${BUNDLE_ID:-com.waytrace.ios16}"
-APP_NAME="${APP_NAME:-漫迹16}"
-APP_VERSION="${APP_VERSION:-1.9.13}"
+if [ -z "${APP_NAME:-}" ]; then
+    if [[ "$BUNDLE_ID" == *.test ]]; then
+        APP_NAME="漫迹16测试"
+    else
+        APP_NAME="漫迹16"
+    fi
+fi
+APP_VERSION="${APP_VERSION:-1.9.30}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(date +%y%m%d%H%M)}"
 if [ -z "${IPA_NAME:-}" ]; then
     if [[ "$BUNDLE_ID" == *.test ]]; then
-        IPA_NAME="漫迹测试-${APP_VERSION}.ipa"
+        IPA_NAME="漫迹16测试-v${APP_VERSION}.ipa"
     else
-        IPA_NAME="漫迹-${APP_VERSION}.ipa"
+        IPA_NAME="漫迹-v${APP_VERSION}.ipa"
     fi
 fi
-OUTPUT_DIR="${OUTPUT_DIR:-$REPO_ROOT/IPAs}"
+# IPA 统一输出到与仓库同级的 ../IPAs/ 目录（/Users/forste/Documents/Lab/footprints/ios/IPAs）
+# IPA 统一输出到 ios/IPAs/（仓库外层，与历史产物放在一起）
+OUTPUT_DIR="${OUTPUT_DIR:-$REPO_ROOT/../IPAs}"
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_IPA="$OUTPUT_DIR/$IPA_NAME"
 if [ -z "${URL_SCHEME:-}" ]; then
@@ -229,6 +239,30 @@ sed \
 /usr/libexec/PlistBuddy -c "Add :UIDeviceFamily:0 integer 1" "$APP_DIR/Info.plist"
 
 printf "APPL????" > "$APP_DIR/PkgInfo"
+
+# 5.5 仅 DEBUG 测试包：注入「局域网性能日志直传」地址，配合 scripts/perf_log_server.py。
+# 正式包（ENABLE_DEBUG=0）不会写入任何相关键，App 侧也编译为空，不会有任何网络行为。
+# PERF_LOG_ENDPOINT=0 可显式关闭；PERF_LOG_ENDPOINT=http://... 可手动指定（换网络时用）。
+if [ "$ENABLE_DEBUG" = "1" ]; then
+    PERF_LOG_ENDPOINT="${PERF_LOG_ENDPOINT:-auto}"
+    if [ "$PERF_LOG_ENDPOINT" = "auto" ]; then
+        LAN_IP="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
+        if [ -n "$LAN_IP" ]; then
+            PERF_LOG_ENDPOINT="http://${LAN_IP}:${PERF_LOG_PORT:-8787}/wtperf"
+        else
+            PERF_LOG_ENDPOINT=""
+        fi
+    fi
+    if [ -n "$PERF_LOG_ENDPOINT" ] && [ "$PERF_LOG_ENDPOINT" != "0" ]; then
+        /usr/libexec/PlistBuddy -c "Add :WTPerfLogEndpoint string $PERF_LOG_ENDPOINT" "$APP_DIR/Info.plist"
+        /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$APP_DIR/Info.plist" 2>/dev/null || true
+        /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$APP_DIR/Info.plist" 2>/dev/null || true
+        /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$APP_DIR/Info.plist" 2>/dev/null || true
+        echo "📡 已注入性能日志直传: $PERF_LOG_ENDPOINT （Mac 上需运行 python3 scripts/perf_log_server.py）"
+    else
+        echo "📡 未注入性能日志直传（PERF_LOG_ENDPOINT=0 或未探测到局域网 IP）"
+    fi
+fi
 
 # 6. 编译 Assets.xcassets 并将生成的 CFBundleIcons 合并进 Info.plist
 PARTIAL_PLIST="$WORK_DIR/assetcatalog_generated_info.plist"

@@ -115,12 +115,29 @@ struct PlaceCategoryStyleOverride: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// 用户自定义的地点类型分组（可自由往里面添加已有内置类型或自定义类型）
+struct CustomCategoryGroup: Identifiable, Codable, Equatable, Sendable {
+    var id: String
+    var title: String
+    var symbol: String
+    var itemIDs: [String]
+
+    init(id: String = UUID().uuidString, title: String, symbol: String = "folder.fill", itemIDs: [String] = []) {
+        self.id = id
+        self.title = title
+        self.symbol = symbol
+        self.itemIDs = itemIDs
+    }
+}
+
 /// 完整备份快照（写入 SQLite `app_backup_state`）
 struct PlaceCategoryBackupPayload: Codable, Equatable, Sendable {
     var pinned: [String]
     var customCategories: [CustomPlaceCategory]
     var overrides: [String: PlaceCategoryStyleOverride]
     var sectionOrders: [String: [String]]? = nil
+    var customGroups: [CustomCategoryGroup]? = nil
+    var hiddenIDs: [String]? = nil
 }
 
 // MARK: - 常用地点类型条目
@@ -208,6 +225,8 @@ final class PlaceCategoryPreferences: ObservableObject {
     static let customStorageKey = "wt16.place.customCategories"
     static let overridesStorageKey = "wt16.place.categoryOverrides"
     static let sectionOrderStorageKey = "wt16.place.sectionOrders"
+    static let customGroupsStorageKey = "wt16.place.customGroups"
+    static let hiddenIDsStorageKey = "wt16.place.hiddenCategories"
     static let kindSectionKey = "kind"
 
     static let defaultPinned: [String] = [
@@ -333,6 +352,8 @@ final class PlaceCategoryPreferences: ObservableObject {
     @Published private(set) var overrides: [String: PlaceCategoryStyleOverride]
     /// 内置分组的自定义排序（key 为 "kind" 或 PlaceCategoryGroup.rawValue）
     @Published private(set) var sectionOrders: [String: [String]]
+    @Published private(set) var customGroups: [CustomCategoryGroup]
+    @Published private(set) var hiddenIDs: Set<String>
 
     private init() {
         let ud = UserDefaults.standard
@@ -360,10 +381,22 @@ final class PlaceCategoryPreferences: ObservableObject {
             loadedOrders = [:]
         }
 
+        let loadedGroups: [CustomCategoryGroup]
+        if let data = ud.data(forKey: Self.customGroupsStorageKey),
+           let decoded = try? JSONDecoder().decode([CustomCategoryGroup].self, from: data) {
+            loadedGroups = decoded
+        } else {
+            loadedGroups = []
+        }
+
+        let loadedHidden = Set(ud.stringArray(forKey: Self.hiddenIDsStorageKey) ?? [])
+
         let stored = ud.stringArray(forKey: Self.storageKey) ?? []
         self.customCategories = loadedCustom
         self.overrides = loadedOverrides
         self.sectionOrders = loadedOrders
+        self.customGroups = loadedGroups
+        self.hiddenIDs = loadedHidden
         self.pinned = Self.normalized(stored, custom: loadedCustom, overrides: loadedOverrides)
         CategoryStyleCache.shared.update(custom: loadedCustom, overrides: loadedOverrides)
     }
@@ -537,9 +570,9 @@ final class PlaceCategoryPreferences: ObservableObject {
         customCategories.map { entry(for: $0.id) }
     }
 
-    /// 尚未置顶的自定义类型（放进「更多类型 → 自定义类型」）
+    /// 尚未置顶且未隐藏的自定义类型（放进「更多类型 → 自定义类型」）
     var remainingCustomEntries: [PlaceTypeEntry] {
-        customEntries.filter { !pinned.contains($0.id) }
+        customEntries.filter { !pinned.contains($0.id) && !isHidden($0.id) }
     }
 
     /// 按用户自定义顺序排列的「个人与常用」内置类型
@@ -568,18 +601,88 @@ final class PlaceCategoryPreferences: ObservableObject {
         return result
     }
 
-    /// 尚未置顶的内置类型（放进「更多类型 → 个人与常用」，按自定义顺序排列）
+    /// 尚未置顶且未隐藏的内置类型（放进「更多类型 → 个人与常用」，按自定义顺序排列）
     var remainingKindEntries: [PlaceTypeEntry] {
         let pinnedTitles = Set(pinnedEntries.map { $0.title })
         return orderedKindEntries
-            .filter { !pinned.contains($0.id) && !pinnedTitles.contains($0.title) }
+            .filter { !pinned.contains($0.id) && !pinnedTitles.contains($0.title) && !isHidden($0.id) }
     }
 
-    /// 某个分组里尚未置顶的原生类型（已叠加自定义排序与名称/图标/颜色）
+    /// 某个分组里尚未置顶且未隐藏的原生类型（已叠加自定义排序与名称/图标/颜色）
     func remainingEntries(in group: PlaceCategoryGroup) -> [PlaceTypeEntry] {
+        guard !isGroupHidden(group) else { return [] }
         let pinnedTitles = Set(pinnedEntries.map { $0.title })
         return orderedEntries(in: group)
-            .filter { !pinned.contains($0.id) && !pinnedTitles.contains($0.title) }
+            .filter { !pinned.contains($0.id) && !pinnedTitles.contains($0.title) && !isHidden($0.id) }
+    }
+
+    /// 解析自定义分组内的可见条目
+    func entries(in customGroup: CustomCategoryGroup) -> [PlaceTypeEntry] {
+        customGroup.itemIDs.filter { !isHidden($0) }.map { entry(for: $0) }
+    }
+
+    /// 供「添加已有类型」多选器使用的全部候选类型（自定义 + 个人与常用 + 全部内置大类，按标题去重）
+    func allSelectableEntries() -> [PlaceTypeEntry] {
+        allReassignCandidates(excluding: "")
+    }
+
+    static func groupHiddenKey(for group: PlaceCategoryGroup) -> String {
+        "group:\(group.rawValue)"
+    }
+
+    func isHidden(_ id: String) -> Bool { hiddenIDs.contains(id) }
+
+    func isGroupHidden(_ group: PlaceCategoryGroup) -> Bool {
+        hiddenIDs.contains(Self.groupHiddenKey(for: group))
+    }
+
+    func toggleHidden(_ id: String) {
+        if hiddenIDs.contains(id) {
+            hiddenIDs.remove(id)
+        } else {
+            hiddenIDs.insert(id)
+        }
+        persistHiddenIDs()
+    }
+
+    func toggleGroupHidden(_ group: PlaceCategoryGroup) {
+        let key = Self.groupHiddenKey(for: group)
+        if hiddenIDs.contains(key) {
+            hiddenIDs.remove(key)
+        } else {
+            hiddenIDs.insert(key)
+        }
+        persistHiddenIDs()
+    }
+
+    func addCustomGroup(title: String, symbol: String = "folder.fill", itemIDs: [String] = []) {
+        let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let group = CustomCategoryGroup(
+            title: cleaned.isEmpty ? "自定义分组" : cleaned,
+            symbol: symbol.nilIfEmpty ?? "folder.fill",
+            itemIDs: itemIDs
+        )
+        customGroups.append(group)
+        persistCustomGroups()
+    }
+
+    func updateCustomGroup(id: String, title: String, symbol: String, itemIDs: [String]) {
+        guard let idx = customGroups.firstIndex(where: { $0.id == id }) else { return }
+        let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        customGroups[idx].title = cleaned.isEmpty ? customGroups[idx].title : cleaned
+        customGroups[idx].symbol = symbol.nilIfEmpty ?? customGroups[idx].symbol
+        customGroups[idx].itemIDs = itemIDs
+        persistCustomGroups()
+    }
+
+    func deleteCustomGroup(id: String) {
+        customGroups.removeAll { $0.id == id }
+        persistCustomGroups()
+    }
+
+    func moveCustomGroups(from source: IndexSet, to destination: Int) {
+        customGroups.move(fromOffsets: source, toOffset: destination)
+        persistCustomGroups()
     }
 
     func remainingOptions(in group: PlaceCategoryGroup) -> [PlaceCategoryOption] {
@@ -789,6 +892,16 @@ final class PlaceCategoryPreferences: ObservableObject {
         }
     }
 
+    private func persistCustomGroups() {
+        if let data = try? JSONEncoder().encode(customGroups) {
+            UserDefaults.standard.set(data, forKey: Self.customGroupsStorageKey)
+        }
+    }
+
+    private func persistHiddenIDs() {
+        UserDefaults.standard.set(Array(hiddenIDs).sorted(), forKey: Self.hiddenIDsStorageKey)
+    }
+
     // MARK: - 本地 SQLite 备份与恢复
 
     func exportBackupSnapshot() -> PlaceCategoryBackupPayload {
@@ -796,7 +909,9 @@ final class PlaceCategoryPreferences: ObservableObject {
             pinned: pinned,
             customCategories: customCategories,
             overrides: overrides,
-            sectionOrders: sectionOrders.isEmpty ? nil : sectionOrders
+            sectionOrders: sectionOrders.isEmpty ? nil : sectionOrders,
+            customGroups: customGroups.isEmpty ? nil : customGroups,
+            hiddenIDs: hiddenIDs.isEmpty ? nil : Array(hiddenIDs).sorted()
         )
     }
 
@@ -818,6 +933,18 @@ final class PlaceCategoryPreferences: ObservableObject {
                 }
                 persistSectionOrders()
             }
+            // 合并自定义分组（保留本机，补充备份中缺失的）
+            if let backupGroups = payload.customGroups {
+                var existingGroupIDs = Set(customGroups.map(\.id))
+                for g in backupGroups where existingGroupIDs.insert(g.id).inserted {
+                    customGroups.append(g)
+                }
+                persistCustomGroups()
+            }
+            if let backupHidden = payload.hiddenIDs {
+                hiddenIDs.formUnion(backupHidden)
+                persistHiddenIDs()
+            }
             persistCustomCategories()
             persistOverrides()
             // 合并主菜单置顶（本机顺序优先，追加备份中有但本机未置顶的）
@@ -827,9 +954,13 @@ final class PlaceCategoryPreferences: ObservableObject {
             customCategories = payload.customCategories
             overrides = payload.overrides
             sectionOrders = payload.sectionOrders ?? [:]
+            customGroups = payload.customGroups ?? []
+            hiddenIDs = Set(payload.hiddenIDs ?? [])
             persistCustomCategories()
             persistOverrides()
             persistSectionOrders()
+            persistCustomGroups()
+            persistHiddenIDs()
             setPinned(payload.pinned)
         }
     }
@@ -839,11 +970,15 @@ final class PlaceCategoryPreferences: ObservableObject {
         customCategories.removeAll()
         overrides.removeAll()
         sectionOrders.removeAll()
+        customGroups.removeAll()
+        hiddenIDs.removeAll()
         pinned = Self.defaultPinned
         let ud = UserDefaults.standard
         ud.removeObject(forKey: Self.customStorageKey)
         ud.removeObject(forKey: Self.overridesStorageKey)
         ud.removeObject(forKey: Self.sectionOrderStorageKey)
+        ud.removeObject(forKey: Self.customGroupsStorageKey)
+        ud.removeObject(forKey: Self.hiddenIDsStorageKey)
         ud.removeObject(forKey: Self.storageKey)
         syncCache()
     }

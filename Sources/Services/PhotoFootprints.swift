@@ -184,6 +184,106 @@ enum PhotoFootprints {
         }
     }
 
+    private static let exifDateLock = NSLock()
+    private static let exifDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return f
+    }()
+
+    /// 修正中国西部（新疆/西藏等经度 < 103.5°）无 OffsetTimeOriginal 照片的拍摄时间：
+    /// 其他手机按北京时间拍摄但未写 EXIF 时区偏移时，iPhone 相册会按 GPS 经度推断为东六区（UTC+6），导致时间线慢/快 2 小时。
+    static func resolvedCreationDate(for asset: PHAsset, coordinate: CLLocationCoordinate2D, assetDate: Date) -> Date {
+        guard asset.mediaType == .image,
+              ChinaCoordinates.isInMainland(coordinate),
+              coordinate.longitude < 103.5 else {
+            return assetDate
+        }
+        return autoreleasepool {
+            let options = PHImageRequestOptions()
+            options.isSynchronous = true
+            options.isNetworkAccessAllowed = false
+            options.deliveryMode = .highQualityFormat
+            options.version = .original
+
+            var resolved = assetDate
+            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+                guard let data,
+                      let source = CGImageSourceCreateWithData(data as CFData, nil),
+                      let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                      let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] else {
+                    return
+                }
+                if let offset = (exif[kCGImagePropertyExifOffsetTimeOriginal] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !offset.isEmpty {
+                    return
+                }
+                if let offset = (exif[kCGImagePropertyExifOffsetTime] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !offset.isEmpty {
+                    return
+                }
+                guard let rawDT = (exif[kCGImagePropertyExifDateTimeOriginal] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawDT.isEmpty else {
+                    return
+                }
+                exifDateLock.lock()
+                let shanghaiDate = exifDateFormatter.date(from: rawDT)
+                exifDateLock.unlock()
+                if let shanghaiDate, abs(shanghaiDate.timeIntervalSince(assetDate)) >= 1800 {
+                    resolved = shanghaiDate
+                }
+            }
+            return resolved
+        }
+    }
+
+    /// 校准已导入的中国西部（如新疆/西藏）相册停留记录的北京时间偏移。
+    static func calibrateChinaPhotoStayTimes(in stays: [Stay]) async -> [Stay] {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return [] }
+        let targets = stays.filter { $0.isFromPhotos && ChinaCoordinates.isInMainland($0.coordinate) && $0.coordinate.longitude < 103.5 }
+        guard !targets.isEmpty else { return [] }
+
+        return await Task.detached(priority: .userInitiated) { () -> [Stay] in
+            var updated: [Stay] = []
+            for stay in targets {
+                let end = stay.departure ?? stay.arrival
+                let opts = PHFetchOptions()
+                opts.predicate = NSPredicate(
+                    format: "mediaType == %d AND creationDate >= %@ AND creationDate <= %@",
+                    PHAssetMediaType.image.rawValue,
+                    stay.arrival.addingTimeInterval(-4 * 3600) as NSDate,
+                    end.addingTimeInterval(4 * 3600) as NSDate
+                )
+                opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+                let assets = PHAsset.fetchAssets(with: opts)
+                let stayLoc = CLLocation(latitude: stay.latitude, longitude: stay.longitude)
+                var deltas: [TimeInterval] = []
+                for i in 0..<assets.count {
+                    let asset = assets.object(at: i)
+                    guard let loc = asset.location, let date = asset.creationDate, loc.distance(from: stayLoc) <= 500 else { continue }
+                    let fixed = resolvedCreationDate(for: asset, coordinate: loc.coordinate, assetDate: date)
+                    let delta = fixed.timeIntervalSince(date)
+                    if abs(delta) >= 1800 {
+                        deltas.append(delta)
+                    }
+                }
+                guard !deltas.isEmpty else { continue }
+                let sorted = deltas.sorted()
+                let medianDelta = sorted[sorted.count / 2]
+                var copy = stay
+                copy.arrival = stay.arrival.addingTimeInterval(medianDelta)
+                if let dep = stay.departure {
+                    copy.departure = dep.addingTimeInterval(medianDelta)
+                }
+                updated.append(copy)
+            }
+            return updated
+        }.value
+    }
+
     enum ManualFixEvidence: String, Sendable {
         case confirmedNoExifGPS // 原图 EXIF 无 GPS，铁证为手动补定位（默认勾选）
         case iCloudUnverified   // 原图在 iCloud 未缓存本地且拍摄后被修改过（默认不勾选，供人工确认）
@@ -497,7 +597,8 @@ enum PhotoFootprints {
                CLLocationCoordinate2DIsValid(location.coordinate),
                location.coordinate.latitude != 0 || location.coordinate.longitude != 0 {
                 let normalized = normalizedGPSCoordinate(from: asset, location: location)
-                shots.append(Shot(date: date, latitude: normalized.latitude, longitude: normalized.longitude))
+                let fixedDate = resolvedCreationDate(for: asset, coordinate: normalized, assetDate: date)
+                shots.append(Shot(date: fixedDate, latitude: normalized.latitude, longitude: normalized.longitude))
             }
             if index % 400 == 0 { progress(index, assets.count) }
         }
@@ -665,7 +766,8 @@ enum PhotoFootprints {
                    CLLocationCoordinate2DIsValid(location.coordinate),
                    location.coordinate.latitude != 0 || location.coordinate.longitude != 0 {
                     let normalized = normalizedGPSCoordinate(from: asset, location: location)
-                    shots.append(Shot(date: date, latitude: normalized.latitude, longitude: normalized.longitude))
+                    let fixedDate = resolvedCreationDate(for: asset, coordinate: normalized, assetDate: date)
+                    shots.append(Shot(date: fixedDate, latitude: normalized.latitude, longitude: normalized.longitude))
                 }
             }
             guard !shots.isEmpty else { return [] }
@@ -909,7 +1011,8 @@ enum PhotoFootprints {
                                CLLocationCoordinate2DIsValid(loc.coordinate),
                                (loc.coordinate.latitude != 0 || loc.coordinate.longitude != 0),
                                loc.distance(from: center) <= 2_500 {
-                                shots.append(Shot(date: date, latitude: loc.coordinate.latitude, longitude: loc.coordinate.longitude))
+                                let fixedDate = resolvedCreationDate(for: asset, coordinate: loc.coordinate, assetDate: date)
+                                shots.append(Shot(date: fixedDate, latitude: loc.coordinate.latitude, longitude: loc.coordinate.longitude))
                             }
                         }
                         return shots

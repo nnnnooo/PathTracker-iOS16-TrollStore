@@ -9,8 +9,9 @@ enum RecordingWatch {
     static var isOn: Bool { UserDefaults.standard.bool(forKey: settingKey) }
 
     /// How long recording may be silent before notifying, and how often the timer is pushed ahead.
-    static let delay: TimeInterval = debugDelay ?? 15 * 60
-    static let beat: TimeInterval = debugDelay.map { $0 / 4 } ?? 5 * 60
+    /// 用计算属性而非 static let：DEBUG 下改动 watchDelay 后必须立即生效，static let 只会缓存首次求值结果。
+    static var delay: TimeInterval { debugDelay ?? 15 * 60 }
+    static var beat: TimeInterval { debugDelay.map { $0 / 4 } ?? 5 * 60 }
 
     private static var debugDelay: TimeInterval? {
         #if DEBUG
@@ -39,6 +40,13 @@ enum RecordingWatch {
             trigger: UNTimeIntervalNotificationTrigger(timeInterval: max(1, delay), repeats: false)
         )
         UNUserNotificationCenter.current().add(request)
+    }
+
+    /// 应用即将被终止时同步排期中断提醒（非隔离，可在 willTerminate 通知回调里直接调用）。
+    /// `isActive` 由 LocationEngine 的录制状态镜像提供，避免把排期整体包进 Task 后被系统提前杀掉。
+    static func armOnTerminateIfNeeded(isActive: Bool) {
+        guard isOn, isActive else { return }
+        arm(after: 3)
     }
 
     static func clearDelivered() {

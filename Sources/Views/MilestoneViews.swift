@@ -27,6 +27,43 @@ private enum WayMilestoneFormatters {
     }
 }
 
+// MARK: - NaN / Infinity 防护（SIGTRAP 修复）
+
+/// `Int(Double)` 在遇到 NaN 或 ±Infinity 时会**直接触发 Swift 运行时陷阱**（SIGTRAP），
+/// 不是返回 0、也不是抛异常 —— 进程当场死掉，且崩溃栈里看不到任何有用信息。
+///
+/// 里程碑页有四处这样的转换（`remaining` / `soFarText` / 纹理缓存键 / 统计页摘要卡），
+/// 而 `current` 的来源是 `chunk.distance` 的累加，`distance` 又是从 SQLite 用
+/// `sqlite3_column_double` 直接读出来的，**全程没有任何有限性校验**。
+/// 只要库里有一条脏轨迹（例如坐标非法导致 `CLLocation.distance` 返回 NaN），
+/// 里程碑页一渲染就必崩 —— 这正是 15:57 与 17:07 两次 SIGTRAP 栈地址完全一致的原因。
+///
+/// 修法有两层：**源头过滤**（`WayMilestoneProgress.build` 只累加有限值），
+/// 以及**出口兜底**（所有 `Int(Double)` 都走这里）。
+enum SafeNumber {
+    /// 有限值原样返回，NaN / ±Infinity 一律归零。
+    static func finite(_ value: Double) -> Double {
+        value.isFinite ? value : 0
+    }
+
+    /// 安全的 `Int(Double)`：非有限值归零，超出 Int 可表示范围时钳制。
+    /// `rounding` 决定取整方向，语义与 `.rounded(.down)` / `.rounded(.up)` 一致。
+    static func int(_ value: Double, rounding rule: FloatingPointRoundingRule = .down) -> Int {
+        guard value.isFinite else { return 0 }
+        let rounded = value.rounded(rule)
+        // Int 的表示范围约 ±9.2e18；Double 超出后转换同样会陷阱，必须先钳制
+        if rounded >= 9.0e18 { return Int.max }
+        if rounded <= -9.0e18 { return Int.min }
+        return Int(rounded)
+    }
+
+    /// 有限值且落在 [0, 1] 区间（用于进度比例，NaN 会让 `Circle().trim` 画出非法路径）。
+    static func unit(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return min(1, max(0, value))
+    }
+}
+
 // MARK: - 1:1 Original PathTracker Milestones Engine (23 Badges across 5 Categories)
 
 struct WayMilestone: Identifiable, Hashable {
@@ -184,11 +221,11 @@ struct WayMilestoneProgress {
 
         var id: String { milestone.id }
         var isReached: Bool { date != nil }
-        var fraction: Double { min(1.0, max(0.0, current / Double(max(milestone.threshold, 1)))) }
+        var fraction: Double { SafeNumber.unit(current / Double(max(milestone.threshold, 1))) }
 
         var remaining: String {
-            let left = max(0, Double(milestone.threshold) - current)
-            let v = milestone.kind == .distance ? Int(left.rounded(.up)) : Int(left)
+            let left = max(0, Double(milestone.threshold) - SafeNumber.finite(current))
+            let v = milestone.kind == .distance ? SafeNumber.int(left, rounding: .up) : SafeNumber.int(left)
             let num = WayMilestoneFormatters.decimalString(v)
             switch milestone.kind {
             case .distance: return "还差 \(num) 公里"
@@ -281,7 +318,12 @@ struct WayMilestoneProgress {
             if kind == .distance {
                 var totalKm = 0.0
                 for chunk in groundChunks {
-                    totalKm += chunk.distance / 1000.0
+                    // ⚠️ 脏数据防护：distance 从 SQLite 直接读出，可能是 NaN / Infinity
+                    // （非法坐标会让 CLLocation.distance 返回 NaN）。一旦混进累加，
+                    // totalKm 永远是 NaN，后面每一处 Int(Double) 都会触发运行时陷阱（SIGTRAP）。
+                    let km = chunk.distance / 1000.0
+                    guard km.isFinite else { continue }
+                    totalKm += km
                     for threshold in kind.thresholds where reachedDates[threshold] == nil && totalKm >= Double(threshold) {
                         reachedDates[threshold] = chunk.startDate
                     }
@@ -319,36 +361,154 @@ struct WayMilestoneProgress {
 
         progress.reached.sort { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
         progress.next.sort { $0.fraction > $1.fraction }
+        // 面包屑：若后续渲染触发陷阱（SIGTRAP），这里能证明数据本身是否已经含非有限值
+        let badCount = progress.all.filter { !$0.current.isFinite }.count
+        CrashBlackbox.shared.crumb("milestone.build all=\(progress.all.count) nonFinite=\(badCount)")
         return progress
     }
 }
 
 // MARK: - CoreGraphics Cached Metallic MilestoneBadge (Crash-Free & 60/120fps Scrolling)
 
-private final class WayMilestoneBadgeImageCache {
+final class WayMilestoneBadgeImageCache {
     static let shared = WayMilestoneBadgeImageCache()
     private let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.countLimit = 80
+        // 按像素字节数封顶，避免统计页/里程碑页把几十枚 3x 徽章位图全留在内存里
+        c.totalCostLimit = 48 * 1024 * 1024
         return c
     }()
+    /// 预热队列。⚠️ 旧实现是 `attributes: .concurrent` 且无上限：里程碑页 onAppear 会一次性
+    /// 提交全部徽章（几十枚 3x 位图），并发队列会瞬间拉起十几条线程同时做 CoreGraphics 渲染 ——
+    /// 日志里的「内存骤增 +86MB / 线程=17」和滑动时的卡顿都来自这里。
+    /// 现在用串行队列 + 信号量限并发，渲染峰值内存与线程数都可控。
+    private let prewarmQueue = DispatchQueue(label: "wt16.badge.prewarm", qos: .userInitiated)
+    private let renderGate = DispatchSemaphore(value: 2)
+    private let prewarmLock = NSLock()
+    private var prewarming = Set<String>()
+    /// 同一 key 的异步取图请求合并成一次后台渲染
+    private var inflight: [String: [CheckedContinuation<UIImage, Never>]] = [:]
+
+    private func key(for milestone: WayMilestone, isReached: Bool, progress: Double, size: CGFloat) -> NSString {
+        let pct = Int((min(1, max(0, progress)) * 100).rounded())
+        return "\(milestone.id)_\(isReached ? 1 : 0)_\(pct)_\(SafeNumber.int(size.rounded()))" as NSString
+    }
 
     func image(for milestone: WayMilestone, isReached: Bool, progress: Double, size: CGFloat) -> UIImage {
-        let pct = Int((min(1, max(0, progress)) * 100).rounded())
-        let key = "\(milestone.id)_\(isReached ? 1 : 0)_\(pct)_\(Int(size.rounded()))" as NSString
+        let key = key(for: milestone, isReached: isReached, progress: progress, size: size)
         if let cached = cache.object(forKey: key) {
             return cached
         }
-        let img = Self.render(milestone: milestone, isReached: isReached, progress: progress, size: size)
-        cache.setObject(img, forKey: key)
+        let img = Self.render(milestone: milestone, isReached: isReached, progress: progress, size: size, scale: UIScreen.main.scale)
+        cache.setObject(img, forKey: key, cost: Self.cost(of: img))
         return img
     }
 
-    private static func render(milestone: WayMilestone, isReached: Bool, progress: Double, size: CGFloat) -> UIImage {
+    /// 只读缓存，不渲染。视图用它做首帧初值：命中就是「一出现就有图」。
+    func cachedImage(for milestone: WayMilestone, isReached: Bool, progress: Double, size: CGFloat) -> UIImage? {
+        cache.object(forKey: key(for: milestone, isReached: isReached, progress: progress, size: size))
+    }
+
+    /// 异步取图：命中缓存直接返回；未命中一律在后台线程渲染，**绝不在主线程同步画**。
+    /// ⚠️ 旧实现只有同步的 `image(for:)`，视图 body 里直接调它 —— 缓存没命中时
+    /// 首屏十几枚 3x 徽章（渐变+阴影+绶带，纯 CoreGraphics）在主线程连着画，
+    /// 就是「第一次打开里程碑卡一下（主线程阻塞 ~200ms）」的来源。
+    /// 同一 key 的并发请求会合并成一次渲染。
+    func imageAsync(for milestone: WayMilestone, isReached: Bool, progress: Double, size: CGFloat) async -> UIImage {
+        let key = key(for: milestone, isReached: isReached, progress: progress, size: size)
+        if let cached = cache.object(forKey: key) { return cached }
+        let scale = await MainActor.run { UIScreen.main.scale }
+        let keyString = key as String
+        return await withCheckedContinuation { cont in
+            prewarmLock.lock()
+            if inflight[keyString] != nil {
+                inflight[keyString]?.append(cont)
+                prewarmLock.unlock()
+                return
+            }
+            inflight[keyString] = [cont]
+            prewarmLock.unlock()
+            prewarmQueue.async { [weak self] in
+                guard let self else {
+                    // 缓存对象被释放也不能让等待者永远挂着（continuation 泄漏 = 视图永久空白）
+                    cont.resume(returning: UIImage())
+                    return
+                }
+                self.renderGate.wait()
+                let t0 = CFAbsoluteTimeGetCurrent()
+                let img = Self.render(milestone: milestone, isReached: isReached, progress: progress, size: size, scale: scale)
+                self.cache.setObject(img, forKey: key, cost: Self.cost(of: img))
+                self.renderGate.signal()
+                self.prewarmLock.lock()
+                let waiters = self.inflight.removeValue(forKey: keyString) ?? []
+                self.prewarmLock.unlock()
+                let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+                if ms > 40 {
+                    // 预热没赶上、视图已经在等图了 —— 说明 prewarm 触发得太晚
+                    wtPerfLog("徽章补渲染", String(format: "%.0fms · %@ %@ %dpt · %d个等待者", ms, milestone.id, isReached ? "已获得" : "未获得", SafeNumber.int(size), waiters.count))
+                }
+                for waiter in waiters { waiter.resume(returning: img) }
+            }
+        }
+    }
+
+    private static func cost(of img: UIImage) -> Int {
+        guard let cg = img.cgImage else { return 1 }
+        return cg.bytesPerRow * cg.height
+    }
+
+    /// 在后台线程预先烘好一批徽章位图，让首帧直接命中缓存。
+    /// 徽章渲染是纯 CoreGraphics（无 UIKit 视图依赖），放后台是安全的；scale 必须在主线程取好传进去。
+    func prewarm(requests: [(milestone: WayMilestone, isReached: Bool, progress: Double)], size: CGFloat) {
+        guard !requests.isEmpty else { return }
+        let scale = UIScreen.main.scale
+        let jobs = requests.map { (key: key(for: $0.milestone, isReached: $0.isReached, progress: $0.progress, size: size),
+                                    milestone: $0.milestone, isReached: $0.isReached, progress: $0.progress) }
+        prewarmQueue.async { [weak self] in
+            guard let self else { return }
+            for job in jobs {
+                if self.cache.object(forKey: job.key) != nil { continue }
+                self.prewarmLock.lock()
+                let already = !self.prewarming.insert(job.key as String).inserted
+                self.prewarmLock.unlock()
+                if already { continue }
+                self.renderGate.wait()
+                let img = Self.render(milestone: job.milestone, isReached: job.isReached, progress: job.progress, size: size, scale: scale)
+                self.cache.setObject(img, forKey: job.key, cost: Self.cost(of: img))
+                self.renderGate.signal()
+                self.prewarmLock.lock()
+                self.prewarming.remove(job.key as String)
+                self.prewarmLock.unlock()
+            }
+        }
+    }
+
+    /// 内存告警时整体丢弃徽章位图缓存（48MB 上限的 3x 位图）。
+    func purge() {
+        cache.removeAllObjects()
+    }
+
+    /// **同步**预热：直接在当前线程把徽章烘进缓存。
+    /// 调用方必须保证自己不在主线程（渲染是纯 CoreGraphics，后台安全）；`scale` 需提前在主线程取好。
+    ///
+    /// ⚠️ 统计页原先用的是异步 `prewarm`：它先让卡片出现、再在后台补图，
+    /// 于是徽章总是「等一下才一个个冒出来」。现在改为**在数据落地之前就同步烘好**，
+    /// 卡片首帧就能直接命中缓存。
+    func prewarmNow(requests: [(milestone: WayMilestone, isReached: Bool, progress: Double)], size: CGFloat, scale: CGFloat) {
+        for r in requests {
+            let key = key(for: r.milestone, isReached: r.isReached, progress: r.progress, size: size)
+            if cache.object(forKey: key) != nil { continue }
+            let img = Self.render(milestone: r.milestone, isReached: r.isReached, progress: r.progress, size: size, scale: scale)
+            cache.setObject(img, forKey: key, cost: Self.cost(of: img))
+        }
+    }
+
+    private static func render(milestone: WayMilestone, isReached: Bool, progress: Double, size: CGFloat, scale: CGFloat) -> UIImage {
         let totalH = size * (isReached ? 1.16 : 1.0)
         let canvasSize = CGSize(width: size, height: totalH)
         let format = UIGraphicsImageRendererFormat()
-        format.scale = UIScreen.main.scale
+        format.scale = scale
         format.opaque = false
 
         return UIGraphicsImageRenderer(size: canvasSize, format: format).image { ctx in
@@ -570,14 +730,47 @@ struct WayMilestoneBadge: View {
     var shimmers: Bool = false
 
     @State private var sweepOffset: CGFloat = -1.2
+    /// 徽章位图。首帧直接吃缓存（预热命中就是「一出现就有图」）；
+    /// 没命中时在后台渲染，绝不在 body 里同步画 —— 那是「第一次打开里程碑卡一下」的来源。
+    @State private var badgeImage: UIImage?
 
     private var faceInset: CGFloat { size * 0.12 }
     private var strokeWidth: CGFloat { max(0.75, size * 0.01) }
 
+    private var badgeKey: String {
+        "\(milestone.id)_\(isReached ? 1 : 0)_\(SafeNumber.int(SafeNumber.unit(progress) * 100))_\(SafeNumber.int(size.rounded()))"
+    }
+
+    init(
+        milestone: WayMilestone,
+        isReached: Bool = true,
+        progress: Double = 0,
+        size: CGFloat = 72,
+        shimmers: Bool = false
+    ) {
+        self.milestone = milestone
+        self.isReached = isReached
+        self.progress = progress
+        self.size = size
+        self.shimmers = shimmers
+        _badgeImage = State(
+            initialValue: WayMilestoneBadgeImageCache.shared.cachedImage(
+                for: milestone, isReached: isReached, progress: progress, size: size
+            )
+        )
+    }
+
     var body: some View {
-        Image(uiImage: WayMilestoneBadgeImageCache.shared.image(for: milestone, isReached: isReached, progress: progress, size: size))
-            .resizable()
-            .interpolation(.high)
+        Group {
+            if let badgeImage {
+                Image(uiImage: badgeImage)
+                    .resizable()
+                    .interpolation(.high)
+            } else {
+                // 占位保持同样的尺寸，出图时不会引起布局跳动
+                Color.clear
+            }
+        }
             .frame(width: size, height: size * (isReached ? 1.16 : 1.0), alignment: .top)
             .shadow(
                 color: isReached ? milestone.kind.colors[1].opacity(0.28) : .clear,
@@ -599,6 +792,18 @@ struct WayMilestoneBadge: View {
                     .clipShape(Circle())
                     .allowsHitTesting(false)
                 }
+            }
+            .task(id: badgeKey) {
+                if badgeImage != nil { return }
+                let img = await WayMilestoneBadgeImageCache.shared.imageAsync(
+                    for: milestone, isReached: isReached, progress: progress, size: size
+                )
+                // ⚠️ 滚动中必须查取消：`imageAsync` 走 `withCheckedContinuation`，
+                // 后台渲染完**一定**会 resume，而取消**不会**阻止它。滑到底再往回滑时
+                // LazyVGrid 会销毁离屏格子并取消本 task —— 不加这道闸就会往一个已销毁的
+                // 视图写 @State，正好落在主队列的 SwiftUI 更新事务里（18:11 那次 SIGTRAP 的栈）。
+                guard !Task.isCancelled else { return }
+                badgeImage = img
             }
     }
 
@@ -1050,39 +1255,55 @@ private struct PreparedMedalSelection: Identifiable {
 }
 
 struct WayMilestonesDetailView: View {
-    let progress: WayMilestoneProgress
-    private let earnedCount: Int
-    private let lead: WayMilestoneProgress.Status?
-    private let itemsByKind: [WayMilestone.Kind: [WayMilestoneProgress.Status]]
-
+    /// ⚠️ 必须是 @State 冻结快照，不能是 `let progress`。
+    ///
+    /// 18:32 那次 SIGTRAP 的面包屑里，最新一条是 `milestone.build` —— 说明**滚动途中**
+    /// 统计页又重算了一遍（引擎在跑 → `statsSignature` 变 → `.task(id:)` 重跑 → build）。
+    /// 于是父视图 body 重求值，把**已经推入导航栈**的本页整个重建：
+    /// `appeared` / `selected` 全部重置为初值，`withAnimation` 重新触发，
+    /// hero 徽章的 `scaleEffect`/`opacity` 在 LazyVGrid 正在回收格子时跳变 → 主队列更新事务里陷阱。
+    /// 冻结成 @State 后，父视图再变也只是传参，本页内容不受影响。
+    @State private var progress: WayMilestoneProgress
     @State private var selected: PreparedMedalSelection?
     @State private var isPreparingMedal = false
     @State private var appeared = false
 
-    init(progress: WayMilestoneProgress) {
-        self.progress = progress
-        self.earnedCount = progress.all.filter(\.isReached).count
+    private var earnedCount: Int { progress.all.filter(\.isReached).count }
+
+    private var lead: WayMilestoneProgress.Status? {
         if let latest = progress.reached.first {
-            self.lead = progress.all.first { $0.id == latest.id }
-        } else {
-            self.lead = progress.all.filter(\.isNext).max { $0.fraction < $1.fraction }
+            return progress.all.first { $0.id == latest.id }
         }
-        self.itemsByKind = Dictionary(grouping: progress.all, by: { $0.milestone.kind })
+        return progress.all.filter(\.isNext).max { $0.fraction < $1.fraction }
+    }
+
+    private var itemsByKind: [WayMilestone.Kind: [WayMilestoneProgress.Status]] {
+        Dictionary(grouping: progress.all, by: { $0.milestone.kind })
+    }
+
+    init(progress: WayMilestoneProgress) {
+        _progress = State(initialValue: progress)
     }
 
     private func openMedal(_ status: WayMilestoneProgress.Status) {
         guard !isPreparingMedal else { return }
         isPreparingMedal = true
         Haptics.selection()
+        CrashBlackbox.shared.crumb("openMedal \(status.id) fin=\(status.current.isFinite)")
         Task { @MainActor in
             let built = await Medal3DViewPool.shared.obtainPreparedScene(for: status)
             isPreparingMedal = false
             selected = PreparedMedalSelection(status: status, scene: built.scene, medalRoot: built.medalRoot)
         }
     }
-
     var body: some View {
         ScrollView {
+            // ⚠️ 刻意用**非惰性** VStack（原来是 LazyVStack）。
+            // 里程碑总共只有 23 枚徽章（6+5+4+4+4），惰性容器在这里不省任何东西，
+            // 却引入了「滑到底再往回滑时离屏格子被销毁重建」这条路径 —— 前三轮修复
+            // （奖牌 continuation、格子 .task 取消闸、父视图重建）**全部**发生在这条路径上，
+            // 且三次 SIGTRAP 的栈帧 2-20 偏移逐一相同，说明是同一个确定性陷阱。
+            // 与其继续逐个堵竞态，不如把整类「视图已销毁仍有异步写回」的可能性直接消掉。
             VStack(alignment: .leading, spacing: 30) {
                 heroSection
                 ForEach(WayMilestone.Kind.allCases, id: \.self) { kind in
@@ -1099,6 +1320,10 @@ struct WayMilestonesDetailView: View {
         #if DEBUG
         .debugPerfTrackPage("里程碑")
         #endif
+        // 崩溃黑匣子的子页面记录不受 DEBUG 限制：正式包崩溃时同样需要知道
+        // 到底是「统计首页」还是「统计>里程碑」出的事（15:57 那次 SIGTRAP 就卡在这里定位不了）。
+        .onAppear { CrashBlackbox.shared.setCurrentSubpage("里程碑") }
+        .onDisappear { CrashBlackbox.shared.setCurrentSubpage(nil) }
         .sheet(item: $selected) { item in
             WayMilestoneDetailSheet(status: item.status, prebuiltScene: item.scene, prebuiltRoot: item.medalRoot)
                 .presentationDetents([.medium])
@@ -1109,13 +1334,23 @@ struct WayMilestonesDetailView: View {
             withAnimation(.spring(response: 0.55, dampingFraction: 0.8)) {
                 appeared = true
             }
-            // 进入里程碑页后在空闲时异步预热 Metal/SceneKit 渲染管线并预建首枚主奖牌，点开即秒出真 3D
+            // 徽章位图（82pt 网格 + 128pt 主奖牌）全部丢到后台烘，避免首屏在主线程同步渲染十几枚 3x 位图。
+            // 预热队列已改为串行 + 并发上限 2，不会再瞬间拉起十几条线程把内存顶爆。
+            let requests: [(milestone: WayMilestone, isReached: Bool, progress: Double)] = progress.all.map {
+                ($0.milestone, $0.isReached, $0.isNext ? $0.fraction : 0)
+            }
+            WayMilestoneBadgeImageCache.shared.prewarm(requests: requests, size: 82)
+            if let lead {
+                WayMilestoneBadgeImageCache.shared.prewarm(
+                    requests: [(lead.milestone, lead.isReached, lead.fraction)],
+                    size: 128
+                )
+            }
+            // 进入里程碑页后在空闲时预热 Metal/SceneKit 渲染管线（用真实奖牌场景强制离屏渲染一帧），点开即秒出真 3D。
+            // 统计页算完里程碑后已经预热过一次，这里只是兜底；已预热过会直接 return。
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 350_000_000)
-                Medal3DViewPool.shared.warmUpIfNeeded()
-                if let lead {
-                    _ = await Medal3DViewPool.shared.obtainPreparedScene(for: lead)
-                }
+                await Medal3DViewPool.shared.warmUp(with: lead)
             }
         }
     }
@@ -1212,12 +1447,14 @@ struct WayMilestonesDetailView: View {
                     .monospacedDigit()
             }
 
-            LazyVGrid(
-                columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
-                spacing: 22
-            ) {
-                ForEach(items) { item in
-                    Button { openMedal(item) } label: {
+            // ⚠️ 同上：非惰性网格。LazyVGrid 是「滑到底再往回滑必崩」的直接载体
+            // （回收离屏格子 → 取消 .task → continuation 仍 resume → 往已销毁视图写 @State）。
+            // 23 枚徽章全部铺开毫无压力，换来的是整类竞态不复存在。
+            Grid(alignment: .top, horizontalSpacing: 12, verticalSpacing: 22) {
+                ForEach(Array(rowsOfThree(items).enumerated()), id: \.offset) { _, row in
+                    GridRow {
+                        ForEach(row) { item in
+                            Button { openMedal(item) } label: {
                         VStack(spacing: 4) {
                             WayMilestoneBadge(
                                 milestone: item.milestone,
@@ -1247,16 +1484,32 @@ struct WayMilestonesDetailView: View {
                                     .minimumScaleFactor(0.8)
                             }
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .frame(maxWidth: .infinity, alignment: .top)
                     }
                     .buttonStyle(PressableStyle())
+                        }
+                    }
                 }
             }
+        }
+        // ⚠️ 面包屑必须挂在 onAppear 上，不能写在返回 some View 的函数体里：
+        // 那是 body 求值期的副作用，SwiftUI 会重复求值（上一份报告里每个 section 都出现两次就是证据），
+        // 既污染环形缓冲，又让「崩在哪个分类」这条线索失真。
+        .onAppear {
+            CrashBlackbox.shared.crumb("section \(kind.rawValue) n=\(items.count) cur=\(currentVal.isFinite ? "ok" : "BAD")")
+        }
+    }
+
+    /// 把一组徽章按每行 3 枚切成行，供非惰性 `Grid` 使用。
+    /// 行本身用下标当身份（`Status` 只保证 `Identifiable`，不是 `Hashable`，不能用 `\.self`）。
+    private func rowsOfThree(_ items: [WayMilestoneProgress.Status]) -> [[WayMilestoneProgress.Status]] {
+        stride(from: 0, to: items.count, by: 3).map { start in
+            Array(items[start..<min(start + 3, items.count)])
         }
     }
 
     private func soFarText(_ kind: WayMilestone.Kind, current: Double) -> String {
-        let num = WayMilestoneFormatters.decimalString(Int(current.rounded(.down)))
+        let num = WayMilestoneFormatters.decimalString(SafeNumber.int(current))
         switch kind {
         case .distance: return "已走 \(num) 公里，不含飞行"
         case .countries: return "已去过 \(num) 个国家和地区"
@@ -1270,7 +1523,6 @@ struct WayMilestonesDetailView: View {
 private struct WayHeroGlow: View {
     let color: Color
     let isLit: Bool
-    @State private var turn = false
 
     var body: some View {
         ZStack {
@@ -1279,12 +1531,13 @@ private struct WayHeroGlow: View {
             if isLit {
                 WayRaysShape(count: 14)
                     .fill(RadialGradient(colors: [color.opacity(0.24), color.opacity(0)], center: .center, startRadius: 30, endRadius: 130))
-                    .rotationEffect(.degrees(turn ? 360 : 0))
-                    .animation(.linear(duration: 60).repeatForever(autoreverses: false), value: turn)
             }
         }
         .allowsHitTesting(false)
-        .onAppear { turn = true }
+        // ⚠️ 这里原本有 `.animation(.linear(duration: 60).repeatForever(autoreverses: false), value: turn)`。
+        // 一个 60 秒的无限循环动画会让 SwiftUI 在**整个页面存续期间**每帧都提交一次渲染事务，
+        // 滑动列表时主线程被它持续占用，是「滑着滑着就卡住」的主要推手之一。
+        // 光晕是纯装饰，静止完全看不出来，直接去掉。
     }
 }
 
@@ -1308,6 +1561,32 @@ private struct WayRaysShape: Shape {
 }
 
 // MARK: - iOS 16 Half-Sheet Detent Enforcer (Prevents Occasional Full-Screen Sheet Bug)
+
+/// 真正的毛玻璃背景。iOS 16.0/16.1 没有 `.presentationBackground`，SwiftUI 的 `.thinMaterial`
+/// 在 sheet 里经常被系统实色底盖住看不出来，所以直接塞一个 `UIVisualEffectView`。
+private struct WayFrostedSheetBackground: UIViewRepresentable {
+    var style: UIBlurEffect.Style = .systemThinMaterial
+
+    func makeUIView(context: Context) -> UIVisualEffectView {
+        let view = UIVisualEffectView(effect: UIBlurEffect(style: style))
+        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        return view
+    }
+
+    func updateUIView(_ uiView: UIVisualEffectView, context: Context) {
+        if context.coordinator.style != style {
+            context.coordinator.style = style
+            uiView.effect = UIBlurEffect(style: style)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(style: style) }
+
+    final class Coordinator {
+        var style: UIBlurEffect.Style
+        init(style: UIBlurEffect.Style) { self.style = style }
+    }
+}
 
 private struct WaySheetMediumEnforcer: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> EnforcerVC {
@@ -1337,14 +1616,11 @@ private struct WaySheetMediumEnforcer: UIViewControllerRepresentable {
         }
 
         func enforceMediumDetent() {
-            if !hasConfiguredSheet {
-                view.backgroundColor = .clear
-            }
             var current: UIViewController? = self
             while let vc = current {
-                if !hasConfiguredSheet {
-                    vc.view.backgroundColor = .clear
-                }
+                // 背景要每次布局都清：sheet 容器在转场和旋转时会重建实色底，
+                // 只在首次清一次的话毛玻璃会时有时无。
+                vc.view.backgroundColor = .clear
                 if let sheet = vc.sheetPresentationController {
                     if sheet.selectedDetentIdentifier != .medium {
                         sheet.detents = [.medium()]
@@ -1358,10 +1634,11 @@ private struct WaySheetMediumEnforcer: UIViewControllerRepresentable {
                         if sheet.prefersScrollingExpandsWhenScrolledToEdge {
                             sheet.prefersScrollingExpandsWhenScrolledToEdge = false
                         }
-                        // iOS 16.0/16.1 兼容毛玻璃：清空 sheet 容器实色背景，让 SwiftUI .ultraThinMaterial 透出下方页面
-                        sheet.presentedView?.backgroundColor = .clear
-                        sheet.presentedViewController.view.backgroundColor = .clear
                     }
+                    // iOS 16.0/16.1 没有 .presentationBackground，只能手动清空 sheet 容器实色背景，
+                    // 让自己的 UIVisualEffectView 能透出下方页面
+                    sheet.presentedView?.backgroundColor = .clear
+                    sheet.presentedViewController.view.backgroundColor = .clear
                     break
                 }
                 current = vc.parent
@@ -1387,21 +1664,31 @@ private final class MedalTexturePack: NSObject {
 }
 
 /// 复用单个已预热的 SCNView，避免每次弹窗都销毁/重建 Metal 上下文并同步编译 PBR 着色器
+///
+/// ⚠️ 2026-12-10 主线程死锁修复：
+/// 旧实现在 `obtainView()` 里**无条件** `removeFromSuperview()` + 摘掉全部手势，
+/// 而 `prepareScene()` 也走 `obtainView()`。于是「弹窗正开着奖牌（view.isPlaying = true，
+/// SceneKit 渲染线程在跑）」的同时，只要后台再触发一次 prepare，就会把**正在展示的那个
+/// SCNView** 从视图树里硬摘下来并塞进另一个 scene。SceneKit 的渲染线程与主线程互相等锁，
+/// 主线程永久卡死 —— 表现就是「滑动里程碑页时整个 App 冻住，连性能面板的 CPU 数字都不再刷新」。
+///
+/// 现在拆成两个互不干扰的视图：
+/// - `displayView`：只给弹窗显示用，只在真正需要时才被取出，且**绝不在有 superview 时被抢**；
+/// - `prepareView`：永不加入视图树、永不 `isPlaying`，只用来做 `prepare` 与离屏首帧编译。
 @MainActor
-private final class Medal3DViewPool {
+final class Medal3DViewPool {
     static let shared = Medal3DViewPool()
 
-    private var cachedView: SCNView?
+    private var displayView: SCNView?
+    /// 被替换下来但可能仍在视图树里的旧显示视图（等 SwiftUI 回收），purge 时统一清空。
+    private var retiredViews: [SCNView] = []
+    /// 专用于 prepare / 离屏预热。**永不 addSubview、永不 isPlaying**，因此不会与展示中的视图抢 Metal 资源。
+    private var prepareView: SCNView?
     private var didWarmUp = false
     private var sceneCache: [String: (scene: SCNScene, medalRoot: SCNNode)] = [:]
     private var sceneCacheOrder: [String] = []
 
-    func obtainView() -> SCNView {
-        if let existing = cachedView {
-            existing.removeFromSuperview()
-            existing.gestureRecognizers?.forEach { existing.removeGestureRecognizer($0) }
-            return existing
-        }
+    private func makeView() -> SCNView {
         let view = SCNView(frame: CGRect(x: 0, y: 0, width: 230, height: 230))
         view.backgroundColor = .clear
         view.isOpaque = false
@@ -1409,23 +1696,109 @@ private final class Medal3DViewPool {
         view.preferredFramesPerSecond = 60
         view.allowsCameraControl = false
         view.autoenablesDefaultLighting = false
-        cachedView = view
         return view
     }
 
-    func warmUpIfNeeded() {
+    /// 弹窗取显示视图。
+    /// 若上一个弹窗的视图还没被 SwiftUI 回收（仍有 superview），**直接新建一个**，绝不硬摘 ——
+    /// 硬摘会让 SceneKit 渲染线程与主线程互等，正是主线程死锁的来源。
+    func obtainView() -> SCNView {
+        if let existing = displayView, existing.superview == nil {
+            return existing
+        }
+        let view = makeView()
+        // ⚠️ 上一版这里直接覆盖 displayView，会让仍在视图树里的旧视图变成孤儿：
+        // 内存告警时 purge() 拿不到它，它持有的 scene 与 GPU 资源永远不释放。
+        // 现在把被替换下来的旧视图挂进 retired，purge() 时一并清空。
+        if let old = displayView, old !== view {
+            retiredViews.append(old)
+            if retiredViews.count > 3 { retiredViews.removeFirst() }
+        }
+        displayView = view
+        return view
+    }
+
+    /// 预热专用视图：与展示视图彻底隔离。
+    ///
+    /// ⚠️ 2026-12-10 二次修复：这个视图原先被 `warmUp()`（会 `scene = ...; snapshot(); scene = nil`）
+    /// 和 `prepareScene()`（会 `view.prepare([scene])`）**共用**。两者内部都有 `await` 挂起点，
+    /// 挂起期间另一个调用就能进来操作同一个 SCNView —— 一次在 prepare、另一次在换 scene 并强制快照，
+    /// SceneKit 内部状态被并发改写。日志里「奖牌3D准备」每 2.5 秒触发一次时尤其危险。
+    /// 现在所有对 prepareView 的使用都串行排在 `prepareChain` 上，互不交叠。
+    private func obtainPrepareView() -> SCNView {
+        if let existing = prepareView { return existing }
+        let view = makeView()
+        view.isPlaying = false
+        prepareView = view
+        return view
+    }
+
+    /// 串行化对 `prepareView` 的所有操作。`@MainActor` 只保证「同一时刻只有一个任务在跑」，
+    /// **不保证一个 async 调用从头到尾不被打断** —— 中间任何 `await` 都会让出主线程。
+    /// 这里用任务链把「取视图 → prepare → 换 scene → 快照」整段锁成原子段。
+    private var prepareChain: Task<Void, Never>?
+
+    private func runSerially(_ op: @escaping @MainActor () async -> Void) async {
+        let previous = prepareChain
+        let task = Task { @MainActor in
+            await previous?.value
+            await op()
+        }
+        prepareChain = task
+        await task.value
+    }
+
+    /// 预热 Metal/SceneKit 渲染管线。
+    /// 之前只用一个最小 PBR 球预热是不够的：真实奖牌用的是 `SCNShape` 挤出 + 倒角 + 贴图 + 环境光照，
+    /// 着色器变体、几何体上传、纹理上传都跟球不一样，第一次真正 draw 时仍然要现编译，这就是「第一开卡一下」。
+    /// 这里直接拿一枚真实奖牌场景 prepare 之后**强制离屏渲染一帧**，把编译/上传全部前置到空闲期。
+    @MainActor
+    func warmUp(with status: WayMilestoneProgress.Status?) async {
         guard !didWarmUp else { return }
         didWarmUp = true
-        let view = obtainView()
-        let dummy = SCNScene()
-        let mat = SCNMaterial()
-        mat.lightingModel = .physicallyBased
-        mat.metalness.contents = 0.9
-        mat.roughness.contents = 0.2
-        let geo = SCNSphere(radius: 0.1)
-        geo.materials = [mat]
-        dummy.rootNode.addChildNode(SCNNode(geometry: geo))
-        view.prepare([dummy], completionHandler: nil)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        CrashBlackbox.shared.crumb("warmUp.begin \(status?.id ?? "nil")")
+
+        // 整段「建场景 → prepare → 换 scene → 强制首帧」串行化：
+        // 中间有多个 await 挂起点，不串行就会与 obtainPreparedScene 交叠操作同一个 prepareView。
+        await runSerially { [self] in
+            // 预热视图与展示视图隔离：这里拿到的 view 永不 addSubview、永不 isPlaying，
+            // 所以即使此刻用户正开着某个奖牌弹窗，也不会去动它（旧的强抢逻辑就是死锁来源）。
+            let view = self.obtainPrepareView()
+            guard let status else {
+                // 拿不到任何里程碑状态时退回最小场景，至少把基础管线编译掉
+                let dummy = SCNScene()
+                let mat = SCNMaterial()
+                mat.lightingModel = .physicallyBased
+                mat.metalness.contents = 0.9
+                mat.roughness.contents = 0.2
+                let geo = SCNSphere(radius: 0.1)
+                geo.materials = [mat]
+                dummy.rootNode.addChildNode(SCNNode(geometry: geo))
+                view.prepare([dummy], completionHandler: nil)
+                return
+            }
+
+            let built = await Task.detached(priority: .utility) {
+                WayMedal3DSceneView.buildSceneOffMain(for: status)
+            }.value
+            let tBuild = CFAbsoluteTimeGetCurrent()
+            await self.prepareScene(built.scene)
+            let tPrepare = CFAbsoluteTimeGetCurrent()
+            // prepare 只做资源准备，着色器真正编译发生在首次 draw —— 强制渲染一帧把这一步也吃掉
+            view.scene = built.scene
+            _ = view.snapshot()
+            view.scene = nil
+            self.store(built, for: status)
+            let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+            // 强制离屏渲染那一帧在主线程同步做着色器编译，是这里唯一会阻塞主线程的一步
+            wtPerfLog(
+                "奖牌3D预热",
+                String(format: "共%.0fms · 建场景%.0fms · prepare%.0fms · 强制首帧(主线程)%.0fms",
+                       totalMs, (tBuild - t0) * 1000, (tPrepare - tBuild) * 1000,
+                       (CFAbsoluteTimeGetCurrent() - tPrepare) * 1000)
+            )
+        }
     }
 
     private final class PrepareOnceFlag: @unchecked Sendable {
@@ -1440,7 +1813,9 @@ private final class Medal3DViewPool {
     }
 
     func prepareScene(_ scene: SCNScene) async {
-        let view = obtainView()
+        // ⚠️ 必须用预热专用视图。旧代码走 obtainView()，会把正在展示的 SCNView 硬摘下来重新 prepare，
+        // 渲染线程与主线程互等 → 主线程死锁。
+        let view = obtainPrepareView()
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             let flag = PrepareOnceFlag()
             view.prepare([scene]) { _ in
@@ -1452,6 +1827,33 @@ private final class Medal3DViewPool {
         }
     }
 
+    /// 每个 SCNScene 都带全套 PBR 材质与几何体，缓存太多枚会明显抬高常驻内存。
+    /// 降到 3 枚：里程碑页来回滑动时不再累积 GPU 资源，是「滑动中闪退」的主要来源。
+    private func store(_ built: (scene: SCNScene, medalRoot: SCNNode), for status: WayMilestoneProgress.Status) {
+        let cacheKey = "\(status.id)-\(status.isReached)"
+        if sceneCache[cacheKey] != nil {
+            sceneCacheOrder.removeAll { $0 == cacheKey }
+        } else if sceneCacheOrder.count >= 3, let oldest = sceneCacheOrder.first {
+            sceneCacheOrder.removeFirst()
+            sceneCache.removeValue(forKey: oldest)
+        }
+        sceneCache[cacheKey] = built
+        sceneCacheOrder.append(cacheKey)
+    }
+
+    /// 内存告警时整体丢弃 3D 缓存，把 GPU 资源还给系统。
+    /// ⚠️ 上一版这里无条件 `displayView?.scene = nil` —— 若此刻奖牌弹窗正开着，
+    /// 会把**用户正在看的奖牌**直接清成空白。改为只清不在视图树里的视图。
+    func purge() {
+        prepareView?.scene = nil
+        if displayView?.superview == nil { displayView?.scene = nil }
+        for view in retiredViews where view.superview == nil { view.scene = nil }
+        retiredViews.removeAll { $0.superview == nil }
+        sceneCache.removeAll()
+        sceneCacheOrder.removeAll()
+        WayMedal3DSceneView.purgeTextures()
+    }
+
     /// 后台预构建并提前上传 GPU 材质，同时缓存最近查看过的 3D 奖牌场景，确保弹窗首帧即为满帧真 3D
     func obtainPreparedScene(for status: WayMilestoneProgress.Status) async -> (scene: SCNScene, medalRoot: SCNNode) {
         let cacheKey = "\(status.id)-\(status.isReached)"
@@ -1460,16 +1862,25 @@ private final class Medal3DViewPool {
             cached.medalRoot.eulerAngles = SCNVector3(0.04, 0, 0)
             return cached
         }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        CrashBlackbox.shared.crumb("prepare.begin \(status.id)")
         let built = await Task.detached(priority: .userInitiated) {
             WayMedal3DSceneView.buildSceneOffMain(for: status)
         }.value
-        await prepareScene(built.scene)
-        if sceneCacheOrder.count >= 12, let oldest = sceneCacheOrder.first {
-            sceneCacheOrder.removeFirst()
-            sceneCache.removeValue(forKey: oldest)
+        let tBuild = CFAbsoluteTimeGetCurrent()
+        // ⚠️ prepare 必须串行：它与 warmUp 共用同一个 prepareView，
+        // 而 warmUp 会「换 scene + 强制快照」。并发交叠会让 SceneKit 内部状态被同时改写。
+        await runSerially { [self] in
+            await self.prepareScene(built.scene)
         }
-        sceneCache[cacheKey] = built
-        sceneCacheOrder.append(cacheKey)
+        store(built, for: status)
+        wtPerfLog(
+            "奖牌3D准备",
+            String(format: "共%.0fms · 建场景%.0fms · prepare%.0fms",
+                   (CFAbsoluteTimeGetCurrent() - t0) * 1000,
+                   (tBuild - t0) * 1000,
+                   (CFAbsoluteTimeGetCurrent() - tBuild) * 1000)
+        )
         return built
     }
 }
@@ -1485,17 +1896,20 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
         return c
     }()
 
+    /// 内存告警时清空 384px×4 的 PBR 纹理包（每枚约 2.4MB 位图 + GPU 副本）。
+    static func purgeTextures() {
+        textureCache.removeAllObjects()
+    }
+
     func makeCoordinator() -> Coordinator {
         Coordinator()
     }
 
     func makeUIView(context: Context) -> SCNView {
+        // ⚠️ 不能再摘手势/摘 superview：视图池已保证只在「无 superview」时才复用，
+        // 剩下的手势由 dismantleUIView 负责清理。旧代码在这里二次摘手势，
+        // 与正在渲染的 SceneKit 线程竞争，是主线程死锁的另一半。
         let view = Medal3DViewPool.shared.obtainView()
-        if let existing = view.gestureRecognizers {
-            for gesture in existing {
-                view.removeGestureRecognizer(gesture)
-            }
-        }
         view.scene = prebuiltScene
         view.isPlaying = true
         context.coordinator.medalRoot = prebuiltRoot
@@ -1693,7 +2107,7 @@ private struct WayMedal3DSceneView: UIViewRepresentable {
         medalRoot.addChildNode(backBezel)
 
         // 3 & 4. Cached 384px PBR Front & Engraved Back Textures (built off main thread)
-        let cacheKey = "\(status.id)_\(status.isReached)_\(Int(status.fraction * 100))" as NSString
+        let cacheKey = "\(status.id)_\(status.isReached)_\(SafeNumber.int(status.fraction * 100))" as NSString
         let pack: MedalTexturePack
         if let cached = textureCache.object(forKey: cacheKey) {
             pack = cached
@@ -2406,8 +2820,7 @@ struct WayMilestoneDetailSheet: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            Rectangle()
-                .fill(.thinMaterial)
+            WayFrostedSheetBackground()
                 .ignoresSafeArea()
             WaySheetMediumEnforcer().allowsHitTesting(false)
         }
@@ -2417,7 +2830,7 @@ struct WayMilestoneDetailSheet: View {
                     .font(.subheadline.weight(.bold))
                     .foregroundColor(.primary)
                     .frame(width: 36, height: 36)
-                    .background(.thinMaterial, in: Circle())
+                    .background(.ultraThinMaterial, in: Circle())
             }
             .padding(16)
         }

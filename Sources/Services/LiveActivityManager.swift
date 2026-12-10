@@ -32,8 +32,17 @@ final class LiveActivityManager: ObservableObject {
     private var pendingSyncTask: Task<Void, Never>?
     private var currentActivityStartedAt: Date?
 
+    /// 由 App 的 scenePhase 驱动。scenePhase 刚变 .active 时 applicationState 仍可能短暂为 .inactive，
+    /// 若只认 applicationState，会把「前台续期 / 旧卡片 .ended 后重建」整段跳过。
+    private var scenePhaseIsActive: Bool = false
+
+    /// 后台发现无活跃卡片（iOS 16 后台不允许新建 Live Activity）时置位，回前台后强制重建
+    private var needsForegroundRebuild: Bool = false
+
     #if canImport(ActivityKit)
     private var lastPushedState: Any?
+    /// 递增的推送序号：只有最后一次 update 完成后才允许写 lastPushedState，避免乱序覆盖
+    private var pushGeneration: UInt64 = 0
     #endif
 
     init() {
@@ -97,9 +106,20 @@ final class LiveActivityManager: ObservableObject {
         sync()
     }
 
+    /// App 侧 scenePhase 变化时调用，早于 sync()，用于兜住 applicationState 的滞后
+    func setScenePhaseActive(_ active: Bool) {
+        scenePhaseIsActive = active
+    }
+
+    /// 前台判定：applicationState 为准，scenePhase 已 .active 时视为前台（applicationState 可能滞后）
+    private var isAppForeground: Bool {
+        if scenePhaseIsActive { return true }
+        return UIApplication.shared.applicationState == .active
+    }
+
     private func scheduleSync() {
         // 后台唤醒窗口极短，跳过防抖直接同步推送；前台保留 300ms 防抖合并连续状态变更
-        if UIApplication.shared.applicationState == .background {
+        if !isAppForeground {
             pendingSyncTask?.cancel()
             pendingSyncTask = nil
             sync()
@@ -156,7 +176,9 @@ final class LiveActivityManager: ObservableObject {
             endAll()
             return
         }
-        push(state: state, force: false)
+        // 后台曾发现无活跃卡片（无法新建）时，回前台必须强制重建，不能被去重拦截
+        let force = needsForegroundRebuild
+        push(state: state, force: force)
         #endif
     }
 
@@ -279,12 +301,30 @@ final class LiveActivityManager: ObservableObject {
         )
     }
 
+    /// 比较两个状态在锁屏上「看起来是否一样」（忽略 updatedAt，它每次都不同）
+    @available(iOS 16.1, *)
+    private static func isVisuallySame(
+        _ a: TrackingActivityAttributes.ContentState,
+        _ b: TrackingActivityAttributes.ContentState
+    ) -> Bool {
+        a.categoryTitle == b.categoryTitle
+            && a.statusTitle == b.statusTitle
+            && a.subtitle == b.subtitle
+            && a.modeLabel == b.modeLabel
+            && a.symbolName == b.symbolName
+            && a.accentKey == b.accentKey
+            && a.isSleeping == b.isSleeping
+            && a.isStay == b.isStay
+            && a.isLocked == b.isLocked
+            && abs(a.sinceDate.timeIntervalSince(b.sinceDate)) < 2
+    }
+
     @available(iOS 16.1, *)
     private func push(state: TrackingActivityAttributes.ContentState, force: Bool) {
         let allActivities = Activity<TrackingActivityAttributes>.activities
         let activeActivities = allActivities.filter { $0.activityState == .active }
         let inactiveActivities = allActivities.filter { $0.activityState != .active }
-        let isForeground = UIApplication.shared.applicationState == .active
+        let isForeground = isAppForeground
 
         // 前台检测到当前活跃卡片已运行满 5 小时（或无启动记录）时，无缝轮换续期重置 8 小时倒计时
         let needsForegroundRenewal: Bool = {
@@ -293,22 +333,17 @@ final class LiveActivityManager: ObservableObject {
             return Date().timeIntervalSince(startedAt) >= Self.foregroundRenewInterval
         }()
 
-        // 仅在仍有活跃卡片且无需前台续期时，才允许按状态去重跳过；
-        // 若卡片已因过夜满 8 小时被系统清除（activeActivities 为空），不得被去重拦截
+        // 去重必须同时满足两个条件才算「已同步」：
+        //   1) 我们自己记录的上次推送状态与本次一致（避免重复 IPC）
+        //   2) 系统里活跃卡片的真实 contentState 也与本次一致
+        // 只看 lastPushedState 会在「后台 update 被系统挂起/丢弃」后误判为已同步，导致回前台也不补推。
         if !force,
            !activeActivities.isEmpty,
            !needsForegroundRenewal,
            let prev = lastPushedState as? TrackingActivityAttributes.ContentState,
-           prev.categoryTitle == state.categoryTitle,
-           prev.statusTitle == state.statusTitle,
-           prev.subtitle == state.subtitle,
-           prev.modeLabel == state.modeLabel,
-           prev.symbolName == state.symbolName,
-           prev.accentKey == state.accentKey,
-           prev.isSleeping == state.isSleeping,
-           prev.isStay == state.isStay,
-           prev.isLocked == state.isLocked,
-           abs(prev.sinceDate.timeIntervalSince(state.sinceDate)) < 2 {
+           Self.isVisuallySame(prev, state),
+           let live = activeActivities.first?.contentState,
+           Self.isVisuallySame(live, state) {
             isActive = true
             return
         }
@@ -324,6 +359,7 @@ final class LiveActivityManager: ObservableObject {
                 )
                 recordActivityStarted(Date())
                 lastPushedState = state
+                needsForegroundRebuild = false
                 isActive = true
                 lastError = nil
                 let toEnd = activeActivities + inactiveActivities
@@ -345,9 +381,11 @@ final class LiveActivityManager: ObservableObject {
             if currentActivityStartedAt == nil {
                 recordActivityStarted(Date())
             }
-            lastPushedState = state
             isActive = true
             lastError = nil
+            needsForegroundRebuild = false
+            pushGeneration &+= 1
+            let generation = pushGeneration
             // 申请短暂后台保活任务，确保在后台围栏/CLVisit唤醒时 Activity.update IPC 完成前不被系统挂起
             var bgTaskID: UIBackgroundTaskIdentifier = .invalid
             bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "wt16.liveActivity.update") {
@@ -367,12 +405,18 @@ final class LiveActivityManager: ObservableObject {
                     await extra.end(using: state, dismissalPolicy: .immediate)
                 }
                 await first.update(using: state)
+                // 只有 update 真正返回后才记账；期间若又有更新推送，以最新一次为准
+                if generation == pushGeneration {
+                    lastPushedState = state
+                }
             }
             return
         }
 
-        // 3) 无活跃卡片：iOS 16 仅允许在前台新建 Live Activity；后台唤醒时跳过 request 避免无效报错，等回到前台立即自动重建
+        // 3) 无活跃卡片：iOS 16 仅允许在前台新建 Live Activity；后台唤醒时跳过 request 避免无效报错，
+        //    但必须记下 pending 标记，回前台后由 sync() 强制重建
         if !isForeground {
+            needsForegroundRebuild = true
             isActive = false
             return
         }
@@ -386,6 +430,7 @@ final class LiveActivityManager: ObservableObject {
             )
             recordActivityStarted(Date())
             lastPushedState = state
+            needsForegroundRebuild = false
             isActive = true
             lastError = nil
             if !inactiveActivities.isEmpty {
@@ -398,12 +443,15 @@ final class LiveActivityManager: ObservableObject {
         } catch {
             lastError = error.localizedDescription
             isActive = false
+            // 新建失败（例如 applicationState 尚未转 .active）时保留 pending，下次 sync 再试
+            needsForegroundRebuild = true
         }
     }
 
     @available(iOS 16.1, *)
     private func endAll() {
         lastPushedState = nil
+        needsForegroundRebuild = false
         recordActivityStarted(nil)
         let existing = Activity<TrackingActivityAttributes>.activities
         isActive = false

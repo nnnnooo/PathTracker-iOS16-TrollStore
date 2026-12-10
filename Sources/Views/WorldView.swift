@@ -11,6 +11,8 @@ private struct WorldSummaryCache: Codable {
     var passportCityCount: Int = 0
     var chinaLit: Int = 0
     var worldLit: Int = 0
+    /// 冷启动就能显示的最近三枚印章（旧版要等后台重算完才出现）
+    var latestStamps: [PassportStamp]? = nil
 
     private static let key = "wt16.world.summaryCache"
 
@@ -49,6 +51,7 @@ struct WorldView: View {
     @State private var cachedSummary = WorldSummaryCache.load()
     @State private var hasComputedOnce = false
     @State private var passportPreview: PassportPreviewData?
+    @State private var latestStamps: [PassportStamp]? = WorldSummaryCache.load().latestStamps
     @State private var countryStats: [RegionStat] = []
     @State private var frequentPlaces: [FrequentPlace] = []
     @State private var cityCount: Int = WorldSummaryCache.load().cityCount
@@ -82,6 +85,10 @@ struct WorldView: View {
         let totalDuration: TimeInterval
         let latestDate: Date
         let sampleStay: Stay
+        /// 全部到访（按时间倒序，最多保留最近 12 次），带每次的起止时间和坐标。
+        /// 照片匹配要跨多个到访日、并跟每次到访的坐标比距离 ——
+        /// 只看最近一天、或只比最近一次坐标的话，恰好那天没拍照的地点就永远没有照片。
+        let visits: [StintPhotoFetcher.FrequentVisit]
     }
 
     @State private var debouncedSearchResults: [Stay] = []
@@ -145,7 +152,6 @@ struct WorldView: View {
                         mustSeeCard
                         blindBoxCard
                         mapCard
-                        albumCard
                         if !countryStats.isEmpty {
                             countriesSection
                         }
@@ -241,9 +247,24 @@ struct WorldView: View {
                 let staysSnapshot = store.stays
                 let manual = mustSeeUserStore.manualVisits
                 let excluded = mustSeeUserStore.excludedAutoIDs
+                // 第一段：只跑护照引擎并把印章先推给 UI。
+                // 旧实现把印章跟「此生必去」两次 400 地点 × 全部停留的距离比对放在同一个 detached 任务里，
+                // 印章要等那一大坨算完才赋值，所以卡片上的城市印章总是慢半拍。
+                let stage1 = await Task.detached(priority: .utility) { () -> (PassportSummary, [PassportStamp]) in
+                    let p = PassportEngine.build(stays: staysSnapshot, chunks: [])
+                    let entries = p.passportStamps.filter { $0.kind == .entry }
+                    let provStamps = p.provinceVisits.values.map {
+                        PassportStamp(id: "province.\($0.province.id)", kind: .province, date: $0.firstVisit, provinceID: $0.province.id)
+                    }
+                    let latest = Array((entries + provStamps + p.cityStamps).sorted { $0.date > $1.date }.prefix(3))
+                    return (p, latest)
+                }.value
+                let passportSummary = stage1.0
+                latestStamps = stage1.1
+
                 let computed = await Task.detached(priority: .utility) { () -> (PassportPreviewData, [RegionStat], Int, [Stay], [FrequentPlace], Int) in
                     let cal = Calendar.current
-                    let p = PassportEngine.build(stays: staysSnapshot, chunks: [])
+                    let p = passportSummary
                     let validCodes = p.visitedCountries
                     let grouped = Dictionary(grouping: staysSnapshot.filter {
                         if let code = $0.countryCode { return validCodes.contains(code) }
@@ -284,10 +305,18 @@ struct WorldView: View {
                             visitCount: list.count,
                             totalDuration: totalDur,
                             latestDate: latest.arrival,
-                            sampleStay: latest
+                            sampleStay: latest,
+                            visits: Array(list.sorted { $0.arrival > $1.arrival }.prefix(12).map {
+                                StintPhotoFetcher.FrequentVisit(
+                                    arrival: $0.arrival,
+                                    departure: $0.departure,
+                                    latitude: $0.latitude,
+                                    longitude: $0.longitude
+                                )
+                            })
                         )
                     }
-                    .sorted { $0.visitCount > $1.visitCount }
+                    .sorted { $0.totalDuration > $1.totalDuration }
                     .prefix(30)
                     .map { $0 }
 
@@ -326,7 +355,8 @@ struct WorldView: View {
                     provinceCount: computed.0.provinceCount,
                     passportCityCount: computed.0.cityCount,
                     chinaLit: computed.0.chinaLit,
-                    worldLit: computed.0.worldLit
+                    worldLit: computed.0.worldLit,
+                    latestStamps: stage1.1
                 )
                 cachedSummary = updatedCache
                 updatedCache.save()
@@ -386,7 +416,7 @@ struct WorldView: View {
                         .minimumScaleFactor(0.75)
 
                     let cachedHasStamps = (cachedSummary.entryCount + cachedSummary.provinceCount + cachedSummary.passportCityCount) > 0
-                    if let stamps = passportPreview?.latestStamps, !stamps.isEmpty {
+                    if let stamps = latestStamps, !stamps.isEmpty {
                         ZStack(alignment: .leading) {
                             ForEach(Array(stamps.enumerated()), id: \.element.id) { index, stamp in
                                 StampArtView(stamp: stamp)
@@ -618,51 +648,6 @@ struct WorldView: View {
         .buttonStyle(PressableStyle())
     }
 
-    // MARK: - 6. 相册 Card (1:1 Original Layout)
-
-    private var albumCard: some View {
-        Button {
-            activeSheet = .photoImport
-        } label: {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("相册")
-                        .font(.headline)
-                        .foregroundColor(.primary)
-                    Spacer()
-                    if tagger.isTagging {
-                        ProgressView().scaleEffect(0.85)
-                    } else {
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(Color(.tertiaryLabel))
-                    }
-                }
-
-                HStack(spacing: 14) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color.blue.opacity(0.12))
-                            .frame(width: 52, height: 52)
-                        Image(systemName: "photo.fill.on.rectangle.fill")
-                            .font(.title2)
-                            .foregroundColor(.blue)
-                    }
-
-                    Text(tagger.progressText ?? "从相册导入历史足迹，或在时间线上点开地点记录心情。")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                }
-            }
-            .padding(16)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        }
-        .buttonStyle(PressableStyle())
-    }
-
     // MARK: - 7. Countries List (1:1 Original Formatting)
 
     private var countriesSection: some View {
@@ -722,7 +707,7 @@ struct WorldView: View {
             .padding(.horizontal, 4)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
+                LazyHStack(spacing: 12) {
                     ForEach(frequentPlaces.prefix(10)) { place in
                         NavigationLink {
                             DayDetailPage(date: place.latestDate)
@@ -845,10 +830,22 @@ private struct FrequentPlaceCardView: View {
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .task(id: place.id) {
-            photoItem = await StintPhotoFetcher.shared.dayPhotoItem(
-                around: place.latestDate,
+            // 第一阶段：本地小缩略图，秒出占位
+            let fast = await StintPhotoFetcher.shared.frequentPlacePhotoItem(
+                placeID: place.id,
+                visits: place.visits,
                 caption: place.name
             )
+            photoItem = fast
+            // 第二阶段：换清晰版（iCloud 照片需要联网下载，本地只有极小缩略图）
+            guard let fast else { return }
+            if let clear = await StintPhotoFetcher.shared.clearerPhotoItem(
+                fast,
+                size: CGSize(width: 480, height: 330),
+                frequentPlaceID: place.id
+            ) {
+                photoItem = clear
+            }
         }
     }
 }
