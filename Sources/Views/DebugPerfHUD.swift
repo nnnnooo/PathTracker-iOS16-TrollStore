@@ -87,6 +87,61 @@ struct DebugPerfSnapshot: Equatable {
     var engineState: String = "—"
 }
 
+// MARK: - 局域网日志直传（仅 DEBUG）
+
+/// 把性能日志直接 POST 给 Mac 上的 `scripts/perf_log_server.py`，省掉
+/// 「手动导出 → 复制 → 粘贴」这一整圈手工操作。
+///
+/// 打包时由 `build_local_ipa.sh` 把本机局域网 IP 写进 Info.plist 的 `WTPerfLogEndpoint`
+/// （形如 `http://192.168.1.108:8787/wtperf`）。**没配这个键时完全静默**，不发任何请求。
+/// 发送失败（Mac 上服务没起 / 不在同一 Wi-Fi）就丢弃，绝不重试堆积，也不影响任何功能。
+final class DebugPerfLogUploader {
+    static let shared = DebugPerfLogUploader()
+
+    private let queue = DispatchQueue(label: "waytrace16.debug.perf.upload", qos: .utility)
+    private let session: URLSession
+    private let endpoint: URL?
+    private var pending: [String] = []
+    private var flushScheduled = false
+
+    private init() {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "WTPerfLogEndpoint") as? String) ?? ""
+        endpoint = raw.isEmpty ? nil : URL(string: raw)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 2
+        cfg.timeoutIntervalForResource = 2
+        cfg.waitsForConnectivity = false
+        session = URLSession(configuration: cfg)
+    }
+
+    var isEnabled: Bool { endpoint != nil }
+
+    func send(_ line: String) {
+        guard endpoint != nil else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.pending.append(line)
+            guard !self.flushScheduled else { return }
+            self.flushScheduled = true
+            // 0.4s 攒批：同一屏触发的十几条事件合成一个请求，避免自己成为性能负担
+            self.queue.asyncAfter(deadline: .now() + 0.4) { self.flush() }
+        }
+    }
+
+    private func flush() {
+        flushScheduled = false
+        guard !pending.isEmpty, let endpoint else { return }
+        let batch = pending
+        pending.removeAll(keepingCapacity: true)
+        guard let data = batch.joined(separator: "\n").data(using: .utf8) else { return }
+        var req = URLRequest(url: endpoint)
+        req.httpMethod = "POST"
+        req.setValue("text/plain; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.httpBody = data
+        session.dataTask(with: req).resume()
+    }
+}
+
 @MainActor
 final class DebugPerfMonitor: ObservableObject {
     static let shared = DebugPerfMonitor()
@@ -100,6 +155,14 @@ final class DebugPerfMonitor: ObservableObject {
 
     /// 由 App 启动时注入，用于实时读取定位引擎状态（不强引用）
     var engineStateProvider: (() -> String)?
+
+    /// 轨迹页每次重绘后回写的渲染规模探针，用于定位「数据量 vs 渲染方式」到底谁是瓶颈。
+    /// 只存字符串，不参与 SwiftUI 刷新。
+    private(set) var traceProbe: String = "(轨迹页尚未重绘)"
+
+    func setTraceProbe(_ text: String) {
+        traceProbe = text
+    }
 
     private var currentTabName: String = "今天"
     private var pageStack: [String] = []
@@ -125,6 +188,7 @@ final class DebugPerfMonitor: ObservableObject {
     private var latestDroppedFrames5s: Int = 0
 
     private var sampleTimer: Timer?
+    private var pushTimer: Timer?
     private let metricsQueue = DispatchQueue(label: "waytrace16.debug.perf.metrics", qos: .utility)
     private var watchdogRunning = false
     private var lastLoggedMemoryMB: Double = 0
@@ -154,6 +218,12 @@ final class DebugPerfMonitor: ObservableObject {
     func markActionHandled() {
         lastHandledActionTime = CFAbsoluteTimeGetCurrent()
         lastTapCluster = nil
+    }
+
+    /// 供业务代码（照片/地图加载等）打点记录耗时。只追加一条日志，不触发 UI 刷新。
+    /// 可由任意线程/actor 调用（内部 hop 到 MainActor）。
+    func logTiming(_ kind: String, _ detail: String) {
+        appendLog(kind: kind, detail: detail)
     }
 
     func setTab(_ name: String) {
@@ -242,6 +312,32 @@ final class DebugPerfMonitor: ObservableObject {
         attachTapObserverIfNeeded()
         startWatchdog()
         sampleMetrics()
+        startLogPushIfNeeded()
+    }
+
+    /// 局域网直传：每 10 秒推一次快照（FPS/内存/页面），让我不用等你手动导出也能看到设备状态。
+    private func startLogPushIfNeeded() {
+        guard DebugPerfLogUploader.shared.isEnabled, pushTimer == nil else { return }
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        DebugPerfLogUploader.shared.send(
+            "=== 漫迹16 \(ver)(\(build)) 已连接日志直传 · \(UIDevice.current.model) / iOS \(UIDevice.current.systemVersion) ==="
+        )
+        let timer = Timer(timeInterval: 10.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.pushSnapshot() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pushTimer = timer
+    }
+
+    private func pushSnapshot() {
+        guard isRunning else { return }
+        let s = snapshot
+        DebugPerfLogUploader.shared.send(String(
+            format: "[%@] [快照] 页:%@ · FPS=%d · 5s最大帧=%.1fms · 掉帧=%d · CPU=%.1f%% · 内存=%.1fMB · 线程=%d · 卡顿累计=%d",
+            Self.timeFormatter.string(from: Date()), currentPageLabel,
+            s.fps, s.maxFrameMs, s.droppedFrames5s, s.cpuPercent, s.memoryMB, s.threadCount, hitchCount
+        ))
     }
 
     func stop() {
@@ -251,6 +347,8 @@ final class DebugPerfMonitor: ObservableObject {
         displayLink = nil
         sampleTimer?.invalidate()
         sampleTimer = nil
+        pushTimer?.invalidate()
+        pushTimer = nil
         watchdogRunning = false
         detachTapObserver()
     }
@@ -620,6 +718,7 @@ final class DebugPerfMonitor: ObservableObject {
             s.fps, s.maxFrameMs, s.droppedFrames5s, s.cpuPercent, s.memoryMB, s.threadCount, s.thermalText, uiDiag.modals, uiDiag.transitions
         ))
         lines.append("累计主线程卡顿(>85ms): \(hitchCount) 次 | 疑似无响应点击: \(unresponsiveTapCount) 次")
+        lines.append("轨迹渲染探针: \(traceProbe)")
         lines.append("--- 事件记录（最新在前，共 \(logs.count) 条）---")
         if logs.isEmpty {
             lines.append("(暂无卡顿或标记记录)")
@@ -638,6 +737,9 @@ final class DebugPerfMonitor: ObservableObject {
         if logs.count > 400 {
             logs.removeLast(logs.count - 400)
         }
+        DebugPerfLogUploader.shared.send(
+            "[\(Self.timeFormatter.string(from: Date()))] [\(kind)] \(detail) · 页:\(currentPageLabel)"
+        )
     }
 
     // MARK: - Low-Level Mach & UIKit Probes
@@ -717,8 +819,16 @@ final class DebugPerfMonitor: ObservableObject {
 extension View {
     func debugPerfTrackPage(_ name: String) -> some View {
         self
-            .onAppear { DebugPerfMonitor.shared.enterPage(name) }
-            .onDisappear { DebugPerfMonitor.shared.leavePage(name) }
+            .onAppear {
+                DebugPerfMonitor.shared.enterPage(name)
+                // 崩溃黑匣子原先只记 Tab 名，崩溃报告里永远只看到「统计」，
+                // 定位不到具体是哪个子页 —— 一并把子页面喂给它（Release 包也生效）。
+                CrashBlackbox.shared.setCurrentSubpage(name)
+            }
+            .onDisappear {
+                DebugPerfMonitor.shared.leavePage(name)
+                CrashBlackbox.shared.setCurrentSubpage(nil)
+            }
     }
 }
 

@@ -267,10 +267,17 @@ struct Waytrace16App: App {
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
                     ChinaGeoLoader.releaseMemoryCaches()
                     TripsMemoryCleaner.releaseMemoryCaches()
+                    // 里程碑页的 3D 奖牌场景（SCNScene + 4 张 384px PBR 纹理 + GPU 副本）与
+                    // 48MB 的徽章位图缓存原先完全不受内存告警管理，是「滑动中闪退」的主要来源。
+                    Task { @MainActor in
+                        Medal3DViewPool.shared.purge()
+                        WayMilestoneBadgeImageCache.shared.purge()
+                    }
                     Task { await StintPhotoFetcher.shared.invalidateCaches() }
                 }
                 .onAppear {
                     CrashBlackbox.shared.setAppForegroundActive(scenePhase == .active)
+                    liveActivity.setScenePhaseActive(scenePhase == .active)
                     tagger.enqueue()
                     Task {
                         await requestInitialPermissionsIfNeeded()
@@ -286,23 +293,32 @@ struct Waytrace16App: App {
             switch phase {
             case .active:
                 CrashBlackbox.shared.setAppForegroundActive(true)
+                // 必须先告知 scenePhase 已 active：此刻 applicationState 仍可能是 .inactive，
+                // 不先标记会让 push 里的前台续期/重建整段被跳过
+                liveActivity.setScenePhaseActive(true)
                 engine.refreshState()
                 liveActivity.refreshSupport()
                 liveActivity.sync()
                 Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    // 补一次延迟重试，覆盖 applicationState 滞后与后台遗留的 pending 重建
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    guard scenePhase == .active else { return }
+                    liveActivity.sync()
+                    try? await Task.sleep(nanoseconds: 900_000_000)
                     guard scenePhase == .active else { return }
                     tagger.enqueue()
                     await PhotoFootprints.importNewPhotosIfEnabled(into: store, tagger: tagger)
                 }
             case .background:
                 CrashBlackbox.shared.setAppForegroundActive(false)
+                liveActivity.setScenePhaseActive(false)
                 engine.persistNow()
                 ChinaGeoLoader.releaseMemoryCaches()
                 TripsMemoryCleaner.releaseMemoryCaches()
                 Task { await StintPhotoFetcher.shared.invalidateCaches() }
             default:
                 CrashBlackbox.shared.setAppForegroundActive(false)
+                liveActivity.setScenePhaseActive(false)
             }
         }
     }

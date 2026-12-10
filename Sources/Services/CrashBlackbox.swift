@@ -17,6 +17,38 @@ private let blackboxFramesBuffer = UnsafeMutablePointer<UnsafeMutableRawPointer?
 private var blackboxWindowCount: Int32 = 0
 private var blackboxDidInitBuffers = false
 
+// MARK: - 面包屑环形缓冲（崩溃现场还原）
+
+/// ⚠️ 为什么需要它：信号处理器里的 `backtrace()` **不可靠** —— 两次 SIGTRAP（15:57 / 17:07）
+/// 拿到的都只有 3 帧，且全是 SwiftUI 内部裸偏移（`+1099140` / `+7274892`），完全无法符号化。
+/// 栈帧信息在陷阱发生的那一刻已经不可信，光靠它定位不了任何问题。
+///
+/// 面包屑用固定大小的 C 缓冲记录「最近发生了什么关键动作」（进入页面、开始 prepare、
+/// 渲染哪枚徽章……），崩溃时整段落盘。它不依赖栈回溯，因此**必然可用**。
+/// 写入只用 `strncpy` 到预分配缓冲，不分配内存，信号处理器里读它是安全的。
+private let blackboxCrumbCapacity = 64
+private let blackboxCrumbLength = 96
+private let blackboxCrumbStorage: UnsafeMutablePointer<UnsafeMutablePointer<CChar>> = {
+    let p = UnsafeMutablePointer<UnsafeMutablePointer<CChar>>.allocate(capacity: blackboxCrumbCapacity)
+    for i in 0..<blackboxCrumbCapacity {
+        p[i] = UnsafeMutablePointer<CChar>.allocate(capacity: blackboxCrumbLength)
+        p[i].initialize(repeating: 0, count: blackboxCrumbLength)
+    }
+    return p
+}()
+/// 下一条写入位置（单调递增，取模即槽位）。用原子操作，避免额外加锁。
+private var blackboxCrumbCursor: Int32 = 0
+
+/// 记录一条面包屑。**必须是无锁、无分配**的：它会被高频调用。
+private func blackboxPushCrumb(_ text: String) {
+    let slot = Int(OSAtomicIncrement32(&blackboxCrumbCursor)) % blackboxCrumbCapacity
+    let buf = blackboxCrumbStorage[slot]
+    text.withCString { src in
+        strncpy(buf, src, blackboxCrumbLength - 1)
+        buf[blackboxCrumbLength - 1] = 0
+    }
+}
+
 private func blackboxInitStaticBuffersIfNeeded() {
     guard !blackboxDidInitBuffers else { return }
     blackboxDidInitBuffers = true
@@ -80,6 +112,29 @@ private func blackboxWriteInt(_ fd: Int32, _ value: Int64) {
     _ = Darwin.write(fd, blackboxIntBuffer.advanced(by: idx), count)
 }
 
+/// Async-signal-safe 十六进制写入（指针地址用）。
+/// ⚠️ 为什么需要它：`backtrace_symbols_fd` **不是** async-signal-safe（内部要 malloc + 读 dyld 镜像表），
+/// 在 SwiftUI 陷阱的信号上下文里调用会写到一半就死 —— 17:52 那次 SIGTRAP 就是这样，
+/// 报告停在第 20 帧、面包屑整段没落盘。所以我们自己把裸地址安全地写出去，
+/// 符号化交给 iOS 原生崩溃报告。
+private func blackboxWriteHex(_ fd: Int32, _ value: UInt64) {
+    blackboxWriteLiteral(fd, "0x")
+    var idx = 31
+    var v = value
+    if v == 0 {
+        idx -= 1
+        blackboxIntBuffer[idx] = 48 // '0'
+    } else {
+        while v > 0 && idx > 1 {
+            idx -= 1
+            let digit = Int(v & 0xF)
+            blackboxIntBuffer[idx] = CChar(digit < 10 ? 48 + digit : 87 + digit) // 0-9 / a-f
+            v >>= 4
+        }
+    }
+    _ = Darwin.write(fd, blackboxIntBuffer.advanced(by: idx), 31 - idx)
+}
+
 private func blackboxSignalName(_ sig: Int32) -> StaticString {
     switch sig {
     case SIGABRT: return "SIGABRT"
@@ -114,13 +169,48 @@ private let blackboxSignalHandler: @convention(c) (Int32) -> Void = { sig in
             blackboxWriteCString(fd, blackboxModalBuffer)
             blackboxWriteLiteral(fd, "\nwindows: ")
             blackboxWriteInt(fd, Int64(blackboxWindowCount))
-            blackboxWriteLiteral(fd, "\n--- backtrace ---\n")
 
+            // ⚠️ 写入顺序即存活顺序：面包屑必须**第一个**落盘。
+            // 17:52 那次 SIGTRAP 的报告停在第 20 帧、面包屑整段缺失 —— 根因是
+            // `backtrace_symbols_fd` 不是 async-signal-safe（内部 malloc + 读 dyld 镜像表），
+            // 在 SwiftUI 陷阱的信号上下文里写到一半就死，而面包屑排在它**之后**，于是永远写不出来。
+            // 现在：面包屑 → fsync → 裸地址（自己安全写）→ 符号化（尽力而为，放最后）。
+            blackboxWriteLiteral(fd, "\n--- breadcrumbs (oldest -> newest) ---\n")
+            let cursor = Int(OSAtomicIncrement32(&blackboxCrumbCursor))
+            let newest = (cursor - 1) % blackboxCrumbCapacity
+            // 从最旧的一条开始，按时间顺序输出
+            let oldest = (cursor - blackboxCrumbCapacity + blackboxCrumbCapacity * 2) % blackboxCrumbCapacity
+            for offset in 0..<blackboxCrumbCapacity {
+                let slot = (oldest + offset) % blackboxCrumbCapacity
+                let buf = blackboxCrumbStorage[slot]
+                if buf[0] == 0 { continue }
+                blackboxWriteLiteral(fd, slot == newest ? ">> " : "   ")
+                blackboxWriteCString(fd, buf)
+                blackboxWriteLiteral(fd, "\n")
+            }
+            blackboxWriteLiteral(fd, "=== END CRASH ===\n")
+            // 关键信息已经完整，先落盘 —— 后面任何一步死掉都不影响这份证据
+            _ = Darwin.fsync(fd)
+
+            blackboxWriteLiteral(fd, "\n--- backtrace (raw, signal-safe) ---\n")
             let frameCount = backtrace(blackboxFramesBuffer, blackboxMaxFrames)
+            for i in 0..<Int(frameCount) {
+                blackboxWriteInt(fd, Int64(i))
+                blackboxWriteLiteral(fd, "  ")
+                if let frame = blackboxFramesBuffer[i] {
+                    blackboxWriteHex(fd, UInt64(bitPattern: Int64(Int(bitPattern: frame))))
+                } else {
+                    blackboxWriteLiteral(fd, "0x0")
+                }
+                blackboxWriteLiteral(fd, "\n")
+            }
+            _ = Darwin.fsync(fd)
+
+            // 符号化放最后：它不保证信号安全，死在这里也已经无所谓了
+            blackboxWriteLiteral(fd, "\n--- backtrace (symbols, best-effort) ---\n")
             if frameCount > 0 {
                 backtrace_symbols_fd(blackboxFramesBuffer, frameCount, fd)
             }
-            blackboxWriteLiteral(fd, "=== END CRASH ===\n")
             _ = Darwin.fsync(fd)
             _ = Darwin.close(fd)
         }
@@ -194,6 +284,8 @@ final class CrashBlackbox: ObservableObject {
 
     // Lock-protected UI snapshot updated by main-thread heartbeat
     private var currentPageName: String = "今天"
+    /// 当前 Tab 名（不含子页面），`setCurrentSubpage` 用它拼完整路径。
+    private var currentTabName: String = "今天"
     private var cachedModalSummary: String = "无弹窗"
     private var cachedWindowCount: Int = 1
 
@@ -281,9 +373,33 @@ final class CrashBlackbox: ObservableObject {
     /// 更新当前所在页面 / Tab 名称（供崩溃与卡顿现场记录使用）。
     func setCurrentPage(_ page: String) {
         stateLock.lock()
+        currentTabName = page
         currentPageName = page
         blackboxCopyCString(page, into: blackboxPageBuffer)
         stateLock.unlock()
+    }
+
+    /// 记录**子页面**（如「里程碑」「常去地点」），与 Tab 名拼成完整路径。
+    /// 原先黑匣子只记 Tab 名，崩溃报告里永远只看到「统计」，无法区分是统计首页还是其下的子页 ——
+    /// 这次 15:57 的 SIGTRAP 就因为只记了「统计」而定位不到具体视图。
+    /// 传 nil 表示离开该子页面。Release 包同样生效。
+    func setCurrentSubpage(_ subpage: String?) {
+        stateLock.lock()
+        let base = currentTabName
+        let combined = subpage.map { "\(base)>\($0)" } ?? base
+        currentPageName = combined
+        blackboxCopyCString(combined, into: blackboxPageBuffer)
+        stateLock.unlock()
+        blackboxPushCrumb("subpage: \(combined)")
+    }
+
+    /// 记录一条面包屑（崩溃现场还原用）。
+    ///
+    /// ⚠️ 栈回溯在信号处理器里不可靠 —— 15:57 与 17:07 两次 SIGTRAP 都只拿到 3 帧
+    /// SwiftUI 内部裸偏移，无法符号化。面包屑不依赖栈回溯，是崩溃时唯一必然可用的线索。
+    /// 实现为无锁、无内存分配的固定环形缓冲，可以高频调用。
+    func crumb(_ text: String) {
+        blackboxPushCrumb(text)
     }
 
     // MARK: - Main-Thread Hang Watchdog (> 2.5s)
@@ -556,7 +672,9 @@ final class CrashBlackbox: ObservableObject {
 
         if let crashText {
             lines.append("[最近一次崩溃现场]")
-            lines.append(String(crashText.prefix(4000)))
+            // ⚠️ 别用小上限截断：面包屑整段 + 裸地址回溯很容易超过几 KB，
+            // 截断掉尾部就等于把唯一可用的证据丢了（17:52 那次就是这样只看到 20 帧）。
+            lines.append(String(crashText.prefix(20000)))
         } else {
             lines.append("[崩溃记录] 无")
         }

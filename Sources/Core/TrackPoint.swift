@@ -60,6 +60,14 @@ struct TrackPoint: Codable, Hashable, Sendable {
 enum TrackCodec {
     private static let version: UInt8 = 1
 
+    /// `TrackChunk.points` 是计算属性，列表 / 地图 / `maxSpeed` 会对同一段 BLOB 反复取值，
+    /// 每次都做一遍 LZFSE 解压 + 逐点构造。这里按 BLOB 原文做一层有上限的解码缓存：
+    /// 键就是字节本身，因此不存在"缓存与数据不一致"的陈旧风险；容量固定，内存占用有界。
+    private static let decodeCacheLock = NSLock()
+    private static var decodeCache: [Data: [TrackPoint]] = [:]
+    private static var decodeCacheOrder: [Data] = []
+    private static let decodeCacheLimit = 24
+
     static func encode(_ points: [TrackPoint]) -> Data {
         var data = Data([version])
         guard let base = points.first?.timestamp.timeIntervalSince1970 else { return data }
@@ -76,6 +84,33 @@ enum TrackCodec {
     }
 
     static func decode(_ blob: Data) -> [TrackPoint] {
+        // 空 BLOB（仅停留模式的无轨迹交通段）无需缓存。
+        guard !blob.isEmpty else { return decodeUncached(blob) }
+
+        decodeCacheLock.lock()
+        if let hit = decodeCache[blob] {
+            decodeCacheLock.unlock()
+            return hit
+        }
+        decodeCacheLock.unlock()
+
+        let points = decodeUncached(blob)
+        guard !points.isEmpty else { return points }
+
+        decodeCacheLock.lock()
+        if decodeCache[blob] == nil {
+            decodeCache[blob] = points
+            decodeCacheOrder.append(blob)
+            if decodeCacheOrder.count > decodeCacheLimit {
+                let evicted = decodeCacheOrder.removeFirst()
+                decodeCache[evicted] = nil
+            }
+        }
+        decodeCacheLock.unlock()
+        return points
+    }
+
+    private static func decodeUncached(_ blob: Data) -> [TrackPoint] {
         let data = (try? (blob as NSData).decompressed(using: .lzfse) as Data) ?? blob
         guard data.first == version, data.count >= 9 else { return [] }
         var reader = DataReader(data: data, offset: 1)

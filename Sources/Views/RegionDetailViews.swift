@@ -3,6 +3,49 @@ import MapKit
 import CoreLocation
 import Photos
 
+// MARK: - 性能打点（仅 DEBUG 写入诊断日志，正式版编译为空）
+
+/// 限制全局同时进行的缩略图请求数。
+/// 时间线一屏十几个卡片各发一批 `PHImageManager` 请求时，PhotoKit 会被打爆，
+/// 实测「取图 8257ms(2张)」—— 2 张图等 8 秒就是在排队。排队反而更快出图。
+actor PhotoThumbGate {
+    static let shared = PhotoThumbGate()
+    private let limit = 6
+    private var running = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if running < limit {
+            running += 1
+            return
+        }
+        await withCheckedContinuation { cont in
+            waiters.append(cont)
+        }
+    }
+
+    func release() {
+        // 有等待者就直接把名额让给它（running 不变），否则归还名额
+        if let next = waiters.first {
+            waiters.removeFirst()
+            next.resume()
+        } else if running > 0 {
+            running -= 1
+        }
+    }
+}
+
+/// 业务代码（照片/地图加载等）打点耗时用。
+/// DEBUG 下写入「性能与卡顿诊断日志」，可在设置里一键复制出来排查变慢；
+/// 正式版整段被 `#if DEBUG` 剔除，零开销。
+func wtPerfLog(_ kind: String, _ detail: String) {
+    #if DEBUG
+    Task { @MainActor in
+        DebugPerfMonitor.shared.logTiming(kind, detail)
+    }
+    #endif
+}
+
 // MARK: - City Stint Model (Consecutive Visits to One City)
 
 struct CityStint: Identifiable, Hashable, Sendable {
@@ -1919,6 +1962,119 @@ actor StintPhotoFetcher {
     private var firstThumbCache: [String: UIImage?] = [:]
     private var placeThumbCache: [String: PhotoPreviewItem?] = [:]
     private var heroImageCache: [String: UIImage] = [:]
+    /// 「常去的地方」各卡片已占用的照片（placeID -> assetID），保证不同地点不会拿到同一张
+    private var frequentClaimedAssets: [String: String] = [:]
+    /// 上次为每个「常去的地方」选中的照片（持久化到 UserDefaults）。
+    /// 下次打开直接按 ID 取图，跳过整轮 PHAsset 扫描 —— 这是「打开就已经有照片」的关键。
+    private static let frequentAssetStoreKey = "wt16.frequentPlace.assetIDs"
+    private var frequentAssetIDs: [String: String] = {
+        UserDefaults.standard.dictionary(forKey: frequentAssetStoreKey) as? [String: String] ?? [:]
+    }()
+    private var frequentPlaceCache: [String: PhotoPreviewItem?] = [:]
+
+    // MARK: - 按天索引的相册资源（PhotoKit 查询次数从 N 降到 1）
+
+    /// 某一天（本地时区 00:00–24:00）的全部图片资源，按创建时间升序。
+    private var dayAssetCache: [Int: [PHAsset]] = [:]
+    private var dayAssetOrder: [Int] = []
+    /// 同一天的并发查询合并成一次（in-flight coalescing）
+    private var dayAssetInflight: [Int: Task<[PHAsset], Never>] = [:]
+    private let dayAssetCacheLimit = 90
+
+    /// 取某一天的全部图片资源。
+    ///
+    /// ⚠️ 这是「时间线照片慢」的关键修复。实测日志里一串
+    /// `相册查询 1013ms(0张)` / `相册查询 1107ms(0张)` —— **查 0 张也要 1 秒**，
+    /// 因为 PhotoKit 的大相册 `fetchAssets` 本身很慢，而且底层是串行排队的：
+    /// 时间线上每个停留点、每段行程各发一次查询，十几个查询一起发就是互相排队，
+    /// 每个都等满 1 秒，一屏卡片要等十几秒。
+    /// 改成「按天查一次 + 缓存 + 同刻只发一次」，查询次数从 N 降到 1。
+    func dayAssets(for day: Date) async -> [PHAsset] {
+        let cal = Calendar.current
+        let dayStart = cal.startOfDay(for: day)
+        let key = Int(dayStart.timeIntervalSince1970)
+        if let cached = dayAssetCache[key] { return cached }
+        if let inflight = dayAssetInflight[key] { return await inflight.value }
+
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return [] }
+
+        let task = Task.detached(priority: .userInitiated) { () -> [PHAsset] in
+            let dayEnd = dayStart.addingTimeInterval(86_400)
+            let options = PHFetchOptions()
+            options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@", dayStart as NSDate, dayEnd as NSDate)
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+            options.fetchLimit = 800
+            let result = PHAsset.fetchAssets(with: .image, options: options)
+            var arr: [PHAsset] = []
+            arr.reserveCapacity(result.count)
+            for i in 0..<result.count { arr.append(result.object(at: i)) }
+            return arr
+        }
+        dayAssetInflight[key] = task
+        let assets = await task.value
+        dayAssetInflight.removeValue(forKey: key)
+
+        if dayAssetCache[key] == nil { dayAssetOrder.append(key) }
+        dayAssetCache[key] = assets
+        while dayAssetOrder.count > dayAssetCacheLimit {
+            let oldest = dayAssetOrder.removeFirst()
+            dayAssetCache.removeValue(forKey: oldest)
+        }
+        return assets
+    }
+
+    /// 取 [start, end] 区间内的图片资源（跨天自动拼多天），最多 `limit` 条，按创建时间升序。
+    /// 全部走 `dayAssets` 的按天缓存，不再直接发 `PHAsset.fetchAssets`。
+    /// 最多扫 60 天：长旅程的计数也是对的；超过 60 天的超长行程按 60 天截断（极少见）。
+    ///
+    /// ⚠️ 原来是一天一天**串行** await：一趟 7 天的旅程就是 7 次首尾相接的 PhotoKit 查询，
+    /// 大相册里每次 100~1000ms，一张卡片的照片要等好几秒。多张卡片同时出现时更糟。
+    /// 现在按 4 天一批并发查询（同一天仍然由 `dayAssetInflight` 合并成一次），再按日期顺序拼接。
+    func assets(from start: Date, to end: Date, limit: Int) async -> [PHAsset] {
+        guard end >= start else { return [] }
+        let cal = Calendar.current
+        var days: [Date] = []
+        var cursor = cal.startOfDay(for: start)
+        while cursor <= end, days.count < 60 {
+            days.append(cursor)
+            guard let next = cal.date(byAdding: .day, value: 1, to: cursor) else { break }
+            cursor = next
+        }
+        guard !days.isEmpty else { return [] }
+
+        var perDay: [Int: [PHAsset]] = [:]
+        var base = 0
+        let batchSize = 4
+        while base < days.count {
+            if Task.isCancelled { break }
+            let upper = min(base + batchSize, days.count)
+            let slice = Array(days[base..<upper])
+            let offset = base
+            let fetched = await withTaskGroup(of: (Int, [PHAsset]).self) { group -> [Int: [PHAsset]] in
+                for (idx, day) in slice.enumerated() {
+                    group.addTask { (offset + idx, await self.dayAssets(for: day)) }
+                }
+                var out: [Int: [PHAsset]] = [:]
+                for await (idx, assets) in group { out[idx] = assets }
+                return out
+            }
+            for (idx, assets) in fetched { perDay[idx] = assets }
+            base = upper
+        }
+
+        var out: [PHAsset] = []
+        out.reserveCapacity(min(limit, 256))
+        for idx in 0..<days.count {
+            guard let assets = perDay[idx] else { continue }
+            for asset in assets {
+                guard let created = asset.creationDate, created >= start, created <= end else { continue }
+                out.append(asset)
+                if out.count >= limit { return out }
+            }
+        }
+        return out
+    }
 
     func invalidateCaches() {
         stintCache.removeAll()
@@ -1928,6 +2084,10 @@ actor StintPhotoFetcher {
         firstThumbCache.removeAll()
         placeThumbCache.removeAll()
         heroImageCache.removeAll()
+        frequentClaimedAssets.removeAll()
+        frequentPlaceCache.removeAll()
+        dayAssetCache.removeAll()
+        dayAssetOrder.removeAll()
     }
 
     /// Fetches a crisp high-resolution image (downloading from iCloud if needed) for full-bleed hero banners.
@@ -2055,6 +2215,248 @@ actor StintPhotoFetcher {
         await dayPhotoItem(around: date)?.thumbnail
     }
 
+    /// 「常去的地方」的一次到访：起止时间 + 这次的停留坐标。
+    /// 同一个地点名下的多次到访坐标会有几十到几百米偏差，
+    /// 只拿「最近一次」的坐标去比距离，会把其它几次到访时拍的照片全部判成「不在附近」。
+    struct FrequentVisit: Sendable {
+        let arrival: Date
+        let departure: Date?
+        let latitude: Double
+        let longitude: Double
+    }
+
+    /// 为「常去的地方」卡片挑一张真正属于该地点的照片。
+    /// 规则（按优先级）：
+    /// 1) 在该地点的各个到访日里，找 GPS 坐标离**任意一次到访坐标** 150m 内的照片，取最近的一张；
+    /// 2) 逐级放宽到 500m、2km；
+    /// 3) 都没有才用「没有 GPS、且拍摄时间落在某次到访的停留时段内」的照片；
+    /// 4) 带 GPS 但在 2km 之外的照片一律不采用 —— 旧实现兜底半径是 50km，
+    ///    会把别的点位的照片张冠李戴（渡头埠87号那类问题）。
+    /// 同时跳过已被其它地点占用的照片，避免多个地点显示同一张图。
+    ///
+    /// ⚠️ 三个曾经导致「某个地点永远不显示照片」的坑，改动时不要回退：
+    /// - 持久化的 assetID 复用失败时**必须清掉记录**再回落到完整扫描，否则每次启动都走同一条失败路径；
+    /// - 距离要跟所有到访坐标比最小值，不是只比最近一次；
+    /// - 候选要按优先级排队逐张尝试取图，选中一张取不到图时换下一张，而不是整张卡片空白。
+    func frequentPlacePhotoItem(
+        placeID: String,
+        visits: [FrequentVisit],
+        caption: String? = nil
+    ) async -> PhotoPreviewItem? {
+        if let cached = frequentPlaceCache[placeID] {
+            return cached.map { PhotoPreviewItem(id: $0.id, assetID: $0.assetID, thumbnail: $0.thumbnail, caption: caption ?? $0.caption) }
+        }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return nil }
+        guard !visits.isEmpty else { return nil }
+        let t0 = CFAbsoluteTimeGetCurrent()
+
+        let tiers: [CLLocationDistance] = [150, 500, 2_000]
+        let widest = tiers[tiers.count - 1]
+        let requireLocation = Self.locatedOnly
+        let takenByOthers = Set(frequentClaimedAssets.filter { $0.key != placeID }.values)
+
+        // 上次选中的照片优先复用：跳过整轮 PHAsset 扫描，冷启动直接秒出。
+        // 复用前必须重新校验它仍然属于这个地点 —— 旧版本（50km 兜底时代）存下来的
+        // assetID 可能是张冠李戴的别的点位的照片，那种照片能正常取图，不校验就会一直错下去。
+        // 复用失败（照片被删 / 已被别的地点占用 / 不再属于这里 / 取不到图）时必须忘掉这条记录
+        // 并回落到完整扫描，否则这个地点会永远停在「没有照片」的状态。
+        if let savedID = frequentAssetIDs[placeID], !takenByOthers.contains(savedID) {
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [savedID], options: nil)
+            if let asset = fetched.firstObject,
+               Self.belongsToPlace(asset: asset, visits: visits, widest: widest, requireLocation: requireLocation),
+               let img = await loadAnyThumb(asset) {
+                return makeFrequentItem(placeID: placeID, asset: asset, image: img, caption: caption)
+            }
+            forgetFrequentAsset(placeID)
+        }
+
+        let cal = Calendar.current
+        // 每次到访覆盖「到达日 → 离开日」（最多 4 天），跨夜停留时离开日拍的照片也要扫到。
+        var dayStarts: [Date] = []
+        var seenDays = Set<Int>()
+        for v in visits {
+            let first = cal.startOfDay(for: v.arrival)
+            let last = cal.startOfDay(for: max(v.departure ?? v.arrival, v.arrival))
+            var cursor = first
+            var guardCount = 0
+            while cursor <= last, guardCount < 4 {
+                if seenDays.insert(Int(cursor.timeIntervalSince1970)).inserted { dayStarts.append(cursor) }
+                guard let next = cal.date(byAdding: .day, value: 1, to: cursor) else { break }
+                cursor = next
+                guardCount += 1
+            }
+        }
+        guard !dayStarts.isEmpty else { return nil }
+        let scanDays = Array(dayStarts.sorted(by: >).prefix(24))
+
+        var tierCandidates: [[(asset: PHAsset, dist: CLLocationDistance)]] = Array(repeating: [], count: tiers.count)
+        var untaggedCandidates: [(asset: PHAsset, dt: TimeInterval)] = []
+
+        // 按「最近到访日 → 更早」逐天查询：每天一次查询，保证那一天的候选一条不漏。
+        // ⚠️ 不能图省事改成「整段日期范围 + fetchLimit N」—— 到访跨度长、相册照片多时，
+        // 倒序取前 N 条根本覆盖不到较早的那天，结果就是「这个地点彻底不显示照片」（渡头埠87号）。
+        // 提速靠的是提前终止：150m 内攒够候选就不再往下扫更早的日子，绝大多数情况只查 1 天。
+        // 走 `dayAssets` 按天缓存：同一天的多个常去地点共用一次相册查询。
+        dayScan: for dayStart in scanDays {
+            let assets = await dayAssets(for: dayStart)
+            guard !assets.isEmpty else { continue }
+
+            for asset in assets {
+                guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
+                if takenByOthers.contains(asset.localIdentifier) { continue }
+
+                if Self.hasValidLocation(asset.location), let loc = asset.location {
+                    // 跟所有到访坐标比，取最近的一次 —— 同名地点多次到访的坐标并不完全相同
+                    let minDist = Self.minDistance(from: loc, to: visits)
+                    // 2km 之外一律不采用：宁可空着，也不要拿别的点位的照片充数
+                    guard minDist <= widest else { continue }
+                    for t in tiers.indices where minDist <= tiers[t] {
+                        tierCandidates[t].append((asset, minDist))
+                        break
+                    }
+                } else if !requireLocation, let created = asset.creationDate {
+                    // 无 GPS 照片：拍摄时间必须落在某次到访的停留时段内（前后各放宽 30 分钟）。
+                    // 旧实现只比「到达时刻 ±30 分钟」，到了之后过几小时拍的照片全部被拒。
+                    if let dt = Self.stayWindowDelta(for: created, in: visits) {
+                        untaggedCandidates.append((asset, dt))
+                    }
+                }
+            }
+            // 150m 内已经攒够候选，更早的日子不可能更好了
+            if tierCandidates[0].count >= 3 { break dayScan }
+        }
+
+        // 按优先级排队：150m → 500m → 2km → 无 GPS，逐张尝试取图。
+        // 选中一张取不到图（照片只在 iCloud 且下载失败等）时换下一张，而不是整张卡片空白。
+        var ordered: [PHAsset] = []
+        for t in tiers.indices {
+            ordered.append(contentsOf: tierCandidates[t].sorted { $0.dist < $1.dist }.prefix(4).map { $0.asset })
+        }
+        ordered.append(contentsOf: untaggedCandidates.sorted { $0.dt < $1.dt }.prefix(3).map { $0.asset })
+
+        let scanMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        for asset in ordered {
+            guard let img = await loadAnyThumb(asset) else { continue }
+            let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+            if totalMs > 500 {
+                wtPerfLog(
+                    "常去地点照片慢",
+                    String(format: "%@ 共%.0fms · 扫描%.0fms(扫%d天) · 取图%.0fms · 候选%d",
+                           caption ?? placeID, totalMs, scanMs, scanDays.count,
+                           totalMs - scanMs, ordered.count)
+                )
+            }
+            return makeFrequentItem(placeID: placeID, asset: asset, image: img, caption: caption)
+        }
+
+        let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        if totalMs > 500 {
+            wtPerfLog(
+                "常去地点照片慢",
+                String(format: "%@ 共%.0fms · 扫描%.0fms(扫%d天) · 候选%d 全部取图失败",
+                       caption ?? placeID, totalMs, scanMs, scanDays.count, ordered.count)
+            )
+        }
+        if frequentPlaceCache.count > 160 { frequentPlaceCache.removeAll() }
+        frequentPlaceCache[placeID] = nil
+        return nil
+    }
+
+    /// 先拿本地缩略图（秒出），本地没有再允许联网拿一张小的顶上。
+    /// iCloud 照片本地只有极小缩略图，请求大尺寸且禁网会直接返回 nil。
+    private func loadAnyThumb(_ asset: PHAsset) async -> UIImage? {
+        let size = CGSize(width: 200, height: 200)
+        if let img = await requestThumb(asset: asset, size: size) { return img }
+        return await requestThumbAllowNetwork(asset: asset, size: size)
+    }
+
+    private func makeFrequentItem(placeID: String, asset: PHAsset, image: UIImage, caption: String?) -> PhotoPreviewItem {
+        let item = PhotoPreviewItem(
+            id: asset.localIdentifier,
+            assetID: asset.localIdentifier,
+            thumbnail: image,
+            caption: caption ?? Formatters.dayTitle(asset.creationDate ?? Date())
+        )
+        frequentClaimedAssets[placeID] = asset.localIdentifier
+        // 记住这次的选择，下次打开直接按 ID 取图，不再重扫相册
+        if frequentAssetIDs[placeID] != asset.localIdentifier {
+            frequentAssetIDs[placeID] = asset.localIdentifier
+            UserDefaults.standard.set(frequentAssetIDs, forKey: Self.frequentAssetStoreKey)
+        }
+        if frequentPlaceCache.count > 160 { frequentPlaceCache.removeAll() }
+        frequentPlaceCache[placeID] = item
+        return item
+    }
+
+    /// 忘掉某个地点记住的照片 ID —— 复用失败后必须调用，否则会一直卡在同一条失败路径上。
+    private func forgetFrequentAsset(_ placeID: String) {
+        guard frequentAssetIDs.removeValue(forKey: placeID) != nil else { return }
+        UserDefaults.standard.set(frequentAssetIDs, forKey: Self.frequentAssetStoreKey)
+    }
+
+    /// 照片坐标到「任意一次到访坐标」的最近距离。
+    /// 同名地点多次到访的坐标会有几十到几百米偏差，只比最近一次会把其它几次拍的照片全判成不在附近。
+    private static func minDistance(from location: CLLocation, to visits: [FrequentVisit]) -> CLLocationDistance {
+        var minDist = CLLocationDistance.greatestFiniteMagnitude
+        for v in visits {
+            let d = location.distance(from: CLLocation(latitude: v.latitude, longitude: v.longitude))
+            if d < minDist { minDist = d }
+        }
+        return minDist
+    }
+
+    /// 无 GPS 照片的拍摄时间是否落在某次到访的停留时段内（前后各放宽 30 分钟）。
+    /// 返回到时段边界的距离，用于在多个候选之间挑最贴近的一张；不在任何时段内返回 nil。
+    /// 停留没有离开时间时按 4 小时估算 —— 只比「到达时刻 ±30 分钟」会把到了之后拍的照片全拒掉。
+    private static func stayWindowDelta(for created: Date, in visits: [FrequentVisit]) -> TimeInterval? {
+        var bestDt: TimeInterval?
+        for v in visits {
+            let start = v.arrival.addingTimeInterval(-1_800)
+            let end = (v.departure ?? v.arrival.addingTimeInterval(4 * 3_600)).addingTimeInterval(1_800)
+            guard created >= start, created <= end else { continue }
+            let d = min(abs(created.timeIntervalSince(start)), abs(created.timeIntervalSince(end)))
+            if let cur = bestDt {
+                if d < cur { bestDt = d }
+            } else {
+                bestDt = d
+            }
+        }
+        return bestDt
+    }
+
+    /// 复用的老照片是否仍然属于这个地点（与扫描阶段同一套规则，避免旧版本存下的张冠李戴一直错下去）。
+    private static func belongsToPlace(
+        asset: PHAsset,
+        visits: [FrequentVisit],
+        widest: CLLocationDistance,
+        requireLocation: Bool
+    ) -> Bool {
+        guard !asset.mediaSubtypes.contains(.photoScreenshot) else { return false }
+        if hasValidLocation(asset.location), let loc = asset.location {
+            return minDistance(from: loc, to: visits) <= widest
+        }
+        guard !requireLocation, let created = asset.creationDate else { return false }
+        return stayWindowDelta(for: created, in: visits) != nil
+    }
+
+    /// 把已选中的照片换成更清晰的版本。iCloud 照片本地只有极小缩略图，
+    /// 必须允许联网才能拿到清晰图；失败时返回 nil，调用方保留原来的缩略图。
+    /// 传入 `frequentPlaceID` 时会把清晰版写回缓存，卡片重建/滚动回来时不用重新下载。
+    func clearerPhotoItem(_ item: PhotoPreviewItem, size: CGSize, frequentPlaceID: String? = nil) async -> PhotoPreviewItem? {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return nil }
+        guard let assetID = item.assetID else { return nil }
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil)
+        guard let asset = fetched.firstObject else { return nil }
+        guard let img = await requestHighRes(asset: asset, size: size) else { return nil }
+        let clear = PhotoPreviewItem(id: item.id, assetID: assetID, thumbnail: img, caption: item.caption)
+        if let frequentPlaceID, frequentPlaceCache[frequentPlaceID] != nil {
+            frequentPlaceCache[frequentPlaceID] = clear
+        }
+        return clear
+    }
+
     /// 按日期 + 地理坐标为「第一次」条目匹配专属缩略图，避免同一天途经多个城市时重复显示同一张照片。
     func firstThumbnail(around date: Date, latitude: Double?, longitude: Double?, maxDistanceMeters: CLLocationDistance = 50_000) async -> UIImage? {
         guard let lat = latitude, let lon = longitude else {
@@ -2128,23 +2530,20 @@ actor StintPhotoFetcher {
         guard status == .authorized || status == .limited else {
             return (nil, 0)
         }
+        let t0 = CFAbsoluteTimeGetCurrent()
 
         let windowStart = stint.start.addingTimeInterval(-900)
         let rawEnd = max(stint.end, stint.start).addingTimeInterval(900)
         let windowEnd = min(rawEnd, stint.start.addingTimeInterval(7 * 86_400))
 
-        let options = PHFetchOptions()
-        options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate <= %@", windowStart as NSDate, windowEnd as NSDate)
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
-        options.fetchLimit = 200
-
-        let assets = PHAsset.fetchAssets(with: .image, options: options)
+        // 走按天索引：同城多次到访、多个城区卡片共用同一天的相册查询结果
+        let assets = await self.assets(from: windowStart, to: windowEnd, limit: 200)
+        let tFetch = CFAbsoluteTimeGetCurrent()
         let requireLocation = Self.locatedOnly
         let stintCenter = CLLocation(latitude: stint.latitude, longitude: stint.longitude)
         let peers = peerStints.count > 1 ? peerStints : []
         var candidates: [PHAsset] = []
-        for i in 0..<assets.count {
-            let asset = assets.object(at: i)
+        for asset in assets {
             guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
             let fitsLocation: Bool
             // [第一轮修复] 严格校验有效非零坐标，防止带 (0, 0) 坐标的网络图片混入城市到访记录
@@ -2162,6 +2561,14 @@ actor StintPhotoFetcher {
         }
         let count = candidates.count
         guard count > 0 else {
+            let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+            if totalMs > 400 {
+                wtPerfLog(
+                    "城区照片慢",
+                    String(format: "%@ 共%.0fms · 无候选 · 相册查询%.0fms(%d张)",
+                           stint.city, totalMs, (tFetch - t0) * 1000, assets.count)
+                )
+            }
             if stintCache.count > 160 { stintCache.removeAll() }
             stintCache[stint.id] = (nil, 0)
             return (nil, 0)
@@ -2196,6 +2603,15 @@ actor StintPhotoFetcher {
         if item != nil {
             if stintCache.count > 160 { stintCache.removeAll() }
             stintCache[stint.id] = res
+        }
+        let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        if totalMs > 400 {
+            let fetchMs = (tFetch - t0) * 1000
+            wtPerfLog(
+                "城区照片慢",
+                String(format: "%@ 共%.0fms · 相册查询%.0fms(%d张) · 取图%.0fms · 候选%d",
+                       stint.city, totalMs, fetchMs, assets.count, totalMs - fetchMs, count)
+            )
         }
         return res
     }
@@ -2243,38 +2659,52 @@ actor StintPhotoFetcher {
         return (r.item?.thumbnail, r.count)
     }
 
-    func stayPhotoItems(for stay: Stay, among dayStays: [Stay] = []) async -> [PhotoPreviewItem] {
+    func stayPhotoItems(
+        for stay: Stay,
+        among dayStays: [Stay] = [],
+        onPartial: (@Sendable ([PhotoPreviewItem]) -> Void)? = nil
+    ) async -> [PhotoPreviewItem] {
         let cacheKey = "\(stay.id.uuidString)|\(Int(stay.arrival.timeIntervalSince1970))|\(Int((stay.departure ?? stay.arrival).timeIntervalSince1970))|\(dayStays.count)"
         if let cached = stayCache[cacheKey] { return cached }
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized || status == .limited else { return [] }
+        let t0 = CFAbsoluteTimeGetCurrent()
 
         let pad: TimeInterval = 120
         let start = stay.arrival.addingTimeInterval(-pad)
         let rawEnd = Self.effectiveEnd(of: stay)
         let end = rawEnd.addingTimeInterval(pad)
-        let options = PHFetchOptions()
-        options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate <= %@", start as NSDate, end as NSDate)
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
-        options.fetchLimit = 80
-
-        let assets = PHAsset.fetchAssets(with: .image, options: options)
+        // 走按天索引：同一天无论有多少个停留点/行程段，相册只查一次
+        let assets = await self.assets(from: start, to: end, limit: 80)
+        let tFetch = CFAbsoluteTimeGetCurrent()
         let requireLocation = Self.locatedOnly
         let place = stay.location
         let peers = dayStays.count > 1 ? dayStays : []
-        var items: [PhotoPreviewItem] = []
         let cap = "\(stay.displayName) · \(Formatters.dayTitle(stay.arrival))"
-        for i in 0..<assets.count {
-            let asset = assets.object(at: i)
+        // 先把过滤做完挑出候选，再并发取缩略图。
+        // 旧实现是在循环里一张一张 `await requestThumb`，36 张就是 36 次串行 IPC，时间线要等很久才出图。
+        var candidates: [PHAsset] = []
+        for asset in assets {
             guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
             guard Self.belongs(photoAt: asset.location, to: place, locatedOnly: requireLocation) else { continue }
             if !peers.isEmpty, let bestID = Self.bestMatchingStayID(for: asset, among: peers, locatedOnly: requireLocation), bestID != stay.id {
                 continue
             }
-            if let img = await requestThumb(asset: asset, size: CGSize(width: 200, height: 200)) {
-                items.append(PhotoPreviewItem(id: asset.localIdentifier, assetID: asset.localIdentifier, thumbnail: img, caption: cap))
-                if items.count >= 36 { break }
-            }
+            candidates.append(asset)
+            if candidates.count >= 36 { break }
+        }
+        let tFilter = CFAbsoluteTimeGetCurrent()
+        let items = await loadThumbItems(candidates, size: CGSize(width: 200, height: 200), caption: cap, onPartial: onPartial)
+        let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        if totalMs > 500 {
+            wtPerfLog(
+                "时间线照片慢",
+                String(format: "%@ 共%.0fms · 相册查询%.0fms(%d张) · 过滤%.0fms(候选%d) · 取图%.0fms(%d张) · 同日停留%d个",
+                       stay.displayName, totalMs,
+                       (tFetch - t0) * 1000, assets.count,
+                       (tFilter - tFetch) * 1000, candidates.count,
+                       (CFAbsoluteTimeGetCurrent() - tFilter) * 1000, items.count,
+                       dayStays.count)            )
         }
         if stayCache.count > 160 { stayCache.removeAll() }
         stayCache[cacheKey] = items
@@ -2351,26 +2781,24 @@ actor StintPhotoFetcher {
         title: String,
         excluding dayStays: [Stay],
         moveID: String? = nil,
-        among peerMoves: [MoveSpan] = []
+        among peerMoves: [MoveSpan] = [],
+        onPartial: (@Sendable ([PhotoPreviewItem]) -> Void)? = nil
     ) async -> [PhotoPreviewItem] {
         let key = "\(moveID ?? "")-\(Int(start.timeIntervalSince1970))-\(Int(end.timeIntervalSince1970))-\(dayStays.count)-\(peerMoves.count)"
         if let cached = moveCache[key] { return cached }
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized || status == .limited else { return [] }
         guard end > start else { return [] }
-
-        let options = PHFetchOptions()
-        options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate <= %@", start as NSDate, end as NSDate)
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
-        options.fetchLimit = 40
-
-        let assets = PHAsset.fetchAssets(with: .image, options: options)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        // 走按天索引：同一天的行程段和停留点共用一次相册查询
+        let assets = await self.assets(from: start, to: end, limit: 40)
+        let tFetch = CFAbsoluteTimeGetCurrent()
         let requireLocation = Self.locatedOnly
         let peers = peerMoves.count > 1 ? peerMoves : []
-        var items: [PhotoPreviewItem] = []
         let cap = "\(title) · 沿途照片"
-        for i in 0..<assets.count {
-            let asset = assets.object(at: i)
+        // 同样改成「先过滤出候选，再并发取图」，避免 24 张缩略图串行等待
+        var candidates: [PHAsset] = []
+        for asset in assets {
             guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
             // [第一轮修复] 开启「只显示带定位照片」时同步过滤 (0, 0) 等无效坐标图片
             if requireLocation && !Self.hasValidLocation(asset.location) { continue }
@@ -2387,14 +2815,62 @@ actor StintPhotoFetcher {
                     continue
                 }
             }
-            if let img = await requestThumb(asset: asset, size: CGSize(width: 200, height: 200)) {
-                items.append(PhotoPreviewItem(id: asset.localIdentifier, assetID: asset.localIdentifier, thumbnail: img, caption: cap))
-                if items.count >= 24 { break }
-            }
+            candidates.append(asset)
+            if candidates.count >= 24 { break }
+        }
+        let tFilter = CFAbsoluteTimeGetCurrent()
+        let items = await loadThumbItems(candidates, size: CGSize(width: 200, height: 200), caption: cap, onPartial: onPartial)
+        let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        if totalMs > 500 {
+            wtPerfLog(
+                "时间线照片慢",
+                String(format: "%@ 共%.0fms · 相册查询%.0fms(%d张) · 过滤%.0fms(候选%d) · 取图%.0fms(%d张) · 同日停留%d个/行程%d段",
+                       title, totalMs,
+                       (tFetch - t0) * 1000, assets.count,
+                       (tFilter - tFetch) * 1000, candidates.count,
+                       (CFAbsoluteTimeGetCurrent() - tFilter) * 1000, items.count,
+                       dayStays.count, peerMoves.count)
+            )
         }
         if moveCache.count > 160 { moveCache.removeAll() }
         moveCache[key] = items
         return items
+    }
+
+    /// 并发拉取一批缩略图并按原顺序返回。
+    /// 分批（每批 6 张）是为了不让 PhotoKit 同时处理太多请求，反而排队变慢。
+    /// `onPartial` 每批完成后回调一次，调用方可以边加载边显示，不用等全部完成。
+    private func loadThumbItems(
+        _ assets: [PHAsset],
+        size: CGSize,
+        caption: String,
+        onPartial: (@Sendable ([PhotoPreviewItem]) -> Void)? = nil
+    ) async -> [PhotoPreviewItem] {
+        guard !assets.isEmpty else { return [] }
+        var results = [PhotoPreviewItem?](repeating: nil, count: assets.count)
+        let batch = 6
+        var start = 0
+        while start < assets.count {
+            let end = min(start + batch, assets.count)
+            await withTaskGroup(of: (Int, PhotoPreviewItem?).self) { group in
+                for idx in start..<end {
+                    let asset = assets[idx]
+                    group.addTask {
+                        guard let img = await self.requestThumb(asset: asset, size: size) else { return (idx, nil) }
+                        return (idx, PhotoPreviewItem(id: asset.localIdentifier, assetID: asset.localIdentifier, thumbnail: img, caption: caption))
+                    }
+                }
+                for await (idx, item) in group {
+                    results[idx] = item
+                }
+            }
+            start = end
+            if let onPartial {
+                let snapshot = results.compactMap { $0 }
+                if !snapshot.isEmpty { onPartial(snapshot) }
+            }
+        }
+        return results.compactMap { $0 }
     }
 
     func stayPhotos(for stay: Stay) async -> [UIImage] {
@@ -2414,33 +2890,40 @@ actor StintPhotoFetcher {
     }
 
     private func requestThumb(asset: PHAsset, size: CGSize) async -> UIImage? {
-        await withCheckedContinuation { cont in
-            let req = PHImageRequestOptions()
-            req.deliveryMode = .fastFormat
-            req.resizeMode = .fast
-            req.isNetworkAccessAllowed = false
-            let flag = OnceResumeFlag()
-            PHImageManager.default().requestImage(for: asset, targetSize: size, contentMode: .aspectFill, options: req) { img, _ in
-                if flag.claim() {
-                    cont.resume(returning: img)
-                }
-            }
-        }
+        await requestImageGated(asset: asset, size: size, allowNetwork: false, timeout: 2.5)
     }
 
     private func requestThumbAllowNetwork(asset: PHAsset, size: CGSize) async -> UIImage? {
-        await withCheckedContinuation { cont in
-            let req = PHImageRequestOptions()
-            req.deliveryMode = .fastFormat
-            req.resizeMode = .fast
-            req.isNetworkAccessAllowed = true
+        await requestImageGated(asset: asset, size: size, allowNetwork: true, timeout: 4.0)
+    }
+
+    /// 缩略图请求统一入口：全局限流 + 超时兜底。
+    ///
+    /// ⚠️ 实测日志里出现过「取图 8257ms(2张)」—— **2 张图等了 8 秒**，就是在排队：
+    /// 时间线一屏十几个卡片各发一批请求，PHImageManager 被打爆，谁都出不来。
+    /// 这里加两道保险：
+    /// 1) `PhotoThumbGate` 限制全局并发，超出的排队而不是一起挤进去；
+    /// 2) 超时后放弃这一张（返回 nil），不让整行卡片被一张卡住的图拖死。
+    private func requestImageGated(asset: PHAsset, size: CGSize, allowNetwork: Bool, timeout: TimeInterval) async -> UIImage? {
+        await PhotoThumbGate.shared.acquire()
+        let req = PHImageRequestOptions()
+        req.deliveryMode = .fastFormat
+        req.resizeMode = .fast
+        req.isNetworkAccessAllowed = allowNetwork
+        let img = await withCheckedContinuation { (cont: CheckedContinuation<UIImage?, Never>) in
             let flag = OnceResumeFlag()
-            PHImageManager.default().requestImage(for: asset, targetSize: size, contentMode: .aspectFill, options: req) { img, _ in
+            let id = PHImageManager.default().requestImage(for: asset, targetSize: size, contentMode: .aspectFill, options: req) { image, _ in
+                if flag.claim() { cont.resume(returning: image) }
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
                 if flag.claim() {
-                    cont.resume(returning: img)
+                    PHImageManager.default().cancelImageRequest(id)
+                    cont.resume(returning: nil)
                 }
             }
         }
+        await PhotoThumbGate.shared.release()
+        return img
     }
 
     private func requestHighRes(asset: PHAsset, size: CGSize) async -> UIImage? {

@@ -15,7 +15,14 @@ final class DataStore: ObservableObject {
             placesRevision &+= 1
         }
     }
-    @Published private(set) var trips: [Trip] = []
+    @Published private(set) var trips: [Trip] = [] {
+        didSet { tripsRevision &+= 1 }
+    }
+
+    /// `trips` 的变更计数。故意不加 @Published：它只和 `trips` 一起变，
+    /// 视图已因 `trips` 自身发布而重算，再发布一次只会让 objectWillChange 多发一遍。
+    /// 供 TripsView 把 `.task(id:)` 的签名从「遍历全部 trips 哈希」降为 O(1)。
+    private(set) var tripsRevision: Int = 0
 
     private var cachedDayChunks: [Date: [TrackChunk]] = [:]
     private var cachedDayStays: [Date: [Stay]] = [:]
@@ -146,9 +153,10 @@ final class DataStore: ObservableObject {
         """)
     }
 
-    private func execute(_ sql: String) {
-        guard let db else { return }
-        sqlite3_exec(db, sql, nil, nil, nil)
+    @discardableResult
+    private func execute(_ sql: String) -> Bool {
+        guard let db else { return false }
+        return sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
     }
 
     /// 在 SQLite 写事务（BEGIN IMMEDIATE）内原子执行批量写操作；任何步骤失败自动 ROLLBACK，避免半截写入或挂起事务导致后续写库失败。
@@ -166,11 +174,16 @@ final class DataStore: ObservableObject {
         return false
     }
 
+    /// 是否已完成首次冷启动加载。仅首次加载时，sanitize 逻辑在真正删改数据前会先留一份自动快照。
+    private var hasPerformedInitialReload = false
+
     func reloadAll() {
+        let isInitialLaunch = !hasPerformedInitialReload
+        hasPerformedInitialReload = true
         self.chunks = fetchAllChunksFromDB()
         sanitizeCorruptedChunks()
         self.stays = fetchAllStaysFromDB()
-        sanitizeOverlappingStays()
+        sanitizeOverlappingStays(protectWithAutoBackup: isInitialLaunch)
         self.trips = fetchAllTripsFromDB()
         self.privacyZones = fetchAllPrivacyZonesFromDB()
         self.placeRules = fetchAllPlaceRulesFromDB()
@@ -218,20 +231,23 @@ final class DataStore: ObservableObject {
         }
     }
 
-    /// 清理历史遗留的时间倒挂异常轨迹切片（endDate < startDate，导致用时显示 1 分钟、均速 0.0 km/h 且拆出多条碎片）
+    /// 修复历史遗留的时间倒挂异常轨迹切片（endDate < startDate，导致用时显示 1 分钟、均速 0.0 km/h 且拆出多条碎片）。
+    /// 只做「按时间戳重排轨迹点并原地重建切片」的修复，绝不删除任何轨迹数据（距离/点数/包围盒随之重新计算）。
     private func sanitizeCorruptedChunks() {
         let badIDs = chunks.compactMap { chunk -> UUID? in
-            if chunk.endDate < chunk.startDate { return chunk.id }
-            return nil
+            chunk.endDate < chunk.startDate ? chunk.id : nil
         }
         guard !badIDs.isEmpty else { return }
         for id in badIDs {
-            deleteChunk(id: id)
+            guard let chunk = chunks.first(where: { $0.id == id }) else { continue }
+            let sorted = chunk.points.sorted { $0.timestamp < $1.timestamp }
+            guard sorted.count >= 2 else { continue }
+            insertChunk(TrackChunk(id: chunk.id, points: sorted, mode: chunk.mode, tripID: chunk.tripID))
         }
     }
 
     /// 自动清理与截断时间区间重叠的停留记录（如 16:40-16:44 嵌套在 16:12-20:10 内），保证同一时刻只位于一个地点
-    func sanitizeOverlappingStays(around targetDate: Date? = nil) {
+    func sanitizeOverlappingStays(around targetDate: Date? = nil, protectWithAutoBackup: Bool = false) {
         guard stays.count > 1 else { return }
         let candidateStays: [Stay]
         if let targetDate {
@@ -289,6 +305,14 @@ final class DataStore: ObservableObject {
                 toUpdate[cur.id] = cur
             }
             guard var prev = kept.last else {
+                kept.append(cur)
+                continue
+            }
+            // 手动补录的停留是用户显式写进去的，绝不能被「重叠清理」静默删掉。
+            // 补录的时间常常正好落在当天已有的 GPS 停留区间里（用户就是去那儿待过），
+            // 旧逻辑会把「被完全包含的短停留」直接 toDelete —— 表现就是「点了添加，什么都没发生」。
+            // 这里两条都保留，宁可时间线上一段时间重叠，也不能丢用户手写的数据。
+            if cur.isManual || prev.isManual {
                 kept.append(cur)
                 continue
             }
@@ -391,6 +415,10 @@ final class DataStore: ObservableObject {
             }
         }
 
+        if protectWithAutoBackup, !toUpdate.isEmpty || !toDelete.isEmpty {
+            // 冷启动 sanitize 会在无备份的情况下删改用户数据；首次真正发生变更前先留一份可回退快照。
+            createAutoBackup(reason: .beforeBatchDelete, skipIfEmpty: true)
+        }
         if !toUpdate.isEmpty {
             updateStaysBatch(Array(toUpdate.values))
         }
@@ -419,17 +447,18 @@ final class DataStore: ObservableObject {
         var showOnThisDay: Bool?
     }
 
-    private func writeBackupStateBlob(key: String, data: Data) {
-        guard let db else { return }
+    @discardableResult
+    private func writeBackupStateBlob(key: String, data: Data) -> Bool {
+        guard let db else { return false }
         let sql = "INSERT OR REPLACE INTO app_backup_state (key, payload) VALUES (?, ?);"
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, key)
         _ = data.withUnsafeBytes { raw in
             sqlite3_bind_blob(stmt, 2, raw.baseAddress, Int32(data.count), SQLITE_TRANSIENT)
         }
-        sqlite3_step(stmt)
+        return sqlite3_step(stmt) == SQLITE_DONE
     }
 
     private func readBackupStateBlob(key: String, from targetDB: OpaquePointer? = nil) -> Data? {
@@ -1379,9 +1408,10 @@ final class DataStore: ObservableObject {
 
         // 5. 用刚恢复的 PlaceRule / 常用地点，补全合并前本机刚记录但尚未命名的停留点
         var retaggedLocal: [Stay] = []
+        let namedIndex = NamedPlaceIndex(stays: stays, placeRules: placeRules)
         for stay in stays where existingStayIDs.contains(stay.id) && stay.customName == nil {
             var copy = stay
-            applyKnownName(to: &copy)
+            applyKnownName(to: &copy, namedIndex: namedIndex)
             if copy.customName != nil || copy.categoryRaw != stay.categoryRaw {
                 retaggedLocal.append(copy)
             }
@@ -1592,7 +1622,10 @@ final class DataStore: ObservableObject {
         onProgress(0.42, "正在创建恢复前快照并清理所选旧数据…")
         await Task.yield()
         createAutoBackup(reason: .beforeRestore, skipIfEmpty: true)
-        _ = deleteData(scope: scope, dateRange: dateRange, skipAutoBackup: true)
+        let purge = deleteData(scope: scope, dateRange: dateRange, skipAutoBackup: true)
+        guard purge.success else {
+            return (false, "清理所选范围的旧数据时写入失败（常见原因：磁盘空间不足或数据库被占用），已中止覆盖恢复。原本地数据未被改动，可稍后重试。")
+        }
 
         let postDeleteChunkIDs = Set(chunks.map(\.id))
         let postDeleteStayIDs = Set(stays.map(\.id))
@@ -1603,7 +1636,8 @@ final class DataStore: ObservableObject {
             mergeAuxState: true,
             onProgress: onProgress
         )
-        return (true, outcome.summary)
+        // 失败时把原因放进 errorMessage，调用方已有 success == false 分支可直接展示。
+        return (outcome.success, outcome.summary)
     }
 
     /// 异步合并恢复备份：后台线程读取解析源 SQLite，主线程分批写入并实时更新进度条
@@ -1640,7 +1674,7 @@ final class DataStore: ObservableObject {
             mergeAuxState: true,
             onProgress: onProgress
         )
-        return (true, outcome.summary)
+        return (outcome.success, outcome.summary)
     }
 
     private func prepareFilteredBackupPayload(
@@ -1762,7 +1796,9 @@ final class DataStore: ObservableObject {
         existingStayIDs: Set<UUID>,
         mergeAuxState: Bool,
         onProgress: @escaping @MainActor (Double, String) -> Void
-    ) async -> (summary: String, Void) {
+    ) async -> (success: Bool, summary: String) {
+        // 任何一批写库失败都必须如实上报，绝不能让上层在数据缺失时仍提示"恢复完成"。
+        var writeFailed = false
 
         // 2. 分批写入轨迹切片
         if !payload.chunks.isEmpty {
@@ -1771,7 +1807,7 @@ final class DataStore: ObservableObject {
             var offset = 0
             while offset < totalChunks {
                 let end = min(offset + batchSize, totalChunks)
-                insertChunksBatch(Array(payload.chunks[offset..<end]))
+                if !insertChunksBatch(Array(payload.chunks[offset..<end])) { writeFailed = true }
                 offset = end
                 let frac = 0.45 + 0.15 * (Double(offset) / Double(totalChunks))
                 onProgress(frac, "正在合并轨迹切片（\(offset)/\(totalChunks)）…")
@@ -1786,7 +1822,7 @@ final class DataStore: ObservableObject {
             var offset = 0
             while offset < totalStays {
                 let end = min(offset + batchSize, totalStays)
-                insertStaysBatch(Array(payload.stays[offset..<end]))
+                if !insertStaysBatch(Array(payload.stays[offset..<end])) { writeFailed = true }
                 offset = end
                 let frac = 0.60 + 0.25 * (Double(offset) / Double(totalStays))
                 onProgress(frac, "正在写入停留记录（\(offset)/\(totalStays)）…")
@@ -1797,23 +1833,30 @@ final class DataStore: ObservableObject {
         // 4. 合并旅程、隐私区域、地点规则
         onProgress(0.88, "正在合并旅程与地点规则…")
         await Task.yield()
-        for trip in payload.trips { upsertTrip(trip) }
-        for zone in payload.privacyZones { upsertPrivacyZone(zone) }
-        for rule in payload.placeRules { upsertPlaceRule(rule) }
+        for trip in payload.trips {
+            if !upsertTrip(trip) { writeFailed = true }
+        }
+        for zone in payload.privacyZones {
+            if !upsertPrivacyZone(zone) { writeFailed = true }
+        }
+        for rule in payload.placeRules {
+            if !upsertPlaceRule(rule) { writeFailed = true }
+        }
 
         // 5. 补全本机未命名停留与接续正在进行的停留
         onProgress(0.92, "正在校验地点规则与状态…")
         await Task.yield()
         var retaggedLocal: [Stay] = []
+        let namedIndex = NamedPlaceIndex(stays: stays, placeRules: placeRules)
         for stay in stays where existingStayIDs.contains(stay.id) && stay.customName == nil {
             var copy = stay
-            applyKnownName(to: &copy)
+            applyKnownName(to: &copy, namedIndex: namedIndex)
             if copy.customName != nil || copy.categoryRaw != stay.categoryRaw {
                 retaggedLocal.append(copy)
             }
         }
-        if !retaggedLocal.isEmpty {
-            updateStaysBatch(retaggedLocal)
+        if !retaggedLocal.isEmpty, !updateStaysBatch(retaggedLocal) {
+            writeFailed = true
         }
 
         var continuedStayID: UUID?
@@ -1832,16 +1875,18 @@ final class DataStore: ObservableObject {
                 let closedAt = backupOpen.departure ?? localOpen.arrival
                 backupOpen.arrival = min(backupOpen.arrival, localOpen.arrival)
                 backupOpen.departure = nil
-                upsertStay(backupOpen)
+                if !upsertStay(backupOpen) { writeFailed = true }
                 continuedStayID = backupOpen.id
-                deleteStay(id: localOpen.id)
+                if !deleteStay(id: localOpen.id) { writeFailed = true }
                 let jitterChunks = chunks.filter {
                     existingChunkIDs.contains($0.id) &&
                     $0.distance < 100 &&
                     $0.startDate >= closedAt.addingTimeInterval(-120) &&
                     $0.endDate <= localOpen.arrival.addingTimeInterval(180)
                 }
-                for c in jitterChunks { deleteChunk(id: c.id) }
+                for c in jitterChunks {
+                    if !deleteChunk(id: c.id) { writeFailed = true }
+                }
             }
         }
 
@@ -1854,9 +1899,13 @@ final class DataStore: ObservableObject {
         onProgress(0.96, "正在同步省市县与辅助数据…")
         await Task.yield()
         let extras = restoreAuxiliaryStateFromBlobs(payload.auxBlobs, merge: mergeAuxState)
-        onProgress(1.0, "合并恢复完成")
         let extraText = extras.isEmpty ? "" : "，并恢复了 \(extras.joined(separator: "、"))"
-        return ("合并恢复完成：保留了本机已有记录，新增 \(payload.chunks.count) 段轨迹、\(payload.stays.count) 个地点、\(payload.trips.count) 段旅程\(extraText)。", ())
+        if writeFailed {
+            onProgress(1.0, "写入未完全成功")
+            return (false, "恢复过程中有部分数据写入失败（常见原因：磁盘空间不足、数据库被占用或备份文件字段异常），所选范围可能只写入了一部分。请到「设置 → 本地备份与恢复 → 本地快照」用恢复前自动生成的快照回退后重试。")
+        }
+        onProgress(1.0, "合并恢复完成")
+        return (true, "合并恢复完成：保留了本机已有记录，新增 \(payload.chunks.count) 段轨迹、\(payload.stays.count) 个地点、\(payload.trips.count) 段旅程\(extraText)。")
     }
 
     private func restoreAuxiliaryStateFromBlobs(_ blobs: [String: Data], merge: Bool) -> [String] {
@@ -2196,7 +2245,8 @@ final class DataStore: ObservableObject {
         _ = chunk.pointsData.withUnsafeBytes { raw in
             sqlite3_bind_blob(stmt, 12, raw.baseAddress, Int32(chunk.pointsData.count), SQLITE_TRANSIENT)
         }
-        sqlite3_step(stmt)
+        // 写盘失败时绝不更新内存，避免 UI 显示"已保存"但重启后数据消失的静默分叉。
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return }
 
         if let idx = chunks.firstIndex(where: { $0.id == chunk.id }) {
             chunks[idx] = chunk
@@ -2206,8 +2256,9 @@ final class DataStore: ObservableObject {
         }
     }
 
-    func insertChunksBatch(_ newChunks: [TrackChunk]) {
-        guard !newChunks.isEmpty else { return }
+    @discardableResult
+    func insertChunksBatch(_ newChunks: [TrackChunk]) -> Bool {
+        guard !newChunks.isEmpty else { return true }
         let sql = """
         INSERT OR REPLACE INTO track_chunks
         (id, start_date, end_date, distance, point_count, min_lat, max_lat, min_lon, max_lon, mode_raw, trip_id, points_data)
@@ -2237,11 +2288,61 @@ final class DataStore: ObservableObject {
             }
             return true
         }
-        guard committed else { return }
+        guard committed else { return false }
 
         var map = Dictionary(uniqueKeysWithValues: chunks.map { ($0.id, $0) })
         for chunk in newChunks { map[chunk.id] = chunk }
         chunks = map.values.sorted { $0.startDate < $1.startDate }
+        return true
+    }
+
+    /// 在同一个 SQLite 事务内完成「删除旧切片 + 写入新切片」，并同步更新内存。
+    /// 用于异步出行方式分类完成后替换切片，避免主流程在删与写之间读到缺这段时间线的 chunks。
+    @discardableResult
+    func replaceChunk(id: UUID, with newChunks: [TrackChunk]) -> Bool {
+        guard !newChunks.isEmpty else { return deleteChunk(id: id) }
+        let insertSQL = """
+        INSERT OR REPLACE INTO track_chunks
+        (id, start_date, end_date, distance, point_count, min_lat, max_lat, min_lon, max_lon, mode_raw, trip_id, points_data)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        let committed = runTransaction { db in
+            var delStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "DELETE FROM track_chunks WHERE id = ?;", -1, &delStmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(delStmt) }
+            bindText(delStmt, 1, id.uuidString)
+            guard sqlite3_step(delStmt) == SQLITE_DONE else { return false }
+
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(stmt) }
+            for chunk in newChunks {
+                sqlite3_reset(stmt)
+                bindText(stmt, 1, chunk.id.uuidString)
+                sqlite3_bind_double(stmt, 2, chunk.startDate.timeIntervalSince1970)
+                sqlite3_bind_double(stmt, 3, chunk.endDate.timeIntervalSince1970)
+                sqlite3_bind_double(stmt, 4, chunk.distance)
+                sqlite3_bind_int(stmt, 5, Int32(chunk.pointCount))
+                sqlite3_bind_double(stmt, 6, chunk.minLatitude)
+                sqlite3_bind_double(stmt, 7, chunk.maxLatitude)
+                sqlite3_bind_double(stmt, 8, chunk.minLongitude)
+                sqlite3_bind_double(stmt, 9, chunk.maxLongitude)
+                bindText(stmt, 10, chunk.modeRaw)
+                bindOptionalText(stmt, 11, chunk.tripID?.uuidString)
+                _ = chunk.pointsData.withUnsafeBytes { raw in
+                    sqlite3_bind_blob(stmt, 12, raw.baseAddress, Int32(chunk.pointsData.count), SQLITE_TRANSIENT)
+                }
+                if sqlite3_step(stmt) != SQLITE_DONE { return false }
+            }
+            return true
+        }
+        guard committed else { return false }
+
+        var map = Dictionary(uniqueKeysWithValues: chunks.map { ($0.id, $0) })
+        map[id] = nil
+        for chunk in newChunks { map[chunk.id] = chunk }
+        chunks = map.values.sorted { $0.startDate < $1.startDate }
+        return true
     }
 
     func updateChunkMode(id: UUID, mode: MovementMode) {
@@ -2250,15 +2351,16 @@ final class DataStore: ObservableObject {
         insertChunk(chunk)
     }
 
-    func deleteChunk(id: UUID) {
-        guard let db else { return }
+    @discardableResult
+    func deleteChunk(id: UUID) -> Bool {
+        guard let db else { return false }
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "DELETE FROM track_chunks WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK {
-            bindText(stmt, 1, id.uuidString)
-            sqlite3_step(stmt)
-        }
-        sqlite3_finalize(stmt)
+        guard sqlite3_prepare_v2(db, "DELETE FROM track_chunks WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, id.uuidString)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
         chunks.removeAll { $0.id == id }
+        return true
     }
 
     /// 修改某个切片内单个轨迹点的坐标（newCoordinate 必须是 WGS-84）。
@@ -2293,9 +2395,11 @@ final class DataStore: ObservableObject {
 
     // MARK: - Stay CRUD
 
-    func upsertStay(_ stay: Stay, notify: Bool = true) {
-        guard let db else { return }
-        writeStayRow(stay, db: db)
+    @discardableResult
+    func upsertStay(_ stay: Stay, notify: Bool = true) -> Bool {
+        guard let db else { return false }
+        // 写盘失败时绝不更新内存，避免 UI 显示"已保存"但重启后数据消失的静默分叉。
+        guard writeStayRow(stay, db: db) else { return false }
         if let idx = stays.firstIndex(where: { $0.id == stay.id }) {
             stays[idx] = stay
         } else if !notify {
@@ -2307,51 +2411,59 @@ final class DataStore: ObservableObject {
         if notify {
             sanitizeOverlappingStays(around: stay.arrival)
         }
+        return true
     }
 
-    func insertStaysBatch(_ newStays: [Stay]) {
-        guard !newStays.isEmpty else { return }
+    @discardableResult
+    func insertStaysBatch(_ newStays: [Stay]) -> Bool {
+        guard !newStays.isEmpty else { return true }
         let committed = runTransaction { db in
             for stay in newStays {
                 if !writeStayRow(stay, db: db) { return false }
             }
             return true
         }
-        guard committed else { return }
+        guard committed else { return false }
         stays.append(contentsOf: newStays)
         stays.sort { $0.arrival > $1.arrival }
+        return true
     }
 
-    func updateStaysBatch(_ updated: [Stay]) {
-        guard !updated.isEmpty else { return }
+    @discardableResult
+    func updateStaysBatch(_ updated: [Stay]) -> Bool {
+        guard !updated.isEmpty else { return true }
         let committed = runTransaction { db in
             for stay in updated {
                 if !writeStayRow(stay, db: db) { return false }
             }
             return true
         }
-        guard committed else { return }
+        guard committed else { return false }
         var map = Dictionary(uniqueKeysWithValues: stays.map { ($0.id, $0) })
         for stay in updated { map[stay.id] = stay }
         stays = map.values.sorted { $0.arrival > $1.arrival }
+        return true
     }
 
-    func deleteStay(id: UUID) {
-        guard let db else { return }
+    @discardableResult
+    func deleteStay(id: UUID) -> Bool {
+        guard let db else { return false }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "DELETE FROM stays WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, id.uuidString)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
+        // 仅在真正删库成功后才登记相册黑名单，避免把仍在库中的记录误标为"已删除"。
         if let existing = stays.first(where: { $0.id == id }), existing.isFromPhotos {
             DeletedPhotoVisits.remember(existing)
         }
-        var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "DELETE FROM stays WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK {
-            bindText(stmt, 1, id.uuidString)
-            sqlite3_step(stmt)
-        }
-        sqlite3_finalize(stmt)
         stays.removeAll { $0.id == id }
+        return true
     }
 
-    func deleteStays(ids: Set<UUID>, createAutoBackup: Bool = true) {
-        guard !ids.isEmpty else { return }
+    @discardableResult
+    func deleteStays(ids: Set<UUID>, createAutoBackup: Bool = true) -> Bool {
+        guard !ids.isEmpty else { return true }
         if createAutoBackup && ids.count >= 2 {
             self.createAutoBackup(reason: .beforeBatchDelete, skipIfEmpty: true)
         }
@@ -2366,11 +2478,12 @@ final class DataStore: ObservableObject {
             }
             return true
         }
-        guard committed else { return }
+        guard committed else { return false }
         for existing in stays where ids.contains(existing.id) && existing.isFromPhotos {
             DeletedPhotoVisits.remember(existing)
         }
         stays.removeAll { ids.contains($0.id) }
+        return true
     }
 
     /// 手动合并多条停留记录（参考 Rond 合并到访记录）：
@@ -2446,14 +2559,15 @@ final class DataStore: ObservableObject {
 
     // MARK: - Trip CRUD
 
-    func upsertTrip(_ trip: Trip) {
-        guard let db else { return }
+    @discardableResult
+    func upsertTrip(_ trip: Trip) -> Bool {
+        guard let db else { return false }
         let sql = """
         INSERT OR REPLACE INTO trips (id, title, start_date, end_date, notes, cover_emoji, activity_raw)
         VALUES (?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
         defer { sqlite3_finalize(stmt) }
 
         bindText(stmt, 1, trip.id.uuidString)
@@ -2467,7 +2581,7 @@ final class DataStore: ObservableObject {
         bindText(stmt, 5, trip.notes)
         bindText(stmt, 6, trip.coverEmoji)
         bindOptionalText(stmt, 7, trip.activityRaw)
-        sqlite3_step(stmt)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
 
         if let idx = trips.firstIndex(where: { $0.id == trip.id }) {
             trips[idx] = trip
@@ -2475,17 +2589,19 @@ final class DataStore: ObservableObject {
             trips.append(trip)
             trips.sort { $0.startDate > $1.startDate }
         }
+        return true
     }
 
-    func deleteTrip(id: UUID) {
-        guard let db else { return }
+    @discardableResult
+    func deleteTrip(id: UUID) -> Bool {
+        guard let db else { return false }
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "DELETE FROM trips WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK {
-            bindText(stmt, 1, id.uuidString)
-            sqlite3_step(stmt)
-        }
-        sqlite3_finalize(stmt)
+        guard sqlite3_prepare_v2(db, "DELETE FROM trips WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, id.uuidString)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
         trips.removeAll { $0.id == id }
+        return true
     }
 
     func chunks(for trip: Trip) -> [TrackChunk] {
@@ -2505,35 +2621,38 @@ final class DataStore: ObservableObject {
 
     // MARK: - PrivacyZone CRUD
 
-    func upsertPrivacyZone(_ zone: PrivacyZone) {
-        guard let db else { return }
+    @discardableResult
+    func upsertPrivacyZone(_ zone: PrivacyZone) -> Bool {
+        guard let db else { return false }
         let sql = "INSERT OR REPLACE INTO privacy_zones (id, name, latitude, longitude, radius) VALUES (?, ?, ?, ?, ?);"
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, zone.id.uuidString)
         bindText(stmt, 2, zone.name)
         sqlite3_bind_double(stmt, 3, zone.latitude)
         sqlite3_bind_double(stmt, 4, zone.longitude)
         sqlite3_bind_double(stmt, 5, zone.radius)
-        sqlite3_step(stmt)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
 
         if let idx = privacyZones.firstIndex(where: { $0.id == zone.id }) {
             privacyZones[idx] = zone
         } else {
             privacyZones.append(zone)
         }
+        return true
     }
 
-    func deletePrivacyZone(id: UUID) {
-        guard let db else { return }
+    @discardableResult
+    func deletePrivacyZone(id: UUID) -> Bool {
+        guard let db else { return false }
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "DELETE FROM privacy_zones WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK {
-            bindText(stmt, 1, id.uuidString)
-            sqlite3_step(stmt)
-        }
-        sqlite3_finalize(stmt)
+        guard sqlite3_prepare_v2(db, "DELETE FROM privacy_zones WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, id.uuidString)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
         privacyZones.removeAll { $0.id == id }
+        return true
     }
 
     func privacyZone(containing coord: CLLocationCoordinate2D) -> PrivacyZone? {
@@ -2546,11 +2665,12 @@ final class DataStore: ObservableObject {
 
     // MARK: - PlaceRule CRUD
 
-    func upsertPlaceRule(_ rule: PlaceRule) {
-        guard let db else { return }
+    @discardableResult
+    func upsertPlaceRule(_ rule: PlaceRule) -> Bool {
+        guard let db else { return false }
         let sql = "INSERT OR REPLACE INTO place_rules (id, name, category_raw, latitude, longitude, is_active, radius, min_dwell_minutes) VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, rule.id.uuidString)
         bindText(stmt, 2, rule.name)
@@ -2560,7 +2680,7 @@ final class DataStore: ObservableObject {
         sqlite3_bind_int(stmt, 6, rule.isActive ? 1 : 0)
         sqlite3_bind_double(stmt, 7, rule.radius)
         sqlite3_bind_int(stmt, 8, Int32(rule.minDwellMinutes))
-        sqlite3_step(stmt)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
 
         if let idx = placeRules.firstIndex(where: { $0.id == rule.id }) {
             placeRules[idx] = rule
@@ -2568,17 +2688,19 @@ final class DataStore: ObservableObject {
             placeRules.append(rule)
         }
         deduplicatePlaceRules(preferring: rule.id)
+        return true
     }
 
-    func deletePlaceRule(id: UUID) {
-        guard let db else { return }
+    @discardableResult
+    func deletePlaceRule(id: UUID) -> Bool {
+        guard let db else { return false }
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "DELETE FROM place_rules WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK {
-            bindText(stmt, 1, id.uuidString)
-            sqlite3_step(stmt)
-        }
-        sqlite3_finalize(stmt)
+        guard sqlite3_prepare_v2(db, "DELETE FROM place_rules WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, id.uuidString)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
         placeRules.removeAll { $0.id == id }
+        return true
     }
 
     func placeRule(for stay: Stay) -> PlaceRule? {
@@ -2630,14 +2752,17 @@ final class DataStore: ObservableObject {
         return coords
     }
 
-    func deleteAllData() {
+    @discardableResult
+    func deleteAllData() -> Bool {
         createAutoBackup(reason: .beforeClearAll, skipIfEmpty: true)
-        execute("DELETE FROM track_chunks;")
-        execute("DELETE FROM stays;")
-        execute("DELETE FROM trips;")
-        execute("DELETE FROM privacy_zones;")
-        execute("DELETE FROM place_rules;")
-        execute("DELETE FROM app_backup_state;")
+        let r1 = execute("DELETE FROM track_chunks;")
+        let r2 = execute("DELETE FROM stays;")
+        let r3 = execute("DELETE FROM trips;")
+        let r4 = execute("DELETE FROM privacy_zones;")
+        let r5 = execute("DELETE FROM place_rules;")
+        let r6 = execute("DELETE FROM app_backup_state;")
+        // 任一 DELETE 失败都视为清空未完成：保留内存状态与独立存储，避免"UI 已清空但重启后数据复活"。
+        guard r1 && r2 && r3 && r4 && r5 && r6 else { return false }
         DeletedPhotoVisits.clear()
         chunks = []
         stays = []
@@ -2668,6 +2793,7 @@ final class DataStore: ObservableObject {
             ud.removeObject(forKey: key)
         }
         Task { await StintPhotoFetcher.shared.invalidateCaches() }
+        return true
     }
 
     @discardableResult
@@ -2675,13 +2801,13 @@ final class DataStore: ObservableObject {
         scope: BackupScope,
         dateRange: ClosedRange<Date>? = nil,
         skipAutoBackup: Bool = false
-    ) -> (chunks: Int, stays: Int, trips: Int) {
+    ) -> (success: Bool, chunks: Int, stays: Int, trips: Int) {
         if scope == .all && dateRange == nil {
             let counts = (chunks.count, stays.count, trips.count)
-            deleteAllData()
-            return counts
+            let ok = deleteAllData()
+            return (ok, counts.0, counts.1, counts.2)
         }
-        guard !scope.isEmpty else { return (0, 0, 0) }
+        guard !scope.isEmpty else { return (true, 0, 0, 0) }
         if !skipAutoBackup {
             createAutoBackup(reason: .beforeBatchDelete, skipIfEmpty: true)
         }
@@ -2740,7 +2866,7 @@ final class DataStore: ObservableObject {
             }
             return true
         }
-        guard txCommitted else { return (0, 0, 0) }
+        guard txCommitted else { return (false, 0, 0, 0) }
 
         var removedChunks = 0
         var removedStays = 0
@@ -2819,7 +2945,7 @@ final class DataStore: ObservableObject {
         if scope.contains(.stays) || scope.contains(.tracks) {
             Task { await StintPhotoFetcher.shared.invalidateCaches() }
         }
-        return (removedChunks, removedStays, removedTrips)
+        return (true, removedChunks, removedStays, removedTrips)
     }
 
     // MARK: - Queries
@@ -2862,7 +2988,68 @@ final class DataStore: ObservableObject {
         chunks.reduce(0) { $0 + $1.distance }
     }
 
-    func applyKnownName(to stay: inout Stay, preferredRule: PlaceRule? = nil, tolerance: CLLocationDistance = 0) {
+    /// 批量调用 `applyKnownName` 前预计算一次「未受 PlaceRule 管辖的历史自定义地点」网格索引。
+    /// 原实现每次调用都要全表扫描（stays × placeRules）再取最近点，批量恢复时是主线程 O(N²)；
+    /// 预建索引后单次查询只扫 3×3 邻格，整体降到 O(N)。
+    struct NamedPlaceIndex {
+        private struct Cell: Hashable {
+            let lat: Int
+            let lon: Int
+        }
+
+        /// 纬度格宽 0.001° ≈ 111m；经度格宽按 cos(lat) 放大，保证高纬度地区格宽仍 ≥ 约 111m。
+        /// 兜底匹配半径只有 80m，因此查询 3×3 邻格必然覆盖全部候选。
+        private static let latCellSize: Double = 0.001
+
+        private var buckets: [Cell: [Stay]] = [:]
+
+        init(stays: [Stay], placeRules: [PlaceRule]) {
+            for candidate in stays {
+                guard candidate.customName != nil else { continue }
+                let governed = placeRules.contains { rule in
+                    rule.location.distance(from: candidate.location) <= max(rule.radius, 80)
+                        || rule.name == candidate.customName
+                }
+                guard !governed else { continue }
+                buckets[Self.cell(for: candidate), default: []].append(candidate)
+            }
+        }
+
+        private static func cell(for stay: Stay) -> Cell {
+            let lonCellSize = latCellSize / max(0.2, cos(stay.latitude * .pi / 180.0))
+            return Cell(
+                lat: Int(floor(stay.latitude / latCellSize)),
+                lon: Int(floor(stay.longitude / lonCellSize))
+            )
+        }
+
+        /// 返回距离 `stay` 最近且不超过 `radius` 的候选，语义与原全表 `min(by:)` 后再判半径一致。
+        func nearest(to stay: Stay, within radius: CLLocationDistance) -> Stay? {
+            let origin = Self.cell(for: stay)
+            var best: Stay?
+            var bestDistance = CLLocationDistance.greatestFiniteMagnitude
+            for dLat in -1...1 {
+                for dLon in -1...1 {
+                    guard let bucket = buckets[Cell(lat: origin.lat + dLat, lon: origin.lon + dLon)] else { continue }
+                    for candidate in bucket {
+                        let distance = candidate.location.distance(from: stay.location)
+                        if distance <= radius, distance < bestDistance {
+                            bestDistance = distance
+                            best = candidate
+                        }
+                    }
+                }
+            }
+            return best
+        }
+    }
+
+    func applyKnownName(
+        to stay: inout Stay,
+        preferredRule: PlaceRule? = nil,
+        tolerance: CLLocationDistance = 0,
+        namedIndex: NamedPlaceIndex? = nil
+    ) {
         if let rule = preferredRule ?? activePlaceRule(containing: stay.location, tolerance: tolerance) {
             stay.customName = rule.name
             if let raw = rule.categoryRaw {
@@ -2877,15 +3064,22 @@ final class DataStore: ObservableObject {
         // 兜底匹配未配置 PlaceRule 的历史自定义地点时，跳过已受 PlaceRule 管辖的地点，
         // 避免把某个已将活跃半径调小（如 40m）的地点在 100m 外又错误吸附回来。
         let fallbackRadius: CLLocationDistance = 80
-        let named = stays.filter { candidate in
-            guard candidate.customName != nil else { return false }
-            return !placeRules.contains { rule in
-                rule.location.distance(from: candidate.location) <= max(rule.radius, 80)
-                    || rule.name == candidate.customName
+        let match: Stay?
+        if let namedIndex {
+            match = namedIndex.nearest(to: stay, within: fallbackRadius)
+        } else {
+            let named = stays.filter { candidate in
+                guard candidate.customName != nil else { return false }
+                return !placeRules.contains { rule in
+                    rule.location.distance(from: candidate.location) <= max(rule.radius, 80)
+                        || rule.name == candidate.customName
+                }
             }
+            match = named
+                .min(by: { $0.location.distance(from: stay.location) < $1.location.distance(from: stay.location) })
+                .flatMap { $0.location.distance(from: stay.location) <= fallbackRadius ? $0 : nil }
         }
-        if let match = named.min(by: { $0.location.distance(from: stay.location) < $1.location.distance(from: stay.location) }),
-           match.location.distance(from: stay.location) <= fallbackRadius {
+        if let match {
             stay.customName = match.customName
             if let raw = match.categoryRaw, PlaceCategory.chosenRawValues.contains(raw) {
                 stay.categoryRaw = raw
@@ -3130,11 +3324,12 @@ final class DataStore: ObservableObject {
         }
     }
 
-    private func writePlaceRuleDirect(_ rule: PlaceRule) {
-        guard let db else { return }
+    @discardableResult
+    private func writePlaceRuleDirect(_ rule: PlaceRule) -> Bool {
+        guard let db else { return false }
         let sql = "INSERT OR REPLACE INTO place_rules (id, name, category_raw, latitude, longitude, is_active, radius, min_dwell_minutes) VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, rule.id.uuidString)
         bindText(stmt, 2, rule.name)
@@ -3144,10 +3339,11 @@ final class DataStore: ObservableObject {
         sqlite3_bind_int(stmt, 6, rule.isActive ? 1 : 0)
         sqlite3_bind_double(stmt, 7, rule.radius)
         sqlite3_bind_int(stmt, 8, Int32(rule.minDwellMinutes))
-        sqlite3_step(stmt)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
         if let idx = placeRules.firstIndex(where: { $0.id == rule.id }) {
             placeRules[idx] = rule
         }
+        return true
     }
 
     /// 手动将来源地点的规则与所有历史到访记录合并到目标地点
