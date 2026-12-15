@@ -27,11 +27,24 @@ enum RondImporter {
         var visitUserAdded: Bool
     }
 
+    /// 时空重叠被判定为「疑似重复」的一条 Rond 记录，以及它撞上的本机记录。
+    /// 默认仍然跳过，但会在确认页列出来，让用户自己决定要不要照样导入。
+    struct SuspectedDuplicate: Identifiable, Sendable {
+        var id: UUID { item.stay.id }
+        let item: ParsedStayItem
+        let existingName: String
+        let existingStart: Date
+        let existingEnd: Date
+        let distanceMeters: Double
+    }
+
     struct ImportOptions: Sendable, Equatable {
         var dateRange: ClosedRange<Date>? = nil
         var importStays: Bool = true
         var importTrips: Bool = true
         var allowRegeocodePlaces: Bool = false
+        /// 用户在确认页手动打开「仍然导入」的疑似重复记录
+        var forceImportStayIDs: Set<UUID> = []
     }
 
     struct Preview: Identifiable, Sendable {
@@ -43,6 +56,8 @@ enum RondImporter {
         let skippedByOverlap: Int
         let newTrips: [Trip]
         let categorySummaries: [CategoryGroupSummary]
+        /// 时空重叠被判为疑似重复的记录（默认跳过，可在确认页逐条打开「仍然导入」）
+        let suspectedDuplicates: [SuspectedDuplicate]
         let errorMessage: String?
 
         var totalSkipped: Int { skippedByUUID + skippedByOverlap }
@@ -85,6 +100,14 @@ enum RondImporter {
                 return end >= range.lowerBound && trip.startDate <= range.upperBound
             }
         }
+
+        func filteredSuspected(in dateRange: ClosedRange<Date>?) -> [SuspectedDuplicate] {
+            guard let range = dateRange else { return suspectedDuplicates }
+            return suspectedDuplicates.filter { dup in
+                let dep = dup.item.stay.departure ?? dup.item.stay.arrival
+                return dep >= range.lowerBound && dup.item.stay.arrival <= range.upperBound
+            }
+        }
     }
 
     struct ImportResult: Sendable {
@@ -110,6 +133,8 @@ enum RondImporter {
         let lat: Double
         let lon: Double
         let name: String
+        /// 原样名称（`name` 是小写化后用于比对的版本，不适合展示）
+        let displayName: String
     }
 
     private struct ExistingTripFingerprint: Sendable {
@@ -188,6 +213,7 @@ enum RondImporter {
                 skippedByOverlap: 0,
                 newTrips: [],
                 categorySummaries: [],
+                suspectedDuplicates: [],
                 errorMessage: "无法读取所选文件：\(error.localizedDescription)"
             )
         }
@@ -210,8 +236,9 @@ enum RondImporter {
         let existingStayFingerprints: [ExistingStayFingerprint] = store.stays.map { s in
             let start = s.arrival.timeIntervalSince1970
             let end = (s.departure ?? s.arrival.addingTimeInterval(300)).timeIntervalSince1970
-            let name = (s.customName ?? s.placeName ?? s.street ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return ExistingStayFingerprint(id: s.id, start: start, end: max(start + 60, end), lat: s.latitude, lon: s.longitude, name: name)
+            let rawName = (s.customName ?? s.placeName ?? s.street ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = rawName.lowercased()
+            return ExistingStayFingerprint(id: s.id, start: start, end: max(start + 60, end), lat: s.latitude, lon: s.longitude, name: name, displayName: rawName)
         }
         let existingTripFingerprints: [ExistingTripFingerprint] = store.trips.map { t in
             ExistingTripFingerprint(
@@ -228,6 +255,7 @@ enum RondImporter {
             skippedOverlap: Int,
             newTrips: [Trip],
             catCounts: [String: Int],
+            suspected: [SuspectedDuplicate],
             error: String?
         ) = await Task.detached(priority: .userInitiated) {
             let payload: ParsedPayload
@@ -242,7 +270,7 @@ enum RondImporter {
             }
 
             if let err = payload.errorMessage {
-                return (0, [], 0, 0, [], [:], err)
+                return (0, [], 0, 0, [], [:], [], err)
             }
 
             Task { @MainActor in onProgress(0.75, "正在查重比对历史数据（UUID + 时空重叠）…") }
@@ -264,6 +292,7 @@ enum RondImporter {
             var skippedUUID = 0
             var skippedOverlap = 0
             var catCounts: [String: Int] = [:]
+            var suspected: [SuspectedDuplicate] = []
 
             for item in payload.items {
                 let s = item.stay
@@ -281,6 +310,7 @@ enum RondImporter {
                 let d1 = Int(floor((sEnd + 300) / 86_400.0))
 
                 var isOverlapDup = false
+                var matched: (fp: ExistingStayFingerprint, dist: Double)?
                 outerLoop: for d in d0...max(d0, d1) {
                     guard let candidates = existingByDay[d] else { continue }
                     for fp in candidates {
@@ -294,6 +324,7 @@ enum RondImporter {
                         let sameName = !sName.isEmpty && sName == fp.name
                         if dist <= 200 || (sameName && dist <= 500) {
                             isOverlapDup = true
+                            matched = (fp, dist)
                             break outerLoop
                         }
                     }
@@ -301,6 +332,20 @@ enum RondImporter {
 
                 if isOverlapDup {
                     skippedOverlap += 1
+                    // 仍然默认跳过，但把撞上的本机记录一起带出来，让用户在确认页逐条决定
+                    if let matched {
+                        suspected.append(SuspectedDuplicate(
+                            item: item,
+                            existingName: matched.fp.displayName,
+                            existingStart: Date(timeIntervalSince1970: matched.fp.start),
+                            existingEnd: Date(timeIntervalSince1970: matched.fp.end),
+                            distanceMeters: matched.dist
+                        ))
+                    }
+                    // 疑似重复被手动放行时也要能映射类型，所以它的 Rond 类型同样进统计
+                    if let rawCat = item.rawRondCategory?.trimmingCharacters(in: .whitespacesAndNewlines), !rawCat.isEmpty {
+                        catCounts[rawCat, default: 0] += 1
+                    }
                     continue
                 }
 
@@ -321,7 +366,7 @@ enum RondImporter {
                 }
             }
 
-            return (payload.items.count, newItems, skippedUUID, skippedOverlap, newTrips, catCounts, nil)
+            return (payload.items.count, newItems, skippedUUID, skippedOverlap, newTrips, catCounts, suspected, nil)
         }.value
 
         if let err = dedupResult.error {
@@ -333,6 +378,7 @@ enum RondImporter {
                 skippedByOverlap: 0,
                 newTrips: [],
                 categorySummaries: [],
+                suspectedDuplicates: [],
                 errorMessage: err
             )
         }
@@ -363,6 +409,7 @@ enum RondImporter {
             skippedByOverlap: dedupResult.skippedOverlap,
             newTrips: dedupResult.newTrips,
             categorySummaries: summaries,
+            suspectedDuplicates: dedupResult.suspected,
             errorMessage: nil
         )
     }
@@ -409,7 +456,11 @@ enum RondImporter {
         onProgress(0.05, "正在处理地点类型映射…")
         await Task.yield()
 
-        let selectedStays = options.importStays ? preview.filteredStays(in: options.dateRange) : []
+        var selectedStays = options.importStays ? preview.filteredStays(in: options.dateRange) : []
+        // 用户手动放行的疑似重复：与「导入到访记录」开关无关，打开了就一定导入
+        selectedStays += preview.filteredSuspected(in: options.dateRange)
+            .filter { options.forceImportStayIDs.contains($0.id) }
+            .map(\.item)
         let selectedTrips = options.importTrips ? preview.filteredTrips(in: options.dateRange) : []
         let activeCategories = Set(selectedStays.compactMap { $0.rawRondCategory?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty })
 

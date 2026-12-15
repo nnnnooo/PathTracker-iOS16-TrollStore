@@ -733,12 +733,24 @@ struct WayMilestoneBadge: View {
     /// 徽章位图。首帧直接吃缓存（预热命中就是「一出现就有图」）；
     /// 没命中时在后台渲染，绝不在 body 里同步画 —— 那是「第一次打开里程碑卡一下」的来源。
     @State private var badgeImage: UIImage?
+    /// `badgeImage` 对应的 badgeKey。
+    /// ⚠️ 不能用「badgeImage != nil 就跳过」判重：@State 跨 body 重建保留旧值，
+    /// 进度变化后 badgeKey 变了但旧图还在，旧实现会一直 return，进度环永久冻结。
+    @State private var loadedBadgeKey: String?
 
     private var faceInset: CGFloat { size * 0.12 }
     private var strokeWidth: CGFloat { max(0.75, size * 0.01) }
 
+    private static func makeBadgeKey(milestone: WayMilestone, isReached: Bool, progress: Double, size: CGFloat) -> String {
+        // ⚠️ 取整规则必须与 `WayMilestoneBadgeImageCache.key(for:)` 完全一致（四舍五入）：
+        // 旧实现这里用 `SafeNumber.int` 的默认 `.down`，progress = 0.999 时视图算 99、缓存算 100，
+        // 缓存必然 miss、同一枚徽章重复渲染，`.task(id:)` 的重触发时机也与缓存键变化不对齐。
+        let pct = SafeNumber.int(min(1, max(0, progress)) * 100, rounding: .toNearestOrAwayFromZero)
+        return "\(milestone.id)_\(isReached ? 1 : 0)_\(pct)_\(SafeNumber.int(size.rounded()))"
+    }
+
     private var badgeKey: String {
-        "\(milestone.id)_\(isReached ? 1 : 0)_\(SafeNumber.int(SafeNumber.unit(progress) * 100))_\(SafeNumber.int(size.rounded()))"
+        Self.makeBadgeKey(milestone: milestone, isReached: isReached, progress: progress, size: size)
     }
 
     init(
@@ -753,10 +765,14 @@ struct WayMilestoneBadge: View {
         self.progress = progress
         self.size = size
         self.shimmers = shimmers
-        _badgeImage = State(
-            initialValue: WayMilestoneBadgeImageCache.shared.cachedImage(
-                for: milestone, isReached: isReached, progress: progress, size: size
-            )
+        let cached = WayMilestoneBadgeImageCache.shared.cachedImage(
+            for: milestone, isReached: isReached, progress: progress, size: size
+        )
+        _badgeImage = State(initialValue: cached)
+        _loadedBadgeKey = State(
+            initialValue: cached == nil
+                ? nil
+                : Self.makeBadgeKey(milestone: milestone, isReached: isReached, progress: progress, size: size)
         )
     }
 
@@ -794,7 +810,8 @@ struct WayMilestoneBadge: View {
                 }
             }
             .task(id: badgeKey) {
-                if badgeImage != nil { return }
+                // 只在「当前图已经对应当前 key」时跳过；key 变了（进度/尺寸变化）必须重新取图。
+                guard loadedBadgeKey != badgeKey else { return }
                 let img = await WayMilestoneBadgeImageCache.shared.imageAsync(
                     for: milestone, isReached: isReached, progress: progress, size: size
                 )
@@ -804,6 +821,7 @@ struct WayMilestoneBadge: View {
                 // 视图写 @State，正好落在主队列的 SwiftUI 更新事务里（18:11 那次 SIGTRAP 的栈）。
                 guard !Task.isCancelled else { return }
                 badgeImage = img
+                loadedBadgeKey = badgeKey
             }
     }
 

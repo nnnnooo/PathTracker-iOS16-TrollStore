@@ -1,5 +1,6 @@
 import Foundation
 import CoreLocation
+import Photos
 import UIKit
 
 struct MustSeePlace: Identifiable, Hashable, Sendable {
@@ -50,6 +51,9 @@ final class MustSeeUserStore: ObservableObject {
     @Published private(set) var manualVisits: [String: Date]
     @Published private(set) var excludedAutoIDs: Set<String>
     @Published private(set) var customCoverIDs: Set<String>
+    /// 自定义封面来自相册的哪一张（placeID → PHAsset.localIdentifier）。
+    /// 备份只存这个标记、不存图片本身，恢复时按标记从相册重取；相册里找不到就用 app 自带封面。
+    private var coverAssetIDs: [String: String]
     @Published private(set) var revision: Int = 0
     @Published private(set) var coverRevision: Int = 0
 
@@ -60,6 +64,7 @@ final class MustSeeUserStore: ObservableObject {
         static let wish = "wt16.mustsee.wish"
         static let manual = "wt16.mustsee.manual"
         static let excluded = "wt16.mustsee.excluded"
+        static let coverAssets = "wt16.mustsee.coverAssets"
     }
 
     private init() {
@@ -69,6 +74,7 @@ final class MustSeeUserStore: ObservableObject {
         self.manualVisits = savedManual.mapValues { Date(timeIntervalSince1970: $0) }
         let savedExcluded = UserDefaults.standard.stringArray(forKey: Keys.excluded) ?? []
         self.excludedAutoIDs = Set(savedExcluded)
+        self.coverAssetIDs = UserDefaults.standard.dictionary(forKey: Keys.coverAssets) as? [String: String] ?? [:]
 
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = appSupport.appendingPathComponent("Waytrace16/MustSeeCovers", isDirectory: true)
@@ -153,13 +159,19 @@ final class MustSeeUserStore: ObservableObject {
         return img
     }
 
-    func saveCustomCover(_ rawData: Data, for placeID: String) {
+    func saveCustomCover(_ rawData: Data, for placeID: String, assetID: String? = nil) {
         let maxSide: CGFloat = 1200
         guard let rendered = ImageDecoder.downsample(data: rawData, maxPixelSize: maxSide) else { return }
         guard let jpeg = rendered.jpegData(compressionQuality: 0.85) else { return }
         try? jpeg.write(to: coverURL(for: placeID), options: .atomic)
         coverCache[placeID] = rendered
         customCoverIDs.insert(placeID)
+        if let assetID, !assetID.isEmpty {
+            coverAssetIDs[placeID] = assetID
+        } else {
+            coverAssetIDs.removeValue(forKey: placeID)
+        }
+        UserDefaults.standard.set(coverAssetIDs, forKey: Keys.coverAssets)
         coverRevision &+= 1
     }
 
@@ -167,6 +179,8 @@ final class MustSeeUserStore: ObservableObject {
         try? FileManager.default.removeItem(at: coverURL(for: placeID))
         coverCache.removeValue(forKey: placeID)
         customCoverIDs.remove(placeID)
+        coverAssetIDs.removeValue(forKey: placeID)
+        UserDefaults.standard.set(coverAssetIDs, forKey: Keys.coverAssets)
         coverRevision &+= 1
     }
 
@@ -174,21 +188,19 @@ final class MustSeeUserStore: ObservableObject {
         var wishIDs: [String]
         var manualVisits: [String: Double]
         var excludedAutoIDs: [String]
+        /// 旧版备份：直接打包了封面图片数据。新版不再导出，只在恢复旧备份时用。
         var customCovers: [String: Data]?
+        /// 新版：只记相册标记（placeID → PHAsset.localIdentifier），恢复时从相册重取
+        var customCoverAssetIDs: [String: String]?
     }
 
     func exportBackupSnapshot() -> BackupSnapshot {
-        var covers: [String: Data] = [:]
-        for id in customCoverIDs {
-            if let data = try? Data(contentsOf: coverURL(for: id)) {
-                covers[id] = data
-            }
-        }
-        return BackupSnapshot(
+        BackupSnapshot(
             wishIDs: Array(wishIDs).sorted(),
             manualVisits: manualVisits.mapValues { $0.timeIntervalSince1970 },
             excludedAutoIDs: Array(excludedAutoIDs).sorted(),
-            customCovers: covers.isEmpty ? nil : covers
+            customCovers: nil,
+            customCoverAssetIDs: coverAssetIDs.isEmpty ? nil : coverAssetIDs
         )
     }
 
@@ -227,7 +239,8 @@ final class MustSeeUserStore: ObservableObject {
 
             if let covers = snapshot.customCovers {
                 let fm = FileManager.default
-                for oldID in customCoverIDs where covers[oldID] == nil {
+                let keep = Set(covers.keys).union(snapshot.customCoverAssetIDs.map { Array($0.keys) } ?? [])
+                for oldID in customCoverIDs where !keep.contains(oldID) {
                     try? fm.removeItem(at: coverURL(for: oldID))
                 }
                 coverCache.removeAll()
@@ -237,10 +250,54 @@ final class MustSeeUserStore: ObservableObject {
                     restoredIDs.insert(placeID)
                 }
                 customCoverIDs = restoredIDs
+                coverAssetIDs = snapshot.customCoverAssetIDs ?? [:]
+                UserDefaults.standard.set(coverAssetIDs, forKey: Keys.coverAssets)
+                coverRevision &+= 1
+            } else if let assetIDs = snapshot.customCoverAssetIDs {
+                // 新版备份只有相册标记：先清掉本机旧封面，标记对应的照片稍后从相册重取
+                let fm = FileManager.default
+                for oldID in customCoverIDs where assetIDs[oldID] == nil {
+                    try? fm.removeItem(at: coverURL(for: oldID))
+                }
+                coverCache.removeAll()
+                customCoverIDs = customCoverIDs.filter { assetIDs[$0] != nil }
+                coverAssetIDs = assetIDs
+                UserDefaults.standard.set(coverAssetIDs, forKey: Keys.coverAssets)
                 coverRevision &+= 1
             }
         }
         revision &+= 1
+
+        // 相册标记要等相册访问授权后才取得到；取不到的那张直接回落到 app 自带封面
+        if let assetIDs = snapshot.customCoverAssetIDs, !assetIDs.isEmpty {
+            Task { await restoreCoversFromAlbum(assetIDs, merge: merge) }
+        }
+    }
+
+    private func restoreCoversFromAlbum(_ assetIDs: [String: String], merge: Bool) async {
+        var status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if status == .notDetermined {
+            status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        }
+        guard status == .authorized || status == .limited else { return }
+        for (placeID, assetID) in assetIDs {
+            if merge, customCoverIDs.contains(placeID) { continue }
+            guard let data = await Self.loadAssetImageData(localIdentifier: assetID) else { continue }
+            saveCustomCover(data, for: placeID, assetID: assetID)
+        }
+    }
+
+    private static func loadAssetImageData(localIdentifier: String) async -> Data? {
+        let assets = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
+        guard let asset = assets.firstObject else { return nil }
+        return await withCheckedContinuation { continuation in
+            let options = PHImageRequestOptions()
+            options.isNetworkAccessAllowed = true
+            options.deliveryMode = .highQualityFormat
+            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+                continuation.resume(returning: data)
+            }
+        }
     }
 
     /// 彻底清空此生必去的心愿、手动打卡、排除记录与自定义封面
@@ -257,6 +314,8 @@ final class MustSeeUserStore: ObservableObject {
         }
         coverCache.removeAll()
         customCoverIDs.removeAll()
+        coverAssetIDs.removeAll()
+        UserDefaults.standard.removeObject(forKey: Keys.coverAssets)
         coverRevision &+= 1
         revision &+= 1
     }

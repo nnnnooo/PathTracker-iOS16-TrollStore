@@ -38,6 +38,16 @@ struct WaytraceLiveActivityWidget: Widget {
                                 .padding(.vertical, 5)
                                 .background(Color.indigo.opacity(0.85), in: Capsule())
                         }
+                    } else if context.state.isChargingLocked == true,
+                              let url = URL(string: "\(context.attributes.urlScheme)://charging-unlock") {
+                        Link(destination: url) {
+                            Label("解锁", systemImage: "battery.100.bolt")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.orange.opacity(0.85), in: Capsule())
+                        }
                     } else if let url = URL(string: "\(context.attributes.urlScheme)://locate") {
                         Link(destination: url) {
                             Label("检测", systemImage: "location.magnifyingglass")
@@ -144,6 +154,21 @@ private struct LockScreenActivityView: View {
                         .padding(.horizontal, 10)
                         .frame(height: 28)
                         .background(Color.indigo, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                } else if state.isChargingLocked == true,
+                          let url = URL(string: "\(context.attributes.urlScheme)://charging-unlock") {
+                    // 充电锁定保护中：一键「本次充电不再锁定」，拔线后自动复位
+                    Link(destination: url) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "battery.100.bolt")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("解锁")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(Color.orange, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                 } else if let url = URL(string: "\(context.attributes.urlScheme)://locate") {
                     Link(destination: url) {

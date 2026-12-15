@@ -883,7 +883,7 @@ struct WayJourneyCardView: View {
     @AppStorage("wt16.journey.route") private var routeID = ""
 
     private func formatKm(_ m: Double) -> String {
-        let km = Int((m / 1000.0).rounded())
+        let km = SafeNumber.int(m / 1000.0, rounding: .toNearestOrAwayFromZero)
         return NumberFormatter.localizedString(from: NSNumber(value: km), number: .decimal) + " 公里"
     }
 
@@ -1027,7 +1027,7 @@ struct WayJourneyDetailView: View {
     private var route: WayClassicRoute { WayClassicRoute.choose(id: routeID, distance: groundMeters) }
 
     private func formatKm(_ m: Double) -> String {
-        let km = Int((m / 1000.0).rounded())
+        let km = SafeNumber.int(m / 1000.0, rounding: .toNearestOrAwayFromZero)
         return NumberFormatter.localizedString(from: NSNumber(value: km), number: .decimal) + " 公里"
     }
 
@@ -1782,7 +1782,7 @@ private struct WayJourneyStopsList: View {
     let progress: WayJourneyProgress
 
     private func formatKm(_ m: Double) -> String {
-        let km = Int((m / 1000.0).rounded())
+        let km = SafeNumber.int(m / 1000.0, rounding: .toNearestOrAwayFromZero)
         return NumberFormatter.localizedString(from: NSNumber(value: km), number: .decimal) + " 公里"
     }
 

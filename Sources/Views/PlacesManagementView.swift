@@ -68,8 +68,8 @@ struct PlacesManagementView: View {
             }
             if !q.isEmpty {
                 let matchesName = item.name.localizedCaseInsensitiveContains(q)
-                let matchesKeywords = item.searchKeywords.localizedCaseInsensitiveContains(q)
-                let matchesNotes = item.noteKeywords.localizedCaseInsensitiveContains(q)
+                let matchesKeywords = PlaceMatch.searchableText(item.searchKeywords).localizedCaseInsensitiveContains(q)
+                let matchesNotes = PlaceMatch.searchableText(item.noteKeywords).localizedCaseInsensitiveContains(q)
                 let matchesCity = item.latestStay.city?.localizedCaseInsensitiveContains(q) ?? false
                 let matchesStreet = item.latestStay.street?.localizedCaseInsensitiveContains(q) ?? false
                 let matchesDistrict = item.latestStay.district?.localizedCaseInsensitiveContains(q) ?? false
@@ -389,7 +389,7 @@ struct PlacesManagementView: View {
                 return ("原名/关联", extra, false)
             }
         }
-        for line in item.noteKeywords.split(separator: "\n") {
+        for line in item.noteKeywords.split(separator: "\u{2028}") {
             let s = String(line)
             if s.localizedCaseInsensitiveContains(q) {
                 return ("备注", s, true)
@@ -433,7 +433,7 @@ struct PlacesManagementView: View {
         for rule in rules {
             let matching = stays.filter {
                 let d = fastMeters(lat1: rule.latitude, lon1: rule.longitude, lat2: $0.latitude, lon2: $0.longitude)
-                return d <= rule.radius || ($0.customName == rule.name && d <= max(rule.radius, 140))
+                return d <= rule.radius || (PlaceMatch.sameName(stay: $0, ruleName: rule.name) && d <= max(rule.radius, PlaceMatch.displaySameNameRadius))
             }
             let latest = matching.max(by: { $0.arrival < $1.arrival }) ?? Stay(
                 arrival: Date.distantPast,
@@ -479,7 +479,7 @@ struct PlacesManagementView: View {
             if buckets.contains(where: { b in
                 guard let rule = b.rule else { return false }
                 let d = fastMeters(lat1: rule.latitude, lon1: rule.longitude, lat2: stay.latitude, lon2: stay.longitude)
-                return d <= rule.radius || (stay.customName == rule.name && d <= max(rule.radius, 140))
+                return d <= rule.radius || (PlaceMatch.sameName(stay: stay, ruleName: rule.name) && d <= max(rule.radius, PlaceMatch.displaySameNameRadius))
             }) {
                 continue
             }
@@ -545,7 +545,7 @@ struct PlacesManagementView: View {
                     latestStay: b.latestStay,
                     stayIDs: b.stayIDs,
                     searchKeywords: b.keywords.joined(separator: "\n"),
-                    noteKeywords: b.noteKeywords.joined(separator: "\n"),
+                    noteKeywords: b.noteKeywords.joined(separator: "\u{2028}"),
                     rule: b.rule
                 )
             }

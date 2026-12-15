@@ -161,7 +161,7 @@ struct PassportView: View {
         } message: {
             Text("已切换为「\(chosenThemeAlertName ?? "")」皮色，之后可随时在「设置 → 护照样式」中更换。")
         }
-        .task(id: "\(store.stays.count)-\(store.chunks.count)-\(tagger.pendingCount)-\(dataRefreshToken)-\(borderOverrides.revision)") {
+        .task(id: "\(store.placesRevision)-\(store.chunks.count)-\(tagger.pendingCount)-\(dataRefreshToken)-\(borderOverrides.revision)") {
             let staysSnapshot = store.stays
             let chunksSnapshot = store.chunks
             let computed = await Task.detached(priority: .userInitiated) {

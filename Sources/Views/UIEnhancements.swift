@@ -707,7 +707,7 @@ struct PassportDataEditorSheet: View {
                     }
                 }
             }
-            .task(id: "\(store.stays.count)-\(borderOverrides.revision)") {
+            .task(id: "\(store.placesRevision)-\(borderOverrides.revision)") {
                 await reloadData()
             }
             .sheet(item: $activeSheet) { sheet in

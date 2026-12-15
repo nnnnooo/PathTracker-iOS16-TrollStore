@@ -236,6 +236,9 @@ struct StatsView: View {
                     WayMilestoneBadgeImageCache.shared.prewarmNow(requests: requests, size: size, scale: screenScale)
                     return (meters, p, f, m)
                 }.value
+                // ⚠️ detached 任务不可取消：`statsSignature` 变化会重启本 task，但不会中止在飞的后台计算。
+                // 旧一轮慢计算晚落地会把过期数据盖到统计页上，且徽章已按旧数据烘过。
+                guard !Task.isCancelled else { return }
                 cachedGroundMeters = computed.0
                 cachedPortrait = computed.1
                 cachedFirsts = computed.2
@@ -245,10 +248,12 @@ struct StatsView: View {
                     // 用真实奖牌场景强制离屏渲染一帧，把着色器编译/纹理上传吃掉，之后第一次开奖杯不再卡。
                     let leadStatus = mp.reached.first.flatMap { r in mp.all.first { $0.id == r.id } }
                         ?? mp.all.filter(\.isNext).max { $0.fraction < $1.fraction }
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 2_000_000_000)
-                        await Medal3DViewPool.shared.warmUp(with: leadStatus)
-                    }
+                    // ⚠️ 旧的 `Task { @MainActor in … }` 是非结构化任务，视图消失/任务取消后仍会执行，
+                    // 而 `warmUp` 内含主线程同步 `view.snapshot()`，会在用户滑到别的页面时卡一下。
+                    // 改成在本 task 内直接 await：随 `.task(id:)` 一起取消。
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    await Medal3DViewPool.shared.warmUp(with: leadStatus)
                 }
             }
             .fullScreenCover(item: $activeFullScreen, onDismiss: { activeFullScreen = nil }) { cover in
@@ -408,7 +413,7 @@ struct StatsView: View {
                     AxisGridLine()
                     AxisValueLabel {
                         if let v = val.as(Double.self) {
-                            Text("\(Int(v.rounded())) 公里")
+                            Text("\(SafeNumber.int(v, rounding: .toNearestOrAwayFromZero)) 公里")
                                 .font(.caption2)
                         }
                     }
@@ -442,7 +447,7 @@ struct StatsView: View {
                             Image(systemName: focus.mode.symbol)
                                 .font(.caption.weight(.bold))
                                 .foregroundColor(focus.mode.color)
-                            Text("\(Int((focus.ratio * 100).rounded()))%")
+                            Text("\(SafeNumber.int(focus.ratio * 100, rounding: .toNearestOrAwayFromZero))%")
                                 .font(.system(.title3, design: .rounded).weight(.bold))
                                 .monospacedDigit()
                         } else {
@@ -688,7 +693,7 @@ struct StatsView: View {
 
     private static func formatKm(_ km: Double) -> String {
         if km >= 10 {
-            return "\(formattedInt(Int(km.rounded()))) 公里"
+            return "\(formattedInt(SafeNumber.int(km, rounding: .toNearestOrAwayFromZero))) 公里"
         }
         return String(format: "%.1f 公里", km)
     }

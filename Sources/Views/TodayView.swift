@@ -51,9 +51,13 @@ struct TodayView: View {
     @State private var mapCenterUserToken = 0
     /// 苹果地图同款蓝点跟随开关（拖动地图自动解除）
     @State private var isFollowingUser = false
-    /// 手动合并停留多选模式（参考 Rond 合并到访记录）
-    @State private var isMergingStays = false
-    @State private var selectedMergeStayIDs: Set<UUID> = []
+    /// 时间线多选模式：停留与交通段都能勾选，支持按类型全选；「合并停留」收进这里
+    @State private var isSelecting = false
+    @State private var selectedStayIDs: Set<UUID> = []
+    /// 交通段按 chunk 记录（一条时间线交通段可能由多段同方式 chunk 合并而来）
+    @State private var selectedChunkIDs: Set<UUID> = []
+    @State private var showBatchModeDialog = false
+    @State private var showBatchDeleteConfirm = false
     @State private var cachedOnThisDayMemories: [MemoriesEngine.OnThisDayMemory] = []
     @State private var cachedReunionMoment: MemoriesEngine.ReunionMoment?
 
@@ -149,7 +153,7 @@ struct TodayView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
-                .padding(.bottom, (isToday && !isMergingStays) ? 24 : 84)
+                .padding(.bottom, (isToday && !isSelecting) ? 24 : 84)
             }
             .scrollIndicators(.hidden)
             .background(Color(.systemGroupedBackground))
@@ -160,38 +164,30 @@ struct TodayView: View {
                 // [第一轮修复] 收紧左右滑切天手势阈值并排除弹窗开启态，避免横向滚动「那年今日」或时间线照片条时误触发切天导致按钮点击失效
                 DragGesture(minimumDistance: 48)
                     .onEnded { value in
-                        guard !isMergingStays, activeSheet == nil, !showFullScreenMap else { return }
+                        guard !isSelecting, activeSheet == nil, !showFullScreenMap else { return }
                         let dx = value.translation.width, dy = value.translation.height
                         guard abs(dx) > 120, abs(dx) > abs(dy) * 2.8 else { return }
                         shift(by: dx > 0 ? -1 : 1)
                     }
             )
             .overlay(alignment: .bottom) {
-                if isMergingStays {
-                    HStack(spacing: 12) {
-                        Text("已选 \(selectedMergeStayIDs.count) 项")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundColor(.secondary)
-                            .monospacedDigit()
-                        Spacer()
-                        Button {
+                if isSelecting {
+                    HStack(spacing: 8) {
+                        selectionActionButton(title: "改方式", symbol: "arrow.triangle.2.circlepath", isEnabled: !selectedChunkIDs.isEmpty) {
+                            Haptics.selection()
+                            showBatchModeDialog = true
+                        }
+                        selectionActionButton(title: "合并", symbol: "arrow.triangle.merge", isEnabled: selectedStayIDs.count >= 2) {
                             Haptics.medium()
                             activeSheet = .mergeStays
-                        } label: {
-                            Label("合并 (\(selectedMergeStayIDs.count))", systemImage: "arrow.triangle.merge")
-                                .font(.subheadline.weight(.semibold))
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 10)
-                                .background(
-                                    selectedMergeStayIDs.count >= 2 ? Color.accentColor : Color(.tertiarySystemFill),
-                                    in: Capsule()
-                                )
-                                .foregroundColor(selectedMergeStayIDs.count >= 2 ? .white : .secondary)
                         }
-                        .disabled(selectedMergeStayIDs.count < 2)
+                        selectionActionButton(title: "删除", symbol: "trash", isEnabled: !selectedStayIDs.isEmpty || !selectedChunkIDs.isEmpty, isDestructive: true) {
+                            Haptics.warning()
+                            showBatchDeleteConfirm = true
+                        }
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
                     .background(.ultraThinMaterial, in: Capsule())
                     .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.75))
                     .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
@@ -273,20 +269,17 @@ struct TodayView: View {
                 case .newRecording:
                     NewRecordingSheet()
                 case .addVisit:
-                    AddVisitSheet()
+                    AddVisitSheet(initialDate: selectedDate)
                 case .move(let chunks):
                     MoveDetailSheet(chunks: chunks)
                 case .gpxShare(let item):
                     GPXActivityShareSheet(items: [item.url])
                 case .mergeStays:
                     MergeStaysSheet(
-                        stays: dayStays.filter { selectedMergeStayIDs.contains($0.id) },
+                        stays: dayStays.filter { selectedStayIDs.contains($0.id) },
                         onMerged: { merged, removedIDs in
                             engine.syncOpenStayAfterMerge(mergedStay: merged, removedIDs: removedIDs)
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                isMergingStays = false
-                                selectedMergeStayIDs.removeAll()
-                            }
+                            exitSelectionMode()
                         }
                     )
                     .environmentObject(store)
@@ -296,6 +289,20 @@ struct TodayView: View {
                 Button("好的", role: .cancel) {}
             } message: {
                 Text("地铁段与断档补出来的直线段已自动排除，只导出真实贴地的轨迹与飞行轨迹。")
+            }
+            .confirmationDialog("改成哪种交通方式？", isPresented: $showBatchModeDialog, titleVisibility: .visible) {
+                ForEach(MovementMode.allCases, id: \.rawValue) { mode in
+                    Button(mode.title) { applyBatchMode(mode) }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("已选 \(selectedCounts.moves) 条交通记录")
+            }
+            .confirmationDialog("确定删除所选内容吗？", isPresented: $showBatchDeleteConfirm, titleVisibility: .visible) {
+                Button("删除", role: .destructive) { deleteSelectedItems() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将删除 \(selectedCounts.stays) 个停留与 \(selectedCounts.moves) 条交通记录。删除前会自动留一份本地快照，可在设置里恢复。")
             }
             .fullScreenCover(isPresented: $showFullScreenMap) {
                 FullScreenDayMapView(
@@ -317,8 +324,9 @@ struct TodayView: View {
             }
             .onChange(of: selectedDate) { _ in
                 dayShareCardURL = nil
-                isMergingStays = false
-                selectedMergeStayIDs.removeAll()
+                isSelecting = false
+                selectedStayIDs.removeAll()
+                selectedChunkIDs.removeAll()
                 switch activeSheet {
                 case .move, .gpxShare, .mergeStays:
                     activeSheet = nil
@@ -384,6 +392,10 @@ struct TodayView: View {
                 if flag.claim() { cont.resume(returning: nil) }
             }
         }
+        // ⚠️ `withCheckedContinuation` 一定会 resume，取消拦不住它。
+        // 翻日期时旧 task 被取消后若仍写 @State，会把上一天的步数盖到新选中的日期上。
+        guard !Task.isCancelled else { return }
+        guard Calendar.current.isDate(date, inSameDayAs: selectedDate) else { return }
         daySteps = steps
     }
 
@@ -452,6 +464,28 @@ struct TodayView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.indigo)
+                .controlSize(.small)
+            }
+            .padding(14)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        } else if engine.isChargingLockedNow {
+            HStack(spacing: 12) {
+                Image(systemName: "battery.100.bolt")
+                    .font(.title2)
+                    .foregroundColor(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("充电锁定保护中").font(.subheadline.weight(.semibold))
+                    Text("正在充电且处于当前停留点，已冻结停留防止漂移；拔线或检测到乘车自动解除。")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+                Spacer(minLength: 8)
+                Button("解锁") {
+                    Haptics.medium()
+                    withAnimation { engine.setChargingLockSuppressed(true) }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
                 .controlSize(.small)
             }
             .padding(14)
@@ -800,12 +834,22 @@ struct TodayView: View {
 
     // MARK: - Map Card
 
+    /// 命中活跃地点规则的停留统一画在规则位置上：同一地点的多次到访不再出现两个标记
+    private var dayStayDisplayCoordinates: [UUID: CLLocationCoordinate2D] {
+        var result: [UUID: CLLocationCoordinate2D] = [:]
+        for stay in dayStays {
+            if let rule = store.placeRule(for: stay) { result[stay.id] = rule.coordinate }
+        }
+        return result
+    }
+
     private var mapCard: some View {
         ZStack(alignment: .bottomLeading) {
             DayRouteMapView(
                 chunks: dayChunks,
                 pendingPoints: todayPendingPoints,
                 stays: dayStays,
+                stayDisplayCoordinates: dayStayDisplayCoordinates,
                 currentLocation: isToday ? engine.currentLocation : nil,
                 dayKey: Calendar.current.startOfDay(for: selectedDate),
                 useFlatElevation: true,
@@ -816,7 +860,8 @@ struct TodayView: View {
                 isDebugSimulating: isDebugSimActive,
                 isDebugWalker: isDebugWalkerActive,
                 debugWalkerMoving: debugWalkerIsMoving,
-                debugWalkerSpeedKmh: debugWalkerSpeed
+                debugWalkerSpeedKmh: debugWalkerSpeed,
+                showsCompass: false
             )
 
             if dayChunks.isEmpty && dayStays.isEmpty && todayPendingPoints.isEmpty {
@@ -837,7 +882,7 @@ struct TodayView: View {
                         startsFullScreenReplay = false
                         showFullScreenMap = true
                     } label: {
-                        Label("查看地图", systemImage: "arrow.up.left.and.arrow.down.right")
+                        Label("地图", systemImage: "arrow.up.left.and.arrow.down.right")
                             .font(.footnote.weight(.semibold))
                             .foregroundColor(.primary)
                             .padding(.horizontal, 12)
@@ -1015,6 +1060,9 @@ struct TodayView: View {
                let previousMode = previous.first?.mode,
                let currentMode = chunks.first?.mode,
                previousMode == currentMode,
+               // 不同来源的轨迹不自动连成一段（导入的行车记录仪 ≠ app 自己记录的），
+               // 历史数据来源为空时按原逻辑合并
+               TrackChunkSource.isSame(previous.first?.sourceRaw, chunks.first?.sourceRaw),
                let prevEnd = previous.last?.endDate,
                let currStart = chunks.first?.startDate,
                currStart.timeIntervalSince(prevEnd) >= -60,
@@ -1036,31 +1084,17 @@ struct TodayView: View {
             let dist = cs.reduce(0) { $0 + $1.distance }
             return StintPhotoFetcher.MoveSpan(id: entry.id, start: s, end: e, distance: dist)
         }
-        let allSelected = !dayStays.isEmpty && selectedMergeStayIDs.count == dayStays.count
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                if isMergingStays {
-                    Text("已选择 \(selectedMergeStayIDs.count) 项")
+                if isSelecting {
+                    Text("已选择 \(selectedEntryCount(in: entries)) 项")
                         .font(.title3.bold())
                         .monospacedDigit()
                     Spacer()
-                    Button(allSelected ? "取消全选" : "全选") {
-                        Haptics.selection()
-                        if allSelected {
-                            selectedMergeStayIDs.removeAll()
-                        } else {
-                            selectedMergeStayIDs = Set(dayStays.map(\.id))
-                        }
-                    }
-                    .font(.subheadline)
-                    .foregroundColor(.accentColor)
-
+                    selectAllMenu(entries: entries)
                     Button("完成") {
                         Haptics.selection()
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            isMergingStays = false
-                            selectedMergeStayIDs.removeAll()
-                        }
+                        exitSelectionMode()
                     }
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(.accentColor)
@@ -1075,15 +1109,16 @@ struct TodayView: View {
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     }
-                    if dayStays.count >= 2 {
+                    if !entries.isEmpty {
                         Button {
                             Haptics.selection()
                             withAnimation(.easeInOut(duration: 0.2)) {
-                                isMergingStays = true
-                                selectedMergeStayIDs.removeAll()
+                                isSelecting = true
+                                selectedStayIDs.removeAll()
+                                selectedChunkIDs.removeAll()
                             }
                         } label: {
-                            Label("合并", systemImage: "arrow.triangle.merge")
+                            Label("选择", systemImage: "checklist")
                                 .font(.subheadline)
                                 .foregroundColor(.secondary)
                         }
@@ -1151,17 +1186,17 @@ struct TodayView: View {
                                 isLast: isLast,
                                 isPrivate: store.isCoordinatePrivate(stay.coordinate),
                                 nextIsMove: nextIsMove,
-                                isSelectionMode: isMergingStays,
-                                isSelected: selectedMergeStayIDs.contains(stay.id)
+                                isSelectionMode: isSelecting,
+                                isSelected: selectedStayIDs.contains(stay.id)
                             )
                             .contentShape(Rectangle())
                             .onTapGesture {
-                                if isMergingStays {
+                                if isSelecting {
                                     Haptics.selection()
-                                    if selectedMergeStayIDs.contains(stay.id) {
-                                        selectedMergeStayIDs.remove(stay.id)
+                                    if selectedStayIDs.contains(stay.id) {
+                                        selectedStayIDs.remove(stay.id)
                                     } else {
-                                        selectedMergeStayIDs.insert(stay.id)
+                                        selectedStayIDs.insert(stay.id)
                                     }
                                 } else {
                                     RootModalRouter.shared.presentStay(stay)
@@ -1170,7 +1205,14 @@ struct TodayView: View {
                         case .move(let chunks):
                             let prevIsMove = index > 0 && entries[index - 1].isMove
                             let nextIsMove = index + 1 < entries.count && entries[index + 1].isMove
-                            Button { activeSheet = .move(chunks) } label: {
+                            Button {
+                                if isSelecting {
+                                    Haptics.selection()
+                                    toggleMoveSelection(chunks)
+                                } else {
+                                    activeSheet = .move(chunks)
+                                }
+                            } label: {
                                 TimelineMoveRow(
                                     moveID: entry.id,
                                     chunks: chunks,
@@ -1179,17 +1221,209 @@ struct TodayView: View {
                                     isFirst: isFirst,
                                     isLast: isLast,
                                     prevIsMove: prevIsMove,
-                                    nextIsMove: nextIsMove
+                                    nextIsMove: nextIsMove,
+                                    isSelectionMode: isSelecting,
+                                    isSelected: isMoveEntrySelected(chunks)
                                 )
                             }
                             .buttonStyle(PressableStyle())
-                            .opacity(isMergingStays ? 0.4 : 1)
-                            .disabled(isMergingStays)
                         }
                     }
                 }
             }
         }
+    }
+
+    // MARK: - Timeline Multi-Select
+
+    /// 一条交通段（可能由多段同方式 chunk 合并而来）是否整条被选中
+    private func isMoveEntrySelected(_ chunks: [TrackChunk]) -> Bool {
+        !chunks.isEmpty && chunks.allSatisfy { selectedChunkIDs.contains($0.id) }
+    }
+
+    private func toggleMoveSelection(_ chunks: [TrackChunk]) {
+        let ids = chunks.map(\.id)
+        if isMoveEntrySelected(chunks) {
+            selectedChunkIDs.subtract(ids)
+        } else {
+            selectedChunkIDs.formUnion(ids)
+        }
+    }
+
+    /// 已选条目数（停留 + 交通段，按时间线条目计，不是按 chunk 计）
+    private func selectedEntryCount(in entries: [TimelineEntry]) -> Int {
+        var count = 0
+        for entry in entries {
+            switch entry {
+            case .stay(let s):
+                if selectedStayIDs.contains(s.id) { count += 1 }
+            case .move(let cs):
+                if isMoveEntrySelected(cs) { count += 1 }
+            }
+        }
+        return count
+    }
+
+    /// 弹窗文案用的已选条目数
+    private var selectedCounts: (stays: Int, moves: Int) {
+        var stays = 0
+        var moves = 0
+        for entry in timelineEntries {
+            switch entry {
+            case .stay(let s):
+                if selectedStayIDs.contains(s.id) { stays += 1 }
+            case .move(let cs):
+                if isMoveEntrySelected(cs) { moves += 1 }
+            }
+        }
+        return (stays, moves)
+    }
+
+    private struct MoveModeGroup: Identifiable {
+        let mode: MovementMode
+        let chunkLists: [[TrackChunk]]
+        var id: String { mode.rawValue }
+        var entryCount: Int { chunkLists.count }
+        var chunkIDs: Set<UUID> { Set(chunkLists.flatMap { $0.map(\.id) }) }
+    }
+
+    /// 当天出现的交通方式及其时间线条目（供「按类型全选」使用）
+    private func moveModeGroups(in entries: [TimelineEntry]) -> [MoveModeGroup] {
+        var map: [MovementMode: [[TrackChunk]]] = [:]
+        for entry in entries {
+            guard case .move(let cs) = entry, let mode = cs.first?.mode else { continue }
+            map[mode, default: []].append(cs)
+        }
+        return MovementMode.allCases.compactMap { mode in
+            guard let lists = map[mode], !lists.isEmpty else { return nil }
+            return MoveModeGroup(mode: mode, chunkLists: lists)
+        }
+    }
+
+    private func moveEntries(in entries: [TimelineEntry]) -> [[TrackChunk]] {
+        entries.compactMap { entry in
+            if case .move(let cs) = entry { return cs } else { return nil }
+        }
+    }
+
+    private func selectAllMenu(entries: [TimelineEntry]) -> some View {
+        let stayIDs = Set(dayStays.map(\.id))
+        let moves = moveEntries(in: entries)
+        let moveIDs = Set(moves.flatMap { $0.map(\.id) })
+        let groups = moveModeGroups(in: entries)
+        return Menu {
+            Button {
+                Haptics.selection()
+                selectedStayIDs = stayIDs
+                selectedChunkIDs = moveIDs
+            } label: {
+                Label("全选全部", systemImage: "checklist")
+            }
+            if !stayIDs.isEmpty {
+                Button {
+                    Haptics.selection()
+                    selectedStayIDs = stayIDs
+                } label: {
+                    Label("全选停留（\(stayIDs.count)）", systemImage: "mappin.and.ellipse")
+                }
+            }
+            if !moves.isEmpty {
+                Button {
+                    Haptics.selection()
+                    selectedChunkIDs = moveIDs
+                } label: {
+                    Label("全选交通段（\(moves.count)）", systemImage: "point.topleft.down.curvedto.point.bottomright.up")
+                }
+            }
+            if !groups.isEmpty {
+                Divider()
+                ForEach(groups) { group in
+                    Button {
+                        Haptics.selection()
+                        selectedChunkIDs.formUnion(group.chunkIDs)
+                    } label: {
+                        Label("全选\(group.mode.title)（\(group.entryCount)）", systemImage: group.mode.symbol)
+                    }
+                }
+            }
+            Divider()
+            Button {
+                Haptics.selection()
+                selectedStayIDs.removeAll()
+                selectedChunkIDs.removeAll()
+            } label: {
+                Label("取消全选", systemImage: "xmark.circle")
+            }
+        } label: {
+            Label("全选", systemImage: "chevron.down.circle")
+                .font(.subheadline)
+                .foregroundColor(.accentColor)
+        }
+    }
+
+    @ViewBuilder
+    private func selectionActionButton(
+        title: String,
+        symbol: String,
+        isEnabled: Bool,
+        isDestructive: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            // 固定 13pt：多选栏是三个按钮并排，跟随系统字号放大就会把文字挤成「改交…」
+            Label(title, systemImage: symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    isEnabled ? (isDestructive ? Color.red : Color.accentColor) : Color(.tertiarySystemFill),
+                    in: Capsule()
+                )
+                .foregroundColor(isEnabled ? .white : .secondary)
+        }
+        .disabled(!isEnabled)
+    }
+
+    private func exitSelectionMode() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isSelecting = false
+            selectedStayIDs.removeAll()
+            selectedChunkIDs.removeAll()
+        }
+    }
+
+    /// 批量把选中的轨迹段改成同一种交通方式
+    private func applyBatchMode(_ mode: MovementMode) {
+        let ids = selectedChunkIDs
+        guard !ids.isEmpty else { return }
+        Haptics.success()
+        for id in ids {
+            store.updateChunkMode(id: id, mode: mode)
+        }
+        exitSelectionMode()
+    }
+
+    /// 批量删除选中的停留与轨迹段（删除前留一份本地快照）
+    private func deleteSelectedItems() {
+        let stayIDs = selectedStayIDs
+        let chunkIDs = selectedChunkIDs
+        guard !stayIDs.isEmpty || !chunkIDs.isEmpty else { return }
+        Haptics.success()
+        if stayIDs.count + chunkIDs.count >= 2 {
+            store.createAutoBackup(reason: .beforeBatchDelete, skipIfEmpty: true)
+        }
+        if !stayIDs.isEmpty {
+            store.deleteStays(ids: stayIDs, createAutoBackup: false)
+            for id in stayIDs {
+                engine.handleDeletedStay(id: id)
+            }
+        }
+        for id in chunkIDs {
+            store.deleteChunk(id: id)
+        }
+        exitSelectionMode()
     }
 
     // MARK: - Reunion & On This Day & Share
@@ -1329,6 +1563,7 @@ struct TodayView: View {
         }
         guard let url = GPXExporter.exportGPX(
             chunks: groundChunks,
+            stays: dayStays,
             fileName: GPXExporter.dayFileName(selectedDate, prefix: "Waytrace")
         ) else {
             showNoTrackAlert = true
@@ -1375,6 +1610,24 @@ private struct TimelineRailLine: View {
             }
         }
         .frame(width: TimelineRail.width)
+    }
+}
+
+/// 供 `onPartial` 这类非结构化回调读取「外层 task 是否已取消」的标志。
+/// ⚠️ 在 `Task { @MainActor in … }` 内部读 `Task.isCancelled` 恒为 false ——
+/// 那是一个**新建的非结构化任务**，永远不会继承外层 task 的取消，
+/// 于是闸门形同虚设，每批缩略图仍会往已销毁视图的 `@State photos` 写入。
+private final class TaskCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock(); cancelled = true; lock.unlock()
     }
 }
 
@@ -1573,11 +1826,17 @@ private struct TimelineStayRow: View {
             try? await Task.sleep(nanoseconds: 140_000_000)
             guard !Task.isCancelled else { return }
             // 分批渐进：每批缩略图出来就先显示，不用等 36 张全部拉完
-            photos = await StintPhotoFetcher.shared.stayPhotoItems(for: stay, among: dayStays) { partial in
-                Task { @MainActor in
-                    guard !Task.isCancelled else { return }
-                    photos = partial
+            let cancelFlag = TaskCancelFlag()
+            await withTaskCancellationHandler {
+                photos = await StintPhotoFetcher.shared.stayPhotoItems(for: stay, among: dayStays) { partial in
+                    guard !cancelFlag.isCancelled else { return }
+                    Task { @MainActor in
+                        guard !cancelFlag.isCancelled else { return }
+                        photos = partial
+                    }
                 }
+            } onCancel: {
+                cancelFlag.cancel()
             }
         }
     }
@@ -1609,6 +1868,8 @@ private struct TimelineMoveRow: View {
     let isLast: Bool
     var prevIsMove: Bool = false
     var nextIsMove: Bool = false
+    var isSelectionMode: Bool = false
+    var isSelected: Bool = false
     @State private var photos: [PhotoPreviewItem] = []
 
     private var mode: MovementMode { chunks.first?.mode ?? .unknown }
@@ -1633,6 +1894,11 @@ private struct TimelineMoveRow: View {
             )
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
+                    if isSelectionMode {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundColor(isSelected ? .accentColor : Color(.tertiaryLabel))
+                    }
                     Image(systemName: mode.symbol)
                         .font(.caption.weight(.bold))
                         .foregroundColor(mode.color)
@@ -1660,7 +1926,9 @@ private struct TimelineMoveRow: View {
                                     .frame(width: 56, height: 56)
                                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                     .onTapGesture {
-                                        PhotoLightboxPresenter.present(items: photos, startIndex: idx)
+                                        if !isSelectionMode {
+                                            PhotoLightboxPresenter.present(items: photos, startIndex: idx)
+                                        }
                                     }
                             }
                         }
@@ -1671,6 +1939,10 @@ private struct TimelineMoveRow: View {
             .padding(.trailing, 14)
             .padding(.top, prevIsMove ? 3 : 8)
             .padding(.bottom, nextIsMove ? 3 : 8)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(isSelected ? Color.accentColor.opacity(0.10) : Color.clear)
+            )
         }
         .frame(minHeight: (prevIsMove || nextIsMove) ? 36 : 44)
         .task(id: photoTaskKey) {
@@ -1844,13 +2116,14 @@ private struct TimelineNowRing: UIViewRepresentable {
 
 private struct MoveDetailSheet: View {
     @EnvironmentObject private var store: DataStore
+    @EnvironmentObject private var engine: LocationEngine
     @Environment(\.dismiss) private var dismiss
 
     let chunks: [TrackChunk]
     @State private var selectedMode: MovementMode
     @State private var showDeleteConfirm = false
-    @State private var mapResetToken = 0
     @State private var movePhotos: [PhotoPreviewItem] = []
+    @State private var showMoveFullScreen = false
 
     init(chunks: [TrackChunk]) {
         self.chunks = chunks
@@ -1970,27 +2243,30 @@ private struct MoveDetailSheet: View {
                     // 1. 圆角路线地图卡片（无轨迹的仅停留交通段不显示空地图）
                     if hasTrack {
                         ZStack(alignment: .topTrailing) {
-                            DayRouteMapView( // audit-ignore: 移动详情弹窗切换交通方式/重置视角专用
+                            DayRouteMapView( // audit-ignore: 移动详情弹窗切换交通方式预览专用
                                 chunks: previewChunks,
                                 pendingPoints: [],
                                 stays: mapEndpointStays,
-                                currentLocation: nil
+                                currentLocation: nil,
+                                showsCompass: false
                             )
-                            .id("\(selectedMode.rawValue)-\(mapResetToken)")
+                            .id(selectedMode.rawValue)
                             .frame(height: 245)
                             .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
 
                             Button {
                                 Haptics.selection()
-                                mapResetToken &+= 1
+                                showMoveFullScreen = true
                             } label: {
-                                Image(systemName: "location")
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundColor(.primary)
                                     .frame(width: 38, height: 38)
                                     .background(.ultraThinMaterial, in: Circle())
                                     .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("全屏查看地图")
                             .padding(12)
                         }
                     }
@@ -2203,6 +2479,20 @@ private struct MoveDetailSheet: View {
             }
         }
         .presentationDragIndicator(.visible)
+        .fullScreenCover(isPresented: $showMoveFullScreen) {
+            // 传预览副本（未确认的交通方式），因此必须只读：全屏的「撤销」会把快照整段写回数据库。
+            FullScreenDayMapView(
+                date: startDate,
+                chunks: previewChunks,
+                stays: mapEndpointStays,
+                pendingPoints: [],
+                currentLocation: nil,
+                allowsEditing: false,
+                onClose: { showMoveFullScreen = false }
+            )
+            .environmentObject(store)
+            .environmentObject(engine)
+        }
     }
 
     private func metricRow(_ label: String, _ value: String) -> some View {
@@ -2282,6 +2572,12 @@ private struct TodayCalendarSheet: View {
 
     @State private var displayedMonth: Date
     @State private var showingMonthYearPicker = false
+    /// 月份翻页用原生分页：中间页永远是当前月，左右两页是上/下月，滑到头就整体平移一格
+    @State private var page: MonthPage = .current
+
+    private enum MonthPage: Int, Hashable {
+        case previous, current, next
+    }
 
     private let cal = Calendar.current
     private let weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
@@ -2300,14 +2596,24 @@ private struct TodayCalendarSheet: View {
         displayedMonth < currentMonthStart
     }
 
+    private var previousMonth: Date {
+        cal.date(byAdding: .month, value: -1, to: displayedMonth) ?? displayedMonth
+    }
+
+    /// 已经是最新月时返回 nil，右侧页直接复用当前月（滑过去也看不出变化）
+    private var nextMonth: Date? {
+        guard let next = cal.date(byAdding: .month, value: 1, to: displayedMonth), next <= currentMonthStart else { return nil }
+        return next
+    }
+
     private var monthTitle: String {
         Formatters.string(displayedMonth, format: "yyyy年M月")
     }
 
     /// 固定补齐 42 格（6 行 × 7 列），确保不同天数的月份高度完全一致，年月标题永不上下跳动
-    private var daysInGrid: [Date?] {
-        guard let range = cal.range(of: .day, in: .month, for: displayedMonth),
-              let firstDay = cal.date(from: cal.dateComponents([.year, .month], from: displayedMonth)) else {
+    private func daysInGrid(for month: Date) -> [Date?] {
+        guard let range = cal.range(of: .day, in: .month, for: month),
+              let firstDay = cal.date(from: cal.dateComponents([.year, .month], from: month)) else {
             return Array(repeating: nil, count: 42)
         }
         let firstWeekday = cal.component(.weekday, from: firstDay)
@@ -2323,15 +2629,15 @@ private struct TodayCalendarSheet: View {
         return items
     }
 
-    private var monthDayDots: [Date: [Color]] {
-        guard let monthEnd = cal.date(byAdding: .month, value: 1, to: displayedMonth) else { return [:] }
+    private func monthDayDots(for month: Date) -> [Date: [Color]] {
+        guard let monthEnd = cal.date(byAdding: .month, value: 1, to: month) else { return [:] }
         var stayCatsByDay: [Date: [(key: String, color: Color)]] = [:]
 
         for stay in store.stays {
             let dep = stay.departure ?? Date()
-            guard dep >= displayedMonth && stay.arrival < monthEnd else { continue }
-            let clampedStart = max(cal.startOfDay(for: stay.arrival), displayedMonth)
-            let clampedEnd = min(cal.startOfDay(for: dep), cal.date(byAdding: .day, value: -1, to: monthEnd) ?? displayedMonth)
+            guard dep >= month && stay.arrival < monthEnd else { continue }
+            let clampedStart = max(cal.startOfDay(for: stay.arrival), month)
+            let clampedEnd = min(cal.startOfDay(for: dep), cal.date(byAdding: .day, value: -1, to: monthEnd) ?? month)
             var day = clampedStart
             let key = stay.isLandmark ? "landmark" : "cat_\(stay.categoryRaw ?? "other")"
             let color = stay.categoryDisplayTint
@@ -2347,9 +2653,9 @@ private struct TodayCalendarSheet: View {
         }
 
         for chunk in store.chunks {
-            guard chunk.endDate >= displayedMonth && chunk.startDate < monthEnd else { continue }
+            guard chunk.endDate >= month && chunk.startDate < monthEnd else { continue }
             let day = cal.startOfDay(for: chunk.startDate)
-            guard day >= displayedMonth && day < monthEnd else { continue }
+            guard day >= month && day < monthEnd else { continue }
             if stayCatsByDay[day] == nil {
                 var list = stayCatsByDay[day, default: []]
                 let key = "move_\(chunk.mode.rawValue)"
@@ -2364,9 +2670,6 @@ private struct TodayCalendarSheet: View {
     }
 
     var body: some View {
-        let dotsMap = monthDayDots
-        let todayStart = cal.startOfDay(for: Date())
-        let selectedStart = cal.startOfDay(for: selectedDate)
         let columns = Array(repeating: GridItem(.flexible(), spacing: 0), count: 7)
 
         VStack(spacing: 10) {
@@ -2454,66 +2757,30 @@ private struct TodayCalendarSheet: View {
                         .frame(height: 16)
                         .padding(.horizontal, 10)
 
-                        LazyVGrid(columns: columns, spacing: 4) {
-                            ForEach(Array(daysInGrid.enumerated()), id: \.offset) { _, day in
-                                if let day {
-                                    let dayStart = cal.startOfDay(for: day)
-                                    let isFuture = dayStart > todayStart
-                                    let isSelected = dayStart == selectedStart
-                                    let isTodayCell = dayStart == todayStart
-                                    let colors = isFuture ? [] : (dotsMap[dayStart] ?? [])
-
-                                    Button {
-                                        Haptics.selection()
-                                        selectedDate = day
-                                        dismiss()
-                                    } label: {
-                                        VStack(spacing: 2) {
-                                            ZStack {
-                                                if isSelected {
-                                                    Circle()
-                                                        .fill(Color.accentColor.opacity(0.18))
-                                                        .frame(width: 32, height: 32)
-                                                }
-                                                Text("\(cal.component(.day, from: day))")
-                                                    .font(.system(size: 17, weight: isSelected ? .semibold : .regular, design: .rounded))
-                                                    .monospacedDigit()
-                                                    .foregroundColor(
-                                                        isFuture ? Color(.quaternaryLabel) :
-                                                        (isSelected || isTodayCell ? .accentColor : .primary)
-                                                    )
-                                            }
-                                            .frame(height: 32)
-
-                                            dayDotsRow(colors: colors)
-                                                .frame(height: 10)
-                                        }
-                                        .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(isFuture)
-                                } else {
-                                    Color.clear.frame(height: 44)
-                                }
-                            }
+                        // 原生分页：月份网格跟着手指滑动，松手后整月翻过去
+                        TabView(selection: $page) {
+                            monthGrid(for: previousMonth)
+                                .tag(MonthPage.previous)
+                            monthGrid(for: displayedMonth)
+                                .tag(MonthPage.current)
+                            monthGrid(for: nextMonth ?? displayedMonth)
+                                .tag(MonthPage.next)
                         }
-                        .padding(.horizontal, 10)
-                    }
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 24)
-                            .onEnded { value in
-                                let dx = value.translation.width
-                                let dy = value.translation.height
-                                guard abs(dx) > 40, abs(dx) > abs(dy) * 1.4 else { return }
-                                if dx < 0 {
-                                    shiftMonth(by: 1)
-                                } else {
-                                    shiftMonth(by: -1)
-                                }
+                        .tabViewStyle(.page(indexDisplayMode: .never))
+                        .frame(height: 284)
+                        .onChange(of: page) { newValue in
+                            guard newValue != .current else { return }
+                            let target = newValue == .next ? nextMonth : previousMonth
+                            // 滑到上/下月后把中间页内容换成那一月，再无动画跳回中间页：画面完全一致，可以无限翻
+                            var transaction = Transaction()
+                            transaction.disablesAnimations = true
+                            withTransaction(transaction) {
+                                if let target { displayedMonth = target }
+                                page = .current
                             }
-                    )
+                            Haptics.selection()
+                        }
+                    }
                 }
             }
             .frame(height: 308, alignment: .top)
@@ -2529,6 +2796,58 @@ private struct TodayCalendarSheet: View {
         }
         .presentationDetents([.height(426)])
         .presentationDragIndicator(.visible)
+    }
+
+    private func monthGrid(for month: Date) -> some View {
+        let dotsMap = monthDayDots(for: month)
+        let todayStart = cal.startOfDay(for: Date())
+        let selectedStart = cal.startOfDay(for: selectedDate)
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 0), count: 7)
+        return LazyVGrid(columns: columns, spacing: 4) {
+            ForEach(Array(daysInGrid(for: month).enumerated()), id: \.offset) { _, day in
+                if let day {
+                    let dayStart = cal.startOfDay(for: day)
+                    let isFuture = dayStart > todayStart
+                    let isSelected = dayStart == selectedStart
+                    let isTodayCell = dayStart == todayStart
+                    let colors = isFuture ? [] : (dotsMap[dayStart] ?? [])
+
+                    Button {
+                        Haptics.selection()
+                        selectedDate = day
+                        dismiss()
+                    } label: {
+                        VStack(spacing: 2) {
+                            ZStack {
+                                if isSelected {
+                                    Circle()
+                                        .fill(Color.accentColor.opacity(0.18))
+                                        .frame(width: 32, height: 32)
+                                }
+                                Text("\(cal.component(.day, from: day))")
+                                    .font(.system(size: 17, weight: isSelected ? .semibold : .regular, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundColor(
+                                        isFuture ? Color(.quaternaryLabel) :
+                                        (isSelected || isTodayCell ? .accentColor : .primary)
+                                    )
+                            }
+                            .frame(height: 32)
+
+                            dayDotsRow(colors: colors)
+                                .frame(height: 10)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isFuture)
+                } else {
+                    Color.clear.frame(height: 44)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
     }
 
     @ViewBuilder

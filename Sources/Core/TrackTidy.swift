@@ -213,7 +213,7 @@ enum TrackTidy {
                         guard slice.count > 1 else { continue }
                         let mode = modes.last { $0.0 <= slice[0].timestamp }?.1 ?? modes[0].1
                         guard mode == .flying || TrackPoint.distance(of: slice) >= 15 else { continue }
-                        insertChunks.append(TrackChunk(points: slice, mode: mode, tripID: tripID))
+                        insertChunks.append(TrackChunk(points: slice, mode: mode, tripID: tripID, sourceRaw: run[0].chunk.sourceRaw))
                     }
                 }
                 let startDate = run.first?.chunk.startDate ?? points.first?.timestamp ?? Date()

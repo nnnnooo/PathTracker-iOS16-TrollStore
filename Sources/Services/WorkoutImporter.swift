@@ -95,7 +95,7 @@ enum WorkoutImporter {
                 for start in stride(from: 0, to: part.count, by: 400) {
                     let slice = Array(part[max(0, start - 1)..<min(start + 400, part.count)])
                     guard slice.count > 1 else { continue }
-                    let chunk = TrackChunk(points: slice, mode: movementMode, tripID: nil)
+                    let chunk = TrackChunk(points: slice, mode: movementMode, tripID: nil, sourceRaw: TrackChunkSource.workoutImport)
                     newChunks.append(chunk)
                     result.distance += chunk.distance
                 }

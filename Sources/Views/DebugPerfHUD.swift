@@ -186,6 +186,10 @@ final class DebugPerfMonitor: ObservableObject {
     private var latestFPS: Int = 60
     private var latestMaxFrameMs: Double = 16.7
     private var latestDroppedFrames5s: Int = 0
+    /// 各 kind 上一次耗时打点的时间，用于限流（高频回调不刷屏）
+    private var lastTimingLogAt: [String: CFAbsoluteTime] = [:]
+    /// 最近一次 Tab 切换 / 子页进入的起点，等下一帧 DisplayLink 回调结算「切到首帧」的耗时
+    private var pendingSwitch: (kind: String, label: String, startedAt: CFAbsoluteTime)?
 
     private var sampleTimer: Timer?
     private var pushTimer: Timer?
@@ -226,8 +230,19 @@ final class DebugPerfMonitor: ObservableObject {
         appendLog(kind: kind, detail: detail)
     }
 
+    /// 限流耗时打点：同一 kind 在 minInterval 秒内最多记一条，避免后台定位/相册扫描这类高频回调刷屏。
+    @discardableResult
+    func logTimingThrottled(_ kind: String, _ detail: String, minInterval: TimeInterval = 3.0) -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        if let last = lastTimingLogAt[kind], now - last < minInterval { return false }
+        lastTimingLogAt[kind] = now
+        appendLog(kind: kind, detail: detail)
+        return true
+    }
+
     func setTab(_ name: String) {
         currentTabName = name
+        pendingSwitch = (kind: "切换耗时", label: "切到「\(name)」", startedAt: CFAbsoluteTimeGetCurrent())
         lastTapCluster = nil
         if snapshot.currentPage != currentPageLabel {
             snapshot.currentPage = currentPageLabel
@@ -241,6 +256,7 @@ final class DebugPerfMonitor: ObservableObject {
             if pageStack.count > 4 { pageStack.removeFirst() }
         }
         pagePeakMemoryMB[name] = max(pagePeakMemoryMB[name] ?? 0, snapshot.memoryMB)
+        pendingSwitch = (kind: "进页耗时", label: "进入「\(name)」", startedAt: CFAbsoluteTimeGetCurrent())
         lastTapCluster = nil
         snapshot.currentPage = currentPageLabel
     }
@@ -493,6 +509,18 @@ final class DebugPerfMonitor: ObservableObject {
 
     @objc private func onDisplayLink(_ link: CADisplayLink) {
         let ts = link.timestamp
+        // 结算最近一次 Tab 切换 / 子页进入到「下一帧」的耗时：主线程被切换同步工作阻塞时这里会明显变长
+        if let pending = pendingSwitch {
+            pendingSwitch = nil
+            let switchMs = (CFAbsoluteTimeGetCurrent() - pending.startedAt) * 1000.0
+            if switchMs >= 120 {
+                logTimingThrottled(
+                    pending.kind,
+                    String(format: "%.0fms · %@ · FPS %d", switchMs, pending.label, latestFPS),
+                    minInterval: 0.5
+                )
+            }
+        }
         if lastFrameTimestamp > 0 {
             let dtMs = (ts - lastFrameTimestamp) * 1000.0
             if dtMs > recentMaxFrameMs { recentMaxFrameMs = dtMs }

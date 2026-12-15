@@ -16,8 +16,10 @@ struct TrackChunk: Identifiable, Hashable, Sendable {
     var modeRaw: String
     var tripID: UUID?
     var pointsData: Data
+    /// 轨迹来源（见 `TrackChunkSource`）。不同来源的轨迹不会被自动连成一段；nil 表示历史数据。
+    var sourceRaw: String?
 
-    init(id: UUID = UUID(), points: [TrackPoint], mode: MovementMode, tripID: UUID? = nil) {
+    init(id: UUID = UUID(), points: [TrackPoint], mode: MovementMode, tripID: UUID? = nil, sourceRaw: String? = nil) {
         self.id = id
         self.startDate = points.first?.timestamp ?? Date()
         self.endDate = points.last?.timestamp ?? Date()
@@ -30,6 +32,7 @@ struct TrackChunk: Identifiable, Hashable, Sendable {
         self.minLongitude = points.map(\.longitude).min() ?? 0
         self.maxLongitude = points.map(\.longitude).max() ?? 0
         self.pointsData = TrackCodec.encode(points)
+        self.sourceRaw = sourceRaw
     }
 
     init(
@@ -44,7 +47,8 @@ struct TrackChunk: Identifiable, Hashable, Sendable {
         maxLongitude: Double,
         modeRaw: String,
         tripID: UUID? = nil,
-        pointsData: Data
+        pointsData: Data,
+        sourceRaw: String? = nil
     ) {
         self.id = id
         self.startDate = startDate
@@ -58,6 +62,7 @@ struct TrackChunk: Identifiable, Hashable, Sendable {
         self.modeRaw = modeRaw
         self.tripID = tripID
         self.pointsData = pointsData
+        self.sourceRaw = sourceRaw
     }
 
     /// 仅停留模式专用的无轨迹点交通段（pointCount = 0，不在地图绘制乱线，时间线仅展示交通图标与时长）
@@ -67,7 +72,8 @@ struct TrackChunk: Identifiable, Hashable, Sendable {
         endDate: Date,
         mode: MovementMode,
         distance: Double = 0,
-        tripID: UUID? = nil
+        tripID: UUID? = nil,
+        sourceRaw: String? = nil
     ) {
         self.id = id
         self.startDate = startDate
@@ -81,6 +87,7 @@ struct TrackChunk: Identifiable, Hashable, Sendable {
         self.modeRaw = mode.rawValue
         self.tripID = tripID
         self.pointsData = Data()
+        self.sourceRaw = sourceRaw
     }
 
     var mode: MovementMode { MovementMode(rawValue: modeRaw) ?? .unknown }
@@ -89,6 +96,22 @@ struct TrackChunk: Identifiable, Hashable, Sendable {
     var duration: TimeInterval { max(0, endDate.timeIntervalSince(startDate)) }
     var averageSpeed: Double { duration > 0 ? distance / duration : 0 }
     var maxSpeed: Double { points.map(\.speed).max() ?? averageSpeed }
+}
+
+/// 轨迹切片来源：不同来源的轨迹不会被自动连成一段（时间线合并、地图连线都按来源区分）。
+enum TrackChunkSource {
+    /// app 自己记录的
+    static let recording = "recording"
+    /// GPX / CSV 导入的
+    static let gpxImport = "gpx_import"
+    /// 运动记录（Workout）导入的
+    static let workoutImport = "workout_import"
+
+    /// 两条轨迹是否属于同一来源。历史数据（nil）按"来源未知"处理，不阻止合并。
+    static func isSame(_ lhs: String?, _ rhs: String?) -> Bool {
+        guard let lhs, let rhs else { return true }
+        return lhs == rhs
+    }
 }
 
 enum TagState: Int, Sendable {
@@ -895,5 +918,62 @@ enum Formatters {
 
     static func weekdaySubtitle(_ date: Date) -> String {
         string(date, format: "yyyy年 · EEEE")
+    }
+}
+
+/// 「同名地点」判据的唯一出口。
+///
+/// 展示层（地点管理页 / 地点地图）与备份合并层各用一套名称口径，**不要混用**：
+/// - 展示层 `displayName(of:)`：只认 customName → placeName。
+/// - 备份合并层 `canonicalName(of:)`：customName → placeName → street → city。
+/// 距离上限同样按用途各自保留。
+enum PlaceMatch {
+    /// 展示层「同名也归入该规则」的距离上限（米）：规则半径更小时按它放宽。
+    static let displaySameNameRadius: Double = 140
+    /// 备份合并接续进行中停留的同名距离上限（米）。
+    static let mergeSameNameRadius: Double = 300
+
+    /// 停留的规范名称（备份合并层）：按 customName → placeName → street → city 取第一个非空值。
+    /// 不能用 `displayName`：四个字段都为空时它回退成常量「未知地点」，
+    /// 会把两个毫不相干的未命名地点判成同名。
+    static func canonicalName(of stay: Stay) -> String? {
+        for candidate in [stay.customName, stay.placeName, stay.street, stay.city] {
+            guard let name = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { continue }
+            return name
+        }
+        return nil
+    }
+
+    /// 停留的展示名称（展示层）：只认 customName → placeName，**不认 street / city**。
+    /// 街道名与城市名是「面」而不是「点」：规则名恰为某条街道或某座城市时，
+    /// 用它们判同名会把该街道/城市 140m 内所有毫不相干的停留都并进同一个规则桶。
+    /// 合并层仍用四字段口径（接续宁可宽一点，否则同地点的进行中停留会断成两条）。
+    static func displayName(of stay: Stay) -> String? {
+        for candidate in [stay.customName, stay.placeName] {
+            guard let name = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { continue }
+            return name
+        }
+        return nil
+    }
+
+    /// 两条停留是否同名（备份合并接续用）。
+    static func sameName(_ lhs: Stay, _ rhs: Stay) -> Bool {
+        guard let l = canonicalName(of: lhs), let r = canonicalName(of: rhs) else { return false }
+        return l == r
+    }
+
+    /// 停留与地点规则是否同名（展示层把停留归入规则桶用）。
+    static func sameName(stay: Stay, ruleName: String) -> Bool {
+        guard let name = displayName(of: stay) else { return false }
+        return name == ruleName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 检索用的扁平化文本：把行分隔符换成空格。
+    /// 关键词/备注是用行分隔符 join 起来的，整串 `contains` 匹配时，含空格的查询
+    /// （如「北京 朝阳」）永远跨不过分隔符，必须先拍平。
+    static func searchableText(_ joined: String) -> String {
+        joined
+            .replacingOccurrences(of: "\u{2028}", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
     }
 }

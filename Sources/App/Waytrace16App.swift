@@ -233,6 +233,11 @@ struct Waytrace16App: App {
         _engine = StateObject(wrappedValue: runtime.engine)
         _liveActivity = StateObject(wrappedValue: runtime.liveActivity)
         let engineRef = runtime.engine
+        // 车机蓝牙：连上指定设备就暂停手机记录，断开再恢复
+        CarBluetoothWatcher.shared.onChange = { [weak engineRef] connected in
+            engineRef?.setCarBluetoothConnected(connected)
+        }
+        CarBluetoothWatcher.shared.start()
         #if DEBUG
         DebugPerfMonitor.shared.engineStateProvider = { [weak engineRef] in
             guard let engine = engineRef else { return "—" }
@@ -336,6 +341,10 @@ struct Waytrace16App: App {
         case "resume", "resume-tracking", "unlock":
             Haptics.medium()
             engine.resumeFromShortcutLock()
+        case "charging-unlock":
+            Haptics.medium()
+            engine.setChargingLockSuppressed(true)
+            liveActivity.sync()
         default:
             break
         }

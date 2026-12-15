@@ -69,13 +69,20 @@ struct AddVisitSheet: View {
 
     @State private var picked: PlaceCandidate?
     // 默认时段取「刚刚结束的一小时」：固定 12:00–13:00 在上午打开时会被判成未来时间而拦下。
-    @State private var startDay = Date()
+    @State private var startDay: Date
     @State private var startTime = AddVisitSheet.defaultClock(offsetHours: -1)
-    @State private var endDay = Date()
+    @State private var endDay: Date
     @State private var endTime = AddVisitSheet.defaultClock(offsetHours: 0)
     @State private var nameText = ""
     @State private var categoryRaw: String?
     @State private var saveError: String?
+
+    /// `initialDate`：打开补录页时默认落在哪一天。今天页传入当前查看的日期，
+    /// 否则在历史日期上点「补录」时起止日期都写成今天，还得手动往回改。
+    init(initialDate: Date = Date()) {
+        _startDay = State(initialValue: initialDate)
+        _endDay = State(initialValue: initialDate)
+    }
 
     /// 默认钟点（只承载时:分）。`offsetHours` 相对当前时刻，负数即「一小时前」。
     private static func defaultClock(offsetHours: Int) -> Date {
@@ -126,10 +133,12 @@ struct AddVisitSheet: View {
                     // 让嵌入的选点页直接 dismiss() 会与外层 `.sheet(item:)` 的 onDismiss
                     // 同时动作，退场动画卡在半途 → 残留 dimming view 吞掉全部触摸。
                     onCancel: {
+                        Haptics.selection()
                         CrashBlackbox.shared.crumb("addVisit.cancel")
                         dismiss()
                     }
                 ) { candidate in
+                    Haptics.selection()
                     picked = candidate
                     nameText = candidate.name
                     categoryRaw = candidate.categoryRaw
@@ -220,7 +229,10 @@ struct AddVisitSheet: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button("重选地点") { picked = nil }
+                Button("重选地点") {
+                    Haptics.selection()
+                    picked = nil
+                }
             }
         }
     }
@@ -229,6 +241,7 @@ struct AddVisitSheet: View {
         Menu {
             ForEach(categoryPrefs.pinnedEntries) { entry in
                 Button {
+                    Haptics.selection()
                     categoryRaw = entry.kindRawValue ?? entry.id
                 } label: {
                     HStack {
@@ -240,6 +253,7 @@ struct AddVisitSheet: View {
                 }
             }
             PlaceCategoryMoreMenu(currentRaw: categoryRaw) { selection in
+                Haptics.selection()
                 switch selection {
                 case .kind(let rawValue):
                     categoryRaw = (rawValue == "none") ? nil : rawValue
@@ -249,6 +263,7 @@ struct AddVisitSheet: View {
             }
             Divider()
             Button {
+                Haptics.selection()
                 categoryRaw = nil
             } label: {
                 HStack {

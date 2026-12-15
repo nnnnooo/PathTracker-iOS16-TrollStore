@@ -10,8 +10,11 @@ enum RecordingWatch {
 
     /// How long recording may be silent before notifying, and how often the timer is pushed ahead.
     /// 用计算属性而非 static let：DEBUG 下改动 watchDelay 后必须立即生效，static let 只会缓存首次求值结果。
-    static var delay: TimeInterval { debugDelay ?? 15 * 60 }
-    static var beat: TimeInterval { debugDelay.map { $0 / 4 } ?? 5 * 60 }
+    ///
+    /// ⚠️ 原来是 15 分钟：App 被系统挂起（后台不杀）时没有定位来续期，15 分钟后就会误报「记录中断了」，
+    /// 一天能报好几条。改成 3 小时 —— 只有真的被系统冻结/杀掉才会触发，日常休眠不会骚扰。
+    static var delay: TimeInterval { debugDelay ?? 3 * 3600 }
+    static var beat: TimeInterval { debugDelay.map { $0 / 4 } ?? 45 * 60 }
 
     private static var debugDelay: TimeInterval? {
         #if DEBUG
@@ -21,9 +24,6 @@ enum RecordingWatch {
         return nil
         #endif
     }
-
-    /// An open-ended pause triggers a one-time reminder after 2 hours.
-    static let pauseReminder: TimeInterval = 2 * 3600
 
     private static let interruptedID = "wt16.recording.interrupted"
     private static let stillPausedID = "wt16.pause.stillPaused"
@@ -59,23 +59,11 @@ enum RecordingWatch {
         clearDelivered()
     }
 
-    /// Schedules or clears the 2-hour open-ended pause reminder.
+    /// 「暂停太久」提醒：已按用户要求关闭，只负责清掉历史遗留的待发/已发通知。
+    /// 现在只在记录真正中断（应用被终止）时提醒。
     static func remindOfPause(_ paused: Bool) {
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: [stillPausedID])
-        guard paused, isOn else {
-            center.removeDeliveredNotifications(withIdentifiers: [stillPausedID])
-            return
-        }
-        let content = UNMutableNotificationContent()
-        content.title = "记录还在暂停中"
-        content.body = "漫迹16 已经暂停超过两小时了，打开即可继续记录。"
-        content.sound = .default
-        let request = UNNotificationRequest(
-            identifier: stillPausedID,
-            content: content,
-            trigger: UNTimeIntervalNotificationTrigger(timeInterval: pauseReminder, repeats: false)
-        )
-        center.add(request)
+        center.removeDeliveredNotifications(withIdentifiers: [stillPausedID])
     }
 }

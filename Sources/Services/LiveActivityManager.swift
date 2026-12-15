@@ -82,6 +82,7 @@ final class LiveActivityManager: ObservableObject {
             engine.$pausedUntil.map { _ in () }.eraseToAnyPublisher(),
             engine.$isLockedByShortcut.map { _ in () }.eraseToAnyPublisher(),
             engine.$isCharging.map { _ in () }.eraseToAnyPublisher(),
+            engine.$chargingLockSuppressed.map { _ in () }.eraseToAnyPublisher(),
             engine.$antiDriftConfig.map { _ in () }.eraseToAnyPublisher(),
             engine.$activeTripID.map { _ in () }.eraseToAnyPublisher(),
             engine.$isUpdatingGPS.map { _ in () }.eraseToAnyPublisher(),
@@ -240,7 +241,8 @@ final class LiveActivityManager: ObservableObject {
                 isSleeping: sleeping,
                 isStay: true,
                 sinceDate: stay.arrival,
-                updatedAt: Date()
+                updatedAt: Date(),
+                isChargingLocked: engine.isChargingLockedNow
             )
         }
 

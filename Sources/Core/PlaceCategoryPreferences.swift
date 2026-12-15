@@ -442,6 +442,12 @@ final class PlaceCategoryPreferences: ObservableObject {
         return Self.defaultMatchKeywords[id] ?? []
     }
 
+    /// 负向排除：商户名命中这些词时，即使包含某类型的关键词也不归入该类型。
+    /// 例：「旅游驿站」包含「驿站」，但它不是快递驿站。
+    static let defaultMatchExclusions: [String: [String]] = [
+        "express": ["旅游", "游客", "集散", "服务区", "景区", "景点"]
+    ]
+
     /// 按商户名关键词自动匹配地点类型：优先匹配用户自定义类型与自定义覆盖关键词，其次内置默认关键词
     nonisolated static func matchCategoryRawValue(forMerchantName name: String?) -> String? {
         guard let name, !name.isEmpty else { return nil }
@@ -452,9 +458,14 @@ final class PlaceCategoryPreferences: ObservableObject {
             words.contains { !$0.isEmpty && text.contains($0.lowercased()) }
         }
 
+        func excluded(_ rawID: String) -> Bool {
+            guard let words = defaultMatchExclusions[rawID], !words.isEmpty else { return false }
+            return hit(words)
+        }
+
         // 1. 优先匹配用户自建类型配置的关键词
         for custom in snap.custom {
-            if let words = custom.customKeywords, !words.isEmpty, hit(words) {
+            if let words = custom.customKeywords, !words.isEmpty, hit(words), !excluded(custom.id) {
                 return custom.id
             }
         }
@@ -462,7 +473,7 @@ final class PlaceCategoryPreferences: ObservableObject {
         // 2. 匹配所有用户覆盖了关键词的非默认内置类型
         let defaultKeys = defaultMatchOrder
         for (rawID, ov) in snap.overrides where !defaultKeys.contains(rawID) {
-            if let words = ov.customKeywords, !words.isEmpty, hit(words) {
+            if let words = ov.customKeywords, !words.isEmpty, hit(words), !excluded(rawID) {
                 return rawID
             }
         }
@@ -470,7 +481,7 @@ final class PlaceCategoryPreferences: ObservableObject {
         // 3. 按优先级匹配内置类型（若用户编辑过则以用户关键词为准，支持清空关闭）
         for rawID in defaultKeys {
             let words = snap.overrides[rawID]?.customKeywords ?? defaultMatchKeywords[rawID] ?? []
-            if !words.isEmpty, hit(words) {
+            if !words.isEmpty, hit(words), !excluded(rawID) {
                 return rawID
             }
         }

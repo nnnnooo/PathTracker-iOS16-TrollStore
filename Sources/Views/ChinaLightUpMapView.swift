@@ -2100,6 +2100,9 @@ struct ChinaGitHubSyncSheet: View {
                 case .province, .municipality: return ChinaGeoLoader.loadProvinces()
                 }
             }.value
+            // ⚠️ detached 任务不响应取消：快速切换页签时旧任务可能晚于新任务完成并覆盖，
+            // 导致显示的是上一个页签的地理数据。必须查取消并核对页签未变。
+            guard !Task.isCancelled, tab == selectedTab else { return }
             candidatePool = loaded
         }
         }
