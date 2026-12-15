@@ -56,6 +56,11 @@ private func blackboxInitStaticBuffersIfNeeded() {
     blackboxModalBuffer.initialize(repeating: 0, count: blackboxStateBufferSize)
     blackboxIntBuffer.initialize(repeating: 0, count: 32)
     blackboxFramesBuffer.initialize(repeating: nil, count: Int(blackboxMaxFrames))
+    // ⚠️ 面包屑缓冲是惰性初始化全局（swift_once + 65 次堆分配）。
+    // 信号处理器里直接读它，若崩溃发生在从未 push 过面包屑之前，就会在处理器内触发首次初始化 ——
+    // 崩溃线程正持有 malloc 锁或 once token 时直接死锁，报告全丢。
+    // 必须在这里（正常代码路径）先碰一次，把分配挪出信号上下文。
+    _ = blackboxCrumbStorage
     _ = "未知".withCString { src in
         strncpy(blackboxPageBuffer, src, blackboxStateBufferSize - 1)
     }

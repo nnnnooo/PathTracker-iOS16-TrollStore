@@ -13,7 +13,7 @@ if [ -z "${APP_NAME:-}" ]; then
         APP_NAME="漫迹16"
     fi
 fi
-APP_VERSION="${APP_VERSION:-1.9.30}"
+APP_VERSION="${APP_VERSION:-1.9.41}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(date +%y%m%d%H%M)}"
 if [ -z "${IPA_NAME:-}" ]; then
     if [[ "$BUNDLE_ID" == *.test ]]; then
@@ -78,12 +78,10 @@ fi
 
 echo "📱 使用 iOS SDK: $SDK_PATH"
 
-# 2. 自动补全 AppIcon.png（复用原版高清图标）
+# 2. 检查 AppIcon.png（原版高清图标已随仓库提交在 Resources 下）
 APPICON_DST="$SCRIPT_DIR/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
-APPICON_SRC="$REPO_ROOT/RecordPath/Assets.xcassets/AppIcon.appiconset/AppIcon-light.png"
-if [ ! -f "$APPICON_DST" ] && [ -f "$APPICON_SRC" ]; then
-    cp "$APPICON_SRC" "$APPICON_DST"
-    echo "🎨 已同步原版应用图标 AppIcon.png"
+if [ ! -f "$APPICON_DST" ]; then
+    echo "⚠️  未找到 $APPICON_DST，打包产物将缺少应用图标"
 fi
 
 # 3. 在 /tmp 准备干净的临时构建目录（避免 ~/Documents 附带 com.apple.provenance 导致 codesign 失败）
@@ -296,12 +294,11 @@ fi
 
 # 7. 打包国家边界矢量轮廓 CountryBorders.json（自包含在 Waytrace16/Resources）
 BORDERS_SRC="$SCRIPT_DIR/Resources/CountryBorders.json"
-if [ ! -f "$BORDERS_SRC" ]; then
-    BORDERS_SRC="$REPO_ROOT/RecordPath/Resources/CountryBorders.json"
-fi
 if [ -f "$BORDERS_SRC" ]; then
     cp -X "$BORDERS_SRC" "$APP_DIR/CountryBorders.json" 2>/dev/null || cp "$BORDERS_SRC" "$APP_DIR/CountryBorders.json"
     echo "🗺️ 已打包 CountryBorders.json 国家轮廓数据"
+else
+    echo "⚠️  未找到 $BORDERS_SRC，打包产物将缺少国家轮廓数据"
 fi
 
 # 7.5 打包中国省市县 GeoJSON 与历史 visited_areas.json（自包含在 Waytrace16/Resources/ChinaGeoJSON）
@@ -311,15 +308,7 @@ if [ -d "$CHINA_GEO_SRC" ]; then
     cp -X "$CHINA_GEO_SRC/"*.json "$APP_DIR/ChinaGeoJSON/" 2>/dev/null || cp "$CHINA_GEO_SRC/"*.json "$APP_DIR/ChinaGeoJSON/"
     echo "🇨🇳 已打包中国省市县 GeoJSON 轮廓与预置历史记录 visited_areas.json"
 else
-    CHINA_WEB_ASSETS="$REPO_ROOT/../MyTravelsChina/MyTravelsChina/WebAssets"
-    if [ -d "$CHINA_WEB_ASSETS/data" ]; then
-        mkdir -p "$APP_DIR/ChinaGeoJSON"
-        cp -X "$CHINA_WEB_ASSETS/data/"*.json "$APP_DIR/ChinaGeoJSON/" 2>/dev/null || cp "$CHINA_WEB_ASSETS/data/"*.json "$APP_DIR/ChinaGeoJSON/"
-        if [ -f "$CHINA_WEB_ASSETS/visited_areas.json" ]; then
-            cp -X "$CHINA_WEB_ASSETS/visited_areas.json" "$APP_DIR/ChinaGeoJSON/visited_areas.json" 2>/dev/null || cp "$CHINA_WEB_ASSETS/visited_areas.json" "$APP_DIR/ChinaGeoJSON/visited_areas.json"
-        fi
-        echo "🇨🇳 已打包中国省市县 GeoJSON 轮廓与预置历史记录 visited_areas.json"
-    fi
+    echo "⚠️  未找到 $CHINA_GEO_SRC，打包产物将缺少中国省市县 GeoJSON"
 fi
 
 # 7.6 打包此生必去 200 处实景照片（mustsee-*.heic）

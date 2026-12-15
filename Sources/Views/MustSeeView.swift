@@ -103,7 +103,7 @@ struct MustSeeView: View {
         .debugPerfTrackPage("此生必去")
         #endif
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: "\(store.stays.count)-\(userStore.revision)") {
+        .task(id: "\(store.placesRevision)-\(userStore.revision)") {
             let staysSnapshot = store.stays
             let manualSnapshot = userStore.manualVisits
             let excludedSnapshot = userStore.excludedAutoIDs
@@ -690,7 +690,7 @@ struct MustSeePlaceView: View {
             Task {
                 if let data = try? await newItem.loadTransferable(type: Data.self) {
                     await MainActor.run {
-                        userStore.saveCustomCover(data, for: place.id)
+                        userStore.saveCustomCover(data, for: place.id, assetID: newItem.itemIdentifier)
                         Haptics.success()
                     }
                 }
@@ -1304,7 +1304,7 @@ private struct MustSeeEditSheet: View {
                 Task {
                     if let data = try? await newItem.loadTransferable(type: Data.self) {
                         await MainActor.run {
-                            userStore.saveCustomCover(data, for: place.id)
+                            userStore.saveCustomCover(data, for: place.id, assetID: newItem.itemIdentifier)
                             Haptics.success()
                         }
                     }

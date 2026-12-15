@@ -278,6 +278,9 @@ struct TripsView: View {
                 let staysSnapshot = store.stays
                 let tripsSnapshot = store.trips
                 let chunksSnapshot = store.chunks
+                #if DEBUG
+                let tCompute = CFAbsoluteTimeGetCurrent()
+                #endif
                 let computed = await Task.detached(priority: .userInitiated) { () -> ([DiscoveredCardData], [YearGroupModel], [TripCardModel]) in
                     let cal = Calendar.current
 
@@ -346,6 +349,17 @@ struct TripsView: View {
                     let recs = tripsSnapshot.filter { $0.isRecording }.sorted { $0.startDate > $1.startDate }.map(makeCard)
                     return (discCards, years, recs)
                 }.value
+                #if DEBUG
+                wtPerfTiming(
+                    "旅程页计算",
+                    (CFAbsoluteTimeGetCurrent() - tCompute) * 1000.0,
+                    "停留 \(staysSnapshot.count) 个 · 旅程 \(tripsSnapshot.count) 段 · 发现 \(computed.0.count) 段",
+                    thresholdMs: 300
+                )
+                #endif
+                // ⚠️ detached 任务内部不响应取消（Task.isCancelled 在 detached 里恒为 false），
+                // 签名变化会取消本 task 并起新任务；若旧任务晚完成并覆盖状态，用户看到的就是上一版数据。
+                guard !Task.isCancelled else { return }
 
                 TripsComputedCache.shared.signature = sig
                 TripsComputedCache.shared.discovered = computed.0
@@ -358,9 +372,14 @@ struct TripsView: View {
             }
             // 卡片地图快照预热：先只烘当前配色下的前几张。卡片 init 会直接读内存缓存，
             // 命中就是「一打开就已经有图」，不用等 MKMapSnapshotter 现拉瓦片。
-            .task(id: tripsContentSignature) {
+            //
+            // ⚠️ id 必须带上卡片数量：冷启动时计算任务正挂在 `await Task.detached` 上，
+            // `recordingCards` / `yearGroups` 还是空的；若与计算任务共用 `tripsContentSignature`，
+            // 预热任务第一条语句读到的 `all` 就是空数组，本次主打的「一打开就有图」在最常见场景完全无效。
+            .task(id: "\(tripsContentSignature)-\(recordingCards.count)-\(yearGroups.count)") {
                 let isDark = colorScheme == .dark
                 let all = recordingCards + yearGroups.flatMap(\.cards)
+                guard !all.isEmpty else { return }
                 // 第一遍：把磁盘里已有的快照读回内存（纯文件读，很快）。
                 // 内存缓存是 36 条 LRU，所以只预读最靠前的 24 张 —— 也就是用户马上会看到的那几屏。
                 let keys = all.prefix(24).map { OriginalTripCardView.mapCacheKey(for: $0, isDark: isDark) }
@@ -711,6 +730,8 @@ private final class TripCardPhotoCache {
         guard images.count == meta.imageCount else { return nil }
         let value = (meta.count, images)
         lock.lock()
+        // 与 `set` 保持同样的内存上限：旧实现直接写入，多张卡片从磁盘回填后内存缓存可无限增长。
+        if cache.count > 48 { cache.removeAll() }
         cache[key] = value
         lock.unlock()
         return value
@@ -1054,7 +1075,9 @@ private struct OriginalTripCardView: View {
             let end = trip.endDate ?? Date()
             let tripCoords = model.coordinates.isEmpty ? model.cities.map(\.center) : model.coordinates
             found = await TripPhotoFetcher.fetchAssets(from: start, to: end, nearCoordinates: tripCoords)
-            TripDetailAssetsCache.shared.set(found, for: pKey)
+            // 取消时不能写缓存：`assets()` 被取消会返回截断/空结果，落进会话级缓存后
+            // 该旅程本次会话永久只显示部分照片。
+            if !Task.isCancelled { TripDetailAssetsCache.shared.set(found, for: pKey) }
             let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
             if ms > 400 {
                 wtPerfLog(
@@ -1287,8 +1310,11 @@ private enum TripPhotoFetcher {
         // 相册只查一次，并且与时间线共用同一份缓存。
         // 旧实现在这里各发一次**无 fetchLimit** 的全量 `PHAsset.fetchAssets`，
         // 多张卡片同时出现就是 N 遍全库扫描（实测日志：单次 1~3.6 秒，命中 300~600 张）。
+        #if DEBUG
+        let tFetch = CFAbsoluteTimeGetCurrent()
+        #endif
         let raw = await StintPhotoFetcher.shared.assets(from: start, to: end, limit: 3_000)
-        return await Task.detached(priority: .utility) { () -> [PHAsset] in
+        let filtered = await Task.detached(priority: .utility) { () -> [PHAsset] in
             var arr: [PHAsset] = []
             arr.reserveCapacity(raw.count)
             for asset in raw {
@@ -1304,6 +1330,15 @@ private enum TripPhotoFetcher {
             }
             return arr
         }.value
+        #if DEBUG
+        wtPerfTiming(
+            "旅程照片扫描",
+            (CFAbsoluteTimeGetCurrent() - tFetch) * 1000.0,
+            "原始 \(raw.count) 张 · 命中 \(filtered.count) 张",
+            thresholdMs: 500
+        )
+        #endif
+        return filtered
     }
 
     static func thumbnail(for asset: PHAsset, side: CGFloat) async -> UIImage? {
@@ -1888,7 +1923,8 @@ struct TripDetailView: View {
     private var countries: [String] { stays.compactMap(\.countryCode).removingDuplicates() }
 
     private var unnamedPlaceStaysCount: Int {
-        stays.filter { $0.customName == nil && ($0.placeName == nil || $0.placeName?.isEmpty == true) }.count
+        // 必须与 PlaceTagger.retagTripStaysWithPOI 的准入条件一致，否则按钮上的数字和实际处理条数对不上。
+        stays.filter { PlaceTagger.needsTripPOIEnrichment($0) }.count
     }
 
     private var tripDays: [(day: Date, stays: [Stay])] {
@@ -1978,7 +2014,7 @@ struct TripDetailView: View {
                                 .foregroundColor(.secondary)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
-                            Label("查看地图", systemImage: "arrow.up.left.and.arrow.down.right")
+                            Label("地图", systemImage: "arrow.up.left.and.arrow.down.right")
                                 .font(.footnote.weight(.semibold))
                                 .foregroundColor(.primary)
                                 .padding(.horizontal, 12)
@@ -2190,7 +2226,7 @@ struct TripDetailView: View {
                                 enrichResultText = nil
                             }
                         } label: {
-                            Label("补全本旅程具体地点名（\(unnamedPlaceStaysCount)）", systemImage: "mappin.and.ellipse")
+                            Label("补全地点名（\(unnamedPlaceStaysCount)）", systemImage: "mappin.and.ellipse")
                         }
                         .disabled(isEnrichingTripPOIs || tagger.isTagging)
                     }
@@ -2267,7 +2303,8 @@ struct TripDetailView: View {
         let pKey = OriginalTripCardView.photoCacheKey(for: trip)
         let tripCoords = stays.map(\.coordinate)
         let assets = await TripPhotoFetcher.fetchAssets(from: trip.startDate, to: trip.endDate ?? Date(), nearCoordinates: tripCoords)
-        TripDetailAssetsCache.shared.set(assets, for: pKey)
+        // 取消时不能写缓存（原因同上）。
+        if !Task.isCancelled { TripDetailAssetsCache.shared.set(assets, for: pKey) }
         tripAssets = assets
         hasLoadedAssets = true
         if let cached = TripCardPhotoCache.shared.get(pKey), cached.count != assets.count {
@@ -4237,6 +4274,14 @@ private struct TripsCalendarSheet: View {
 
     @State private var displayedMonth: Date
     @State private var showingMonthYearPicker = false
+    /// 常住城市（设置里填）：日历标签优先显示非常住地
+    @AppStorage("wt16.profile.homeCity") private var homeCity: String = ""
+    /// 月份翻页用原生分页：中间页永远是当前月，左右两页是上/下月
+    @State private var page: MonthPage = .current
+
+    private enum MonthPage: Int, Hashable {
+        case previous, current, next
+    }
 
     private let cal = Calendar.current
     private let weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
@@ -4256,14 +4301,24 @@ private struct TripsCalendarSheet: View {
         displayedMonth < currentMonthStart
     }
 
+    private var previousMonth: Date {
+        cal.date(byAdding: .month, value: -1, to: displayedMonth) ?? displayedMonth
+    }
+
+    /// 已经是最新月时返回 nil，右侧页直接复用当前月
+    private var nextMonth: Date? {
+        guard let next = cal.date(byAdding: .month, value: 1, to: displayedMonth), next <= currentMonthStart else { return nil }
+        return next
+    }
+
     private var monthTitle: String {
         Formatters.string(displayedMonth, format: "yyyy年M月")
     }
 
     /// 固定 42 格（6 行 × 7 列），防止不同天数月份高度抖动
-    private var daysInGrid: [Date?] {
-        guard let range = cal.range(of: .day, in: .month, for: displayedMonth),
-              let firstDay = cal.date(from: cal.dateComponents([.year, .month], from: displayedMonth)) else {
+    private func daysInGrid(for month: Date) -> [Date?] {
+        guard let range = cal.range(of: .day, in: .month, for: month),
+              let firstDay = cal.date(from: cal.dateComponents([.year, .month], from: month)) else {
             return Array(repeating: nil, count: 42)
         }
         let firstWeekday = cal.component(.weekday, from: firstDay)
@@ -4292,20 +4347,20 @@ private struct TripsCalendarSheet: View {
         return trimmed
     }
 
-    private var monthDaySummaries: [Date: DaySummary] {
-        guard let monthEnd = cal.date(byAdding: .month, value: 1, to: displayedMonth),
+    private func monthDaySummaries(for month: Date) -> [Date: DaySummary] {
+        guard let monthEnd = cal.date(byAdding: .month, value: 1, to: month),
               let lastMonthDay = cal.date(byAdding: .day, value: -1, to: monthEnd) else { return [:] }
 
         var map: [Date: DaySummary] = [:]
 
         // 1. 收集每天到访城市（去重并保持时间顺序）
         let monthStays = store.stays
-            .filter { ($0.departure ?? Date()) >= displayedMonth && $0.arrival < monthEnd }
+            .filter { ($0.departure ?? Date()) >= month && $0.arrival < monthEnd }
             .sorted { $0.arrival < $1.arrival }
 
         for stay in monthStays {
             let dep = stay.departure ?? Date()
-            let clampedStart = max(cal.startOfDay(for: stay.arrival), displayedMonth)
+            let clampedStart = max(cal.startOfDay(for: stay.arrival), month)
             let clampedEnd = min(cal.startOfDay(for: dep), lastMonthDay)
             let rawCity = stay.city?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
                 ?? stay.region?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
@@ -4326,8 +4381,8 @@ private struct TripsCalendarSheet: View {
         let savedTrips = store.trips.filter { !$0.isRecording }
         for trip in savedTrips {
             let tripEnd = max(trip.startDate, (trip.endDate ?? Date()).addingTimeInterval(-1))
-            guard tripEnd >= displayedMonth && trip.startDate < monthEnd else { continue }
-            let clampedStart = max(cal.startOfDay(for: trip.startDate), displayedMonth)
+            guard tripEnd >= month && trip.startDate < monthEnd else { continue }
+            let clampedStart = max(cal.startOfDay(for: trip.startDate), month)
             let clampedEnd = min(cal.startOfDay(for: tripEnd), lastMonthDay)
             var day = clampedStart
             while day <= clampedEnd {
@@ -4339,12 +4394,77 @@ private struct TripsCalendarSheet: View {
             }
         }
 
+        // 非常住地优先：把常住城市挪到列表末尾（标签行只显示第一个城市 + 其余数量），
+        // 这样周末出门没生成旅程的那天显示的是「某某市+1」而不是「某某市+1」
+        let home = Self.shortCityName(homeCity)
+        if !home.isEmpty {
+            for (day, var entry) in map {
+                if let idx = entry.cities.firstIndex(of: home), idx != entry.cities.count - 1 {
+                    entry.cities.append(entry.cities.remove(at: idx))
+                    map[day] = entry
+                }
+            }
+        }
+
         return map
     }
 
-    var body: some View {
-        let summaries = monthDaySummaries
+    private func monthGrid(for month: Date) -> some View {
+        let summaries = monthDaySummaries(for: month)
         let todayStart = cal.startOfDay(for: Date())
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 0), count: 7)
+        return LazyVGrid(columns: columns, spacing: 4) {
+            ForEach(Array(daysInGrid(for: month).enumerated()), id: \.offset) { _, day in
+                if let day {
+                    let dayStart = cal.startOfDay(for: day)
+                    let isFuture = dayStart > todayStart
+                    let isTodayCell = dayStart == todayStart
+                    let summary = isFuture ? nil : summaries[dayStart]
+                    let isTripDay = summary?.trip != nil
+
+                    Button {
+                        Haptics.selection()
+                        if let matchedTrip = summary?.trip {
+                            onSelectTrip(matchedTrip)
+                        } else {
+                            onSelectDay(day)
+                        }
+                        dismiss()
+                    } label: {
+                        VStack(spacing: 2) {
+                            ZStack {
+                                if isTodayCell || isTripDay {
+                                    Circle()
+                                        .fill(Color.accentColor.opacity(0.18))
+                                        .frame(width: 30, height: 30)
+                                }
+                                Text("\(cal.component(.day, from: day))")
+                                    .font(.system(size: 17, weight: (isTodayCell || isTripDay) ? .semibold : .regular, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundColor(
+                                        isFuture ? Color(.quaternaryLabel) :
+                                        ((isTodayCell || isTripDay) ? .accentColor : .primary)
+                                    )
+                            }
+                            .frame(height: 30)
+
+                            cityTagRow(cities: summary?.cities ?? [], isTripDay: isTripDay)
+                                .frame(height: 16)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 48, maxHeight: 48)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isFuture)
+                } else {
+                    Color.clear.frame(height: 48)
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+    }
+
+    var body: some View {
         let columns = Array(repeating: GridItem(.flexible(), spacing: 0), count: 7)
 
         VStack(spacing: 10) {
@@ -4434,73 +4554,32 @@ private struct TripsCalendarSheet: View {
                         .frame(height: 16)
                         .padding(.horizontal, 8)
 
-                        LazyVGrid(columns: columns, spacing: 4) {
-                            ForEach(Array(daysInGrid.enumerated()), id: \.offset) { _, day in
-                                if let day {
-                                    let dayStart = cal.startOfDay(for: day)
-                                    let isFuture = dayStart > todayStart
-                                    let isTodayCell = dayStart == todayStart
-                                    let summary = isFuture ? nil : summaries[dayStart]
-                                    let isTripDay = summary?.trip != nil
-
-                                    Button {
-                                        Haptics.selection()
-                                        if let matchedTrip = summary?.trip {
-                                            onSelectTrip(matchedTrip)
-                                        } else {
-                                            onSelectDay(day)
-                                        }
-                                        dismiss()
-                                    } label: {
-                                        VStack(spacing: 2) {
-                                            ZStack {
-                                                if isTodayCell || isTripDay {
-                                                    Circle()
-                                                        .fill(Color.accentColor.opacity(0.18))
-                                                        .frame(width: 30, height: 30)
-                                                }
-                                                Text("\(cal.component(.day, from: day))")
-                                                    .font(.system(size: 17, weight: (isTodayCell || isTripDay) ? .semibold : .regular, design: .rounded))
-                                                    .monospacedDigit()
-                                                    .foregroundColor(
-                                                        isFuture ? Color(.quaternaryLabel) :
-                                                        ((isTodayCell || isTripDay) ? .accentColor : .primary)
-                                                    )
-                                            }
-                                            .frame(height: 30)
-
-                                            cityTagRow(cities: summary?.cities ?? [], isTripDay: isTripDay)
-                                                .frame(height: 14)
-                                        }
-                                        .frame(maxWidth: .infinity, minHeight: 46, maxHeight: 46)
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(isFuture)
-                                } else {
-                                    Color.clear.frame(height: 46)
-                                }
-                            }
+                        // 原生分页：月份网格跟着手指滑动，松手后整月翻过去
+                        TabView(selection: $page) {
+                            monthGrid(for: previousMonth)
+                                .tag(MonthPage.previous)
+                            monthGrid(for: displayedMonth)
+                                .tag(MonthPage.current)
+                            monthGrid(for: nextMonth ?? displayedMonth)
+                                .tag(MonthPage.next)
                         }
-                        .padding(.horizontal, 8)
-                    }
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 24)
-                            .onEnded { value in
-                                let dx = value.translation.width
-                                let dy = value.translation.height
-                                guard abs(dx) > 40, abs(dx) > abs(dy) * 1.4 else { return }
-                                if dx < 0 {
-                                    shiftMonth(by: 1)
-                                } else {
-                                    shiftMonth(by: -1)
-                                }
+                        .tabViewStyle(.page(indexDisplayMode: .never))
+                        .frame(height: 308)
+                        .onChange(of: page) { newValue in
+                            guard newValue != .current else { return }
+                            let target = newValue == .next ? nextMonth : previousMonth
+                            var transaction = Transaction()
+                            transaction.disablesAnimations = true
+                            withTransaction(transaction) {
+                                if let target { displayedMonth = target }
+                                page = .current
                             }
-                    )
+                            Haptics.selection()
+                        }
+                    }
                 }
             }
-            .frame(height: 320, alignment: .top)
+            .frame(height: 332, alignment: .top)
 
             Spacer(minLength: 0)
         }
@@ -4511,7 +4590,7 @@ private struct TripsCalendarSheet: View {
                 .ignoresSafeArea()
             FrostedSheetBackdrop().allowsHitTesting(false)
         }
-        .presentationDetents([.height(438)])
+        .presentationDetents([.height(450)])
         .presentationDragIndicator(.visible)
     }
 
@@ -4521,7 +4600,7 @@ private struct TripsCalendarSheet: View {
             Color.clear
         } else if cities.count == 1 {
             Text(cities[0])
-                .font(.system(size: 9.5, weight: isTripDay ? .semibold : .medium))
+                .font(.system(size: 11.5, weight: isTripDay ? .semibold : .medium))
                 .foregroundColor(isTripDay ? .accentColor : .secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -4529,12 +4608,12 @@ private struct TripsCalendarSheet: View {
         } else {
             HStack(spacing: 1.5) {
                 Text(cities[0])
-                    .font(.system(size: 9, weight: isTripDay ? .semibold : .medium))
+                    .font(.system(size: 10, weight: isTripDay ? .semibold : .medium))
                     .foregroundColor(isTripDay ? .accentColor : .secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Text("+\(cities.count - 1)")
-                    .font(.system(size: 8, weight: .bold, design: .rounded))
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
                     .monospacedDigit()
                     .foregroundColor(isTripDay ? .accentColor : .secondary)
                     .fixedSize()

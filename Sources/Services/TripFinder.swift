@@ -80,12 +80,16 @@ enum TripFinder {
 
             let cities = group.compactMap(\.city).removingDuplicates()
             let countries = group.compactMap(\.country).removingDuplicates()
+            // 标题按「停留最久」的城市生成；机场/火车站/航站楼/客运站等中转枢纽降权，
+            // 避免只是过境换乘的城市（或枢纽本身）成为旅程标题。
+            let rankedCities = cityRanking(for: group)
             let title: String
-            if cities.count == 1, let c = cities.first {
-                title = "\(c)之旅"
-            } else if countries.count == 1, let country = countries.first, cities.count > 1 {
-                title = "\(cities.prefix(2).joined(separator: "·"))"
-                if title.isEmpty { _ = country }
+            if let top = rankedCities.first {
+                if rankedCities.count >= 2 {
+                    title = "\(top)·\(rankedCities[1])"
+                } else {
+                    title = "\(top)之旅"
+                }
             } else if let country = countries.first {
                 title = "\(country)之旅"
             } else {
@@ -103,6 +107,36 @@ enum TripFinder {
         }
 
         return results.sorted { $0.startDate > $1.startDate }
+    }
+
+    /// 中转枢纽关键词（机场 / 火车站 / 航站楼 / 客运站）
+    private static let transitHubKeywords = ["机场", "火车站", "航站楼", "客运站"]
+    /// 枢纽停留的时长权重：降权后过境换乘的城市不会压过真正长住的城市
+    private static let transitHubWeight: Double = 0.25
+
+    /// 按「累计停留时长」给城市排名（枢纽降权）；时长相同按首次到达先后，保证标题稳定。
+    private static func cityRanking(for group: [Stay]) -> [String] {
+        var scores: [String: Double] = [:]
+        var firstIndex: [String: Int] = [:]
+        for (index, stay) in group.enumerated() {
+            guard let city = stay.city?.trimmingCharacters(in: .whitespacesAndNewlines), !city.isEmpty else { continue }
+            let duration = max(0, (stay.departure ?? Date()).timeIntervalSince(stay.arrival))
+            scores[city, default: 0] += duration * (isTransitHub(stay) ? transitHubWeight : 1)
+            if firstIndex[city] == nil { firstIndex[city] = index }
+        }
+        return scores.keys.sorted { lhs, rhs in
+            let lhsScore = scores[lhs] ?? 0
+            let rhsScore = scores[rhs] ?? 0
+            if lhsScore != rhsScore { return lhsScore > rhsScore }
+            return (firstIndex[lhs] ?? 0) < (firstIndex[rhs] ?? 0)
+        }
+    }
+
+    private static func isTransitHub(_ stay: Stay) -> Bool {
+        let fields = [stay.customName, stay.placeName].compactMap { $0 }
+        return fields.contains { field in
+            transitHubKeywords.contains { field.contains($0) }
+        }
     }
 
     private static func estimateHomeCoordinate(from stays: [Stay]) -> CLLocationCoordinate2D? {

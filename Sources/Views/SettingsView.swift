@@ -16,12 +16,16 @@ struct SettingsView: View {
     @AppStorage("wt16.profile.name") private var profileName: String = "漫迹旅人"
     @AppStorage("wt16.profile.subtitle") private var profileSubtitle: String = "记录走过的每一步"
     @AppStorage("wt16.profile.nationality") private var nationalityCode: String = ""
+    /// 常住城市（留空则不区分）。旅程日历把非常住地排在前面显示，例如「某某市+1」而不是「某某市+1」
+    @AppStorage("wt16.profile.homeCity") private var homeCity: String = ""
     @AppStorage("wt16.passport.theme") private var passportThemeRaw: String = PassportTheme.obsidian.rawValue
     @AppStorage(Haptics.enabledKey) private var hapticsEnabled: Bool = true
     @AppStorage("wt16.notify.arrivals") private var notifyArrivals: Bool = true
     @AppStorage("wt16.notify.milestones") private var notifyMilestones: Bool = true
     @AppStorage("wt16.notify.weekly") private var notifyWeekly: Bool = true
     @AppStorage(RecordingWatch.settingKey) private var notifyInterruptions: Bool = false
+    @AppStorage(CarBluetoothWatcher.enabledKey) private var carBluetoothEnabled: Bool = false
+    @AppStorage(CarBluetoothWatcher.deviceNameKey) private var carBluetoothName: String = ""
     @AppStorage(PhotoFootprints.autoImportEnabledKey) private var autoImportPhotos: Bool = false
     @AppStorage(StintPhotoFetcher.locatedOnlyKey) private var photosLocatedOnly: Bool = false
     @AppStorage("wt16.onThisDay.enabled") private var showOnThisDay: Bool = true
@@ -63,6 +67,7 @@ struct SettingsView: View {
         case rondPreview(RondImporter.Preview)
         case tidyPreview(TrackTidy.Plan)
         case photoFixPreview([PhotoFootprints.ManualLocationFixCandidate])
+        case photoStayRepairPreview(PhotoFootprints.PhotoStayRepairScan)
 
         var id: String {
             switch self {
@@ -79,6 +84,7 @@ struct SettingsView: View {
             case .rondPreview(let p): return "rondPreview.\(p.id.uuidString)"
             case .tidyPreview(let p): return "tidyPreview.\(p.id.uuidString)"
             case .photoFixPreview(let items): return "photoFixPreview.\(items.count)"
+            case .photoStayRepairPreview(let scan): return "photoStayRepairPreview.\(scan.repairs.count)"
             }
         }
     }
@@ -100,7 +106,15 @@ struct SettingsView: View {
     @State private var tidyProgressText: String?
     @State private var isScanningPhotoFix = false
     @State private var photoFixProgressText: String?
+    @State private var isScanningPhotoStayRepair = false
+    @State private var photoStayRepairProgressText: String?
     @State private var isCalibratingPhotoTimes = false
+    @State private var photoTimeScanText: String?
+    @State private var showPhotoTimeSheet = false
+    @State private var photoTimeCandidates: [PhotoFootprints.PhotoTimeCalibrationCandidate] = []
+    @State private var photoTimeScanSummary: String?
+    @State private var importTimeDiagnostics: PhotoFootprints.PhotoTimeDiagnostics?
+    @State private var didCopyPhotoTimeLog = false
     @State private var isImportingWorkouts = false
     @State private var workoutProgressText: String?
     @State private var blockingTaskTitle: String?
@@ -147,7 +161,7 @@ struct SettingsView: View {
             }) { sheet in
                 switch sheet {
                 case .profileEdit:
-                    ProfileEditorSheet(name: $profileName, subtitle: $profileSubtitle, nationalityCode: $nationalityCode)
+                    ProfileEditorSheet(name: $profileName, subtitle: $profileSubtitle, nationalityCode: $nationalityCode, homeCity: $homeCity)
                 case .photoImport:
                     PhotoImportSheet()
                 case .addVisit:
@@ -257,12 +271,13 @@ struct SettingsView: View {
                             presentPhotoManualLocationFixResult(result)
                         }
                     }
-                }
-            }
-            .overlay {
-                if let title = blockingTaskTitle {
-                    blockingProgressOverlay(title: title, detail: blockingTaskDetail, progress: blockingTaskProgress)
-                        .transition(.opacity)
+                case .photoStayRepairPreview(let scan):
+                    PhotoStayCoordinateRepairPreviewSheet(scan: scan) { result in
+                        activeSheet = nil
+                        PresentationScheduler.afterDismiss {
+                            presentPhotoStayRepairResult(result)
+                        }
+                    }
                 }
             }
             .alert("提示", isPresented: Binding(get: { alertMessage != nil }, set: { if !$0 { alertMessage = nil } })) {
@@ -295,6 +310,15 @@ struct SettingsView: View {
             }
             .onAppear {
                 motionAuthStatus = CMPedometer.authorizationStatus()
+            }
+        }
+        // ⚠️ 进度弹层必须挂在 NavigationStack 上，不能挂在根 Form 上：
+        // 「导入与导出」等子页面是从这个 stack 里 push 出来的，挂在 Form 上会被子页面整个盖住，
+        // 于是导入时只剩行内那个转圈、看不到任何进度。
+        .overlay {
+            if let title = blockingTaskTitle {
+                blockingProgressOverlay(title: title, detail: blockingTaskDetail, progress: blockingTaskProgress)
+                    .transition(.opacity)
             }
         }
     }
@@ -401,7 +425,58 @@ struct SettingsView: View {
                         .lineLimit(1)
                 }
             }
+
+            NavigationLink {
+                carBluetoothPage
+            } label: {
+                HStack(spacing: 12) {
+                    SettingsRowLabel(title: "车机蓝牙自动暂停", symbol: "car.fill", color: .teal)
+                    Spacer(minLength: 8)
+                    Text(carBluetoothEnabled ? (carBluetoothName.isEmpty ? "任意蓝牙" : carBluetoothName) : "关闭")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+            }
         }
+    }
+
+    private var carBluetoothPage: some View {
+        Form {
+            Section {
+                Toggle(isOn: $carBluetoothEnabled) {
+                    SettingsRowLabel(title: "连上车机蓝牙时暂停记录", symbol: "car.fill", color: .teal)
+                }
+                .onChange(of: carBluetoothEnabled) { _ in
+                    Haptics.selection()
+                    CarBluetoothWatcher.shared.evaluate()
+                }
+
+                if carBluetoothEnabled {
+                    // 输入时不做任何判断（每敲一个字都去读音频路由会明显卡顿），回车或离开页面时再判断一次
+                    TextField("车机蓝牙名称（留空 = 任意蓝牙）", text: $carBluetoothName)
+                        .onSubmit { CarBluetoothWatcher.shared.evaluate() }
+
+                    ForEach(CarBluetoothWatcher.connectedBluetoothNames, id: \.self) { name in
+                        Button {
+                            Haptics.selection()
+                            carBluetoothName = name
+                        } label: {
+                            HStack {
+                                Label("使用当前设备：\(name)", systemImage: "bluetooth")
+                                Spacer()
+                                if carBluetoothName == name { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                }
+            } footer: {
+                Text("上车连上车机蓝牙后，手机不再记录轨迹（车机或行车记录仪会自己记，之后可以导出 GPX 导入）；下车蓝牙断开后自动恢复记录。\n\n你自己手动暂停时不会被自动恢复；手动点「继续记录」也不会被车机蓝牙覆盖。")
+            }
+        }
+        .navigationTitle("车机蓝牙")
+        .navigationBarTitleDisplayMode(.inline)
+        .onDisappear { CarBluetoothWatcher.shared.evaluate() }
     }
 
     private var trackingAdvancedPage: some View {
@@ -444,8 +519,21 @@ struct SettingsView: View {
                         }
                     }
 
+                    NavigationLink {
+                        PrecisionTuningView()
+                    } label: {
+                        HStack(spacing: 12) {
+                            SettingsRowLabel(title: "精度阈值与步长", symbol: "ruler", color: .teal)
+                            Spacer()
+                            Text(tuningSummaryLabel)
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+
                     Picker(selection: $engine.defaultFenceRadius) {
-                        Text("自动（均衡150m/精细80m）").tag(0.0)
+                        Text("自动（均衡100m/精细80m）").tag(0.0)
                         Text("50 米").tag(50.0)
                         Text("80 米").tag(80.0)
                         Text("100 米").tag(100.0)
@@ -549,6 +637,18 @@ struct SettingsView: View {
             }
 
             Section {
+                NavigationLink {
+                    PhotoMetadataInspectorView()
+                } label: {
+                    SettingsRowLabel(title: "查看相册提供的数据", symbol: "list.bullet.rectangle", color: .orange)
+                }
+            } header: {
+                Text("导入用的时间")
+            } footer: {
+                Text("导入阶段只读相册元数据：不读 EXIF、不访问原图、不联网、不解析文件名，时间线直接使用相册的 creationDate。这里可以逐张看到系统相册到底给了哪些字段、没给哪些字段。")
+            }
+
+            Section {
                 Button {
                     activeSheet = .photoImport
                 } label: {
@@ -582,23 +682,163 @@ struct SettingsView: View {
                 .disabled(isScanningPhotoFix || store.stays.isEmpty)
 
                 Button {
+                    runPhotoStayRepairScan()
+                } label: {
+                    HStack(spacing: 8) {
+                        SettingsRowLabel(title: "重算相册停留点坐标（判据收紧后）", symbol: "arrow.triangle.2.circlepath", color: .orange, titleColor: .accentColor)
+                        Spacer(minLength: 6)
+                        if isScanningPhotoStayRepair {
+                            if let text = photoStayRepairProgressText {
+                                Text(text)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(isScanningPhotoStayRepair || store.stays.isEmpty)
+
+                Button {
                     runPhotoTimeCalibration()
                 } label: {
                     HStack(spacing: 8) {
-                        SettingsRowLabel(title: "校准新疆/西藏等照片时间", symbol: "clock.arrow.2.circlepath", color: .orange, titleColor: .accentColor)
+                        SettingsRowLabel(title: "精确校准照片时间（会读取原图）", symbol: "clock.arrow.2.circlepath", color: .orange, titleColor: .accentColor)
                         Spacer(minLength: 6)
                         if isCalibratingPhotoTimes {
+                            if let text = photoTimeScanText {
+                                Text(text)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundColor(.secondary)
+                            }
                             ProgressView()
                         }
                     }
                 }
                 .disabled(isCalibratingPhotoTimes || store.stays.isEmpty)
             } footer: {
-                Text("「无定位筛选与批量补定位」支持按相机型号筛选无 GPS 照片、在地图上选点直接写入标准 WGS-84 EXIF（导出永久有效，且支持撤销）；「校准新疆/西藏等照片时间」可修正其他手机按北京时间拍摄但缺少时区标签时被相册按东六区推断导致的时间差 2 小时问题。")
+                Text("导入本身绝不读取原图。只有你主动点「精确校准照片时间」时，才会为候选照片读取原图 EXIF 并列出证据，**由你确认后**才修正；该功能可能需要从 iCloud 读取原图文件头，耗时与网络有关。\n\n「重算相册停留点坐标」只读相册元数据，用来修正**旧判据误判**留下的偏移：旧判据会把安卓机型（horizontalAccuracy 写成 -1）的原拍 WGS-84 坐标当成 GCJ-02 反解，凭空推走几百米。它只改经纬度，自定义名称与备注保留；应用前会自动创建本地快照。")
+            }
+
+            if let diagnostics = importTimeDiagnostics {
+                Section {
+                    HStack(spacing: 8) {
+                        Text("带定位并已导入")
+                            .font(.footnote)
+                        Spacer(minLength: 6)
+                        Text("\(diagnostics.considered) 张")
+                            .font(.footnote.monospacedDigit())
+                            .foregroundColor(.secondary)
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("改用定位时间戳")
+                            .font(.footnote)
+                        Spacer(minLength: 6)
+                        Text("\(diagnostics.count(of: .gpsTimestamp)) 张")
+                            .font(.footnote.monospacedDigit())
+                            .foregroundColor(.secondary)
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("时间差异常（保留相册时间）")
+                            .font(.footnote)
+                        Spacer(minLength: 6)
+                        Text("\(diagnostics.count(of: .deltaTooLarge)) 张")
+                            .font(.footnote.monospacedDigit())
+                            .foregroundColor(diagnostics.count(of: .deltaTooLarge) > 0 ? .orange : .secondary)
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("命中「疑似手动补定位」")
+                            .font(.footnote)
+                        Spacer(minLength: 6)
+                        Text("\(diagnostics.gpsJudgedManualCount) 张")
+                            .font(.footnote.monospacedDigit())
+                            .foregroundColor(.secondary)
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("实际做了 GCJ-02 反解")
+                            .font(.footnote)
+                        Spacer(minLength: 6)
+                        Text("\(diagnostics.gpsReverseConvertedCount) 张")
+                            .font(.footnote.monospacedDigit())
+                            .foregroundColor(diagnostics.gpsReverseConvertedCount > 0 ? .orange : .secondary)
+                    }
+
+                    if diagnostics.gpsReverseConvertedCount > 0 {
+                        HStack(spacing: 8) {
+                            Text("反解平均 / 最大推离")
+                                .font(.footnote)
+                            Spacer(minLength: 6)
+                            Text(String(format: "%.0f 米 / %.0f 米",
+                                        diagnostics.gpsReverseConvertedAverageMeters,
+                                        diagnostics.gpsReverseConvertedMaxMeters))
+                                .font(.footnote.monospacedDigit())
+                                .foregroundColor(.orange)
+                        }
+
+                        ForEach(Array(diagnostics.gpsShiftSamples.prefix(5).enumerated()), id: \.offset) { _, sample in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(sample.fileName)
+                                    .font(.caption.weight(.semibold))
+                                Text(String(format: "推离 %.0f 米　%.6f, %.6f → %.6f, %.6f",
+                                            sample.shiftMeters,
+                                            sample.rawLatitude, sample.rawLongitude,
+                                            sample.normalizedLatitude, sample.normalizedLongitude))
+                                    .font(.caption2.monospaced())
+                                    .foregroundColor(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+
+                    Button {
+                        let latest = PhotoFootprints.lastImportTimeDiagnostics() ?? diagnostics
+                        importTimeDiagnostics = latest
+                        UIPasteboard.general.string = latest.exportLog()
+                        Haptics.success()
+                        didCopyPhotoTimeLog = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                            didCopyPhotoTimeLog = false
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            SettingsRowLabel(
+                                title: "复制完整导入日志（\(diagnostics.entries.count) 条）",
+                                symbol: "doc.on.doc",
+                                color: .blue,
+                                titleColor: .accentColor
+                            )
+                            Spacer(minLength: 6)
+                            if didCopyPhotoTimeLog {
+                                Text("已复制")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("上次导入记录")
+                } footer: {
+                    Text("导入记录逐张包含文件名、资产 ID、经纬度、相册记录时间、定位时间戳和最终采用时间；导入阶段没有读取任何原图或 EXIF。日志含精确坐标，只有你主动复制才会离开 App；最多保存最近一次导入的 1000 条。\n\n时间规则只读相册元数据：Δ = 相册记录时间 − 定位时间戳。Δ ≤ 0 用相册记录时间（iPhone 的定位时间戳反而晚 8 小时）；0 < Δ ≤ 3 小时改用定位时间戳（新疆的安卓机型相册时间整晚 2 小时）；Δ > 3 小时保留相册记录时间并标为异常。手动补过定位的照片，定位时间戳是补定位的时刻，仍用相册记录时间。\n\n坐标反解统计只做统计，不改变任何判定。当前判据要求同时满足：verticalAccuracy < 0、altitude ≈ 0、speed < 0、course < 0，且 location.timestamp 比 creationDate 晚 1 小时以上；命中后还要在中国境内、且 modificationDate 比 creationDate 晚 1 小时以上，才会当成 GCJ-02 反解成 WGS-84。")
+                }
             }
         }
         .navigationTitle("相册与照片管理")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { importTimeDiagnostics = PhotoFootprints.lastImportTimeDiagnostics() }
+        .onChange(of: activeSheet?.id) { id in
+            if id == nil { importTimeDiagnostics = PhotoFootprints.lastImportTimeDiagnostics() }
+        }
+        .sheet(isPresented: $showPhotoTimeSheet) {
+            PhotoTimeCalibrationSheet(candidates: photoTimeCandidates, summary: photoTimeScanSummary) { picked in
+                applyPhotoTimeCalibration(picked)
+            }
+        }
     }
 
     // MARK: - 5. 数据管理（4 行）
@@ -1231,11 +1471,21 @@ struct SettingsView: View {
         }
     }
 
+    private var tuningSummaryLabel: String {
+        guard engine.precision != .stayOnly else { return "不适用" }
+        let tuning = engine.tuning(for: engine.precision)
+        return "\(Int(tuning.accuracy.rounded()))m / \(Int(tuning.step.rounded()))m"
+    }
+
     private var precisionFooter: String {
         guard engine.isEnabled else {
             return "仅手动：只在你从“今天”页开始记录时使用位置，结束后完全不定位。不需要“始终允许”位置权限。"
         }
         var text = engine.precision.subtitle
+        if engine.precision != .stayOnly {
+            let tuning = engine.tuning(for: engine.precision)
+            text += "\n\n当前参数（\(engine.precision.title)模式）：精度阈值 \(Int(tuning.accuracy.rounded())) 米 · 记录步长 \(Int(tuning.step.rounded())) 米，可在「精度阈值与步长」中按模式调整。"
+        }
         text += "\n\n到访阈值（\(engine.precision.title)模式）：\(VisitRule.summaryLabel(forModeRaw: engine.precision.rawValue))，导入轨迹：\(VisitRule.summaryLabel(forModeRaw: "imported"))。各模式可在「多久算一次到访」中分别配置；已导入轨迹可在下方点「整理已有轨迹」按新阈值重算并清理重叠/沿途短停留。"
         if engine.precision != .stayOnly && engine.precision != .continuous {
             if engine.shortRangeWakeEnabled {
@@ -1257,18 +1507,43 @@ struct SettingsView: View {
         }
         Haptics.selection()
         isCalibratingPhotoTimes = true
+        photoTimeScanText = "扫描中…"
         let snapshot = store.stays
         Task { @MainActor in
-            let updated = await PhotoFootprints.calibrateChinaPhotoStayTimes(in: snapshot)
-            isCalibratingPhotoTimes = false
-            if updated.isEmpty {
-                alertMessage = "未发现需要校准时间的西部照片停留记录（均已与原图北京时间一致）。"
-            } else {
-                store.updateStaysBatch(updated)
-                engine.reloadAfterRestore()
-                Haptics.success()
-                alertMessage = "已校准 \(updated.count) 条照片停留记录的北京时间。"
+            // 扫描阶段只读不写：候选与 EXIF 证据交给详情页，用户确认后才真正平移时间。
+            let result = await PhotoFootprints.scanChinaPhotoTimeCalibration(in: snapshot) { done, total in
+                Task { @MainActor in
+                    if total > 0 { photoTimeScanText = "照片 \(done)/\(total)" }
+                }
             }
+            isCalibratingPhotoTimes = false
+            photoTimeScanText = nil
+            photoTimeScanSummary = result.summaryText
+            if result.candidates.isEmpty {
+                alertMessage = "未发现需要校准时间的照片停留记录。\n\n" + result.summaryText
+            } else {
+                photoTimeCandidates = result.candidates
+                showPhotoTimeSheet = true
+            }
+        }
+    }
+
+    private func applyPhotoTimeCalibration(_ picked: [PhotoFootprints.PhotoTimeCalibrationCandidate]) {
+        guard !picked.isEmpty else { return }
+        // 批量平移时间属于不可逆改写，先留一份自动快照。
+        _ = store.createAutoBackup(reason: .beforePhotoFix, skipIfEmpty: false)
+        let res = PhotoFootprints.applyChinaPhotoTimeCalibration(picked, in: store)
+        guard !res.failed else {
+            Haptics.warning()
+            alertMessage = "写入失败，时间未改动。"
+            return
+        }
+        engine.reloadAfterRestore()
+        Haptics.success()
+        if res.skippedCount > 0 {
+            alertMessage = "已校准 \(res.fixedCount) 条照片停留记录的北京时间。\n\n另有 \(res.skippedCount) 条在扫描之后已被改动或删除，未套用旧提案。"
+        } else {
+            alertMessage = "已校准 \(res.fixedCount) 条照片停留记录的北京时间。"
         }
     }
 
@@ -1310,6 +1585,69 @@ struct SettingsView: View {
         }
         if res.queuedRetagCount > 0 {
             parts.append("已将 \(res.queuedRetagCount) 条无自定义名称的记录加入地点重识别队列。")
+        }
+        alertMessage = parts.joined(separator: "\n")
+    }
+
+    private func runPhotoStayRepairScan() {
+        guard !isScanningPhotoStayRepair else { return }
+        let auth = PhotoFootprints.authorization
+        guard auth == .authorized || auth == .limited else {
+            Haptics.warning()
+            alertMessage = "需要先授予漫迹16「照片」读取权限，才能重算相册停留点坐标。"
+            return
+        }
+        Haptics.selection()
+        isScanningPhotoStayRepair = true
+        photoStayRepairProgressText = "扫描中…"
+        Task { @MainActor in
+            let scan = await PhotoFootprints.findPhotoStayCoordinateRepairs(in: store) { done, total in
+                Task { @MainActor in
+                    if total > 0 { photoStayRepairProgressText = "\(done)/\(total)" }
+                }
+            }
+            isScanningPhotoStayRepair = false
+            photoStayRepairProgressText = nil
+            if scan.repairs.isEmpty {
+                alertMessage = photoStayRepairEmptyMessage(scan)
+            } else {
+                activeSheet = .photoStayRepairPreview(scan)
+            }
+        }
+    }
+
+    /// 扫描结果为空时的说明：把「已正确 / 无法判定 / 无变化 / 找不到照片」分开讲清楚。
+    private func photoStayRepairEmptyMessage(_ scan: PhotoFootprints.PhotoStayRepairScan) -> String {
+        var parts: [String] = ["没有需要重算的相册停留点。"]
+        if scan.alreadyCorrectCount > 0 {
+            parts.append("\(scan.alreadyCorrectCount) 条已经在新判据位置。")
+        }
+        if scan.undeterminedCount > 0 {
+            parts.append("\(scan.undeterminedCount) 条无法判定：时间窗内照片的新旧位置都和停留点对不上，未改动。")
+        }
+        if scan.unchangedCount > 0 {
+            parts.append("\(scan.unchangedCount) 条时间窗内没有因判据变化而改变的照片。")
+        }
+        if scan.noPhotoCount > 0 {
+            parts.append("\(scan.noPhotoCount) 条时间窗内已找不到带定位的照片。")
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    private func presentPhotoStayRepairResult(_ res: PhotoFootprints.PhotoStayCoordinateRepairResult) {
+        if res.queuedRetagCount > 0 {
+            tagger.enqueue()
+        }
+        Haptics.success()
+        var parts: [String] = ["已重算 \(res.fixedCount) 条相册停留点坐标。应用前已自动创建本地快照，可在「导入与导出」里随时回滚。"]
+        if res.queuedRetagCount > 0 {
+            parts.append("已将 \(res.queuedRetagCount) 条无自定义名称的记录加入地点重识别队列。")
+        }
+        if res.failedCount > 0 {
+            parts.append("另有 \(res.failedCount) 条写入失败，建议从本地快照回滚后重试。")
+        }
+        if res.skippedCount > 0 {
+            parts.append("另有 \(res.skippedCount) 条在扫描之后被挪动或已不存在，本次没有处理。")
         }
         alertMessage = parts.joined(separator: "\n")
     }
@@ -1698,6 +2036,7 @@ struct SettingsView: View {
             var msg = "导入完成：共解析 \(s.totalPoints) 个点，新增 \(s.addedChunks) 段轨迹、\(s.addedStays) 个地点"
             if s.removedDrift > 0 { msg += "，清理 \(s.removedDrift) 个漂移点" }
             if s.skippedDuplicates > 0 { msg += "（跳过重复 \(s.skippedDuplicates) 项）" }
+            if s.skippedTimelessWaypoints > 0 { msg += "；另有 \(s.skippedTimelessWaypoints) 个路点没有时间标记，无法确定日期，已丢弃" }
             msg += "。"
             alertMessage = msg
         }
@@ -1771,6 +2110,7 @@ private struct ProfileEditorSheet: View {
     @Binding var name: String
     @Binding var subtitle: String
     @Binding var nationalityCode: String
+    @Binding var homeCity: String
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var avatarStore = ProfileAvatarStore.shared
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -1817,6 +2157,14 @@ private struct ProfileEditorSheet: View {
                     )
                 } footer: {
                     Text("用于护照页判断本国与出入境章。选择“自动”时按停留最久的国家计算。")
+                }
+
+                Section {
+                    TextField("常住城市（留空则不区分）", text: $homeCity)
+                } header: {
+                    Text("常住地")
+                } footer: {
+                    Text("旅程日历里每天的标签优先显示非常住地：例如当天在某某市又去了某某市，会显示「某某市+1」而不是「某某市+1」。填「某某市」或「某某市」都可以。")
                 }
             }
             .navigationTitle("编辑个人资料")
@@ -2283,6 +2631,195 @@ private struct NativeDocumentPicker: UIViewControllerRepresentable {
 
 // MARK: - Photo Manual Location GCJ-02 -> WGS-84 Fix Preview Sheet
 
+private struct PhotoStayCoordinateRepairPreviewSheet: View {
+    let scan: PhotoFootprints.PhotoStayRepairScan
+    let onCompleted: (PhotoFootprints.PhotoStayCoordinateRepairResult) -> Void
+    @EnvironmentObject private var store: DataStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedIDs: Set<UUID>
+    @State private var retagUnlabeled = false
+    @State private var isApplying = false
+    @State private var didCopy = false
+
+    init(
+        scan: PhotoFootprints.PhotoStayRepairScan,
+        onCompleted: @escaping (PhotoFootprints.PhotoStayCoordinateRepairResult) -> Void
+    ) {
+        self.scan = scan
+        self.onCompleted = onCompleted
+        _selectedIDs = State(initialValue: Set(scan.repairs.map(\.id)))
+    }
+
+    private var repairs: [PhotoFootprints.PhotoStayCoordinateRepair] { scan.repairs }
+
+    private var selectedRepairs: [PhotoFootprints.PhotoStayCoordinateRepair] {
+        repairs.filter { selectedIDs.contains($0.id) }
+    }
+
+    /// 没进清单的那些停留点，让「为什么只有这么多条」可见。
+    private var scanSummaryText: String {
+        var parts: [String] = ["待重算 \(scan.repairs.count) 条"]
+        if scan.alreadyCorrectCount > 0 { parts.append("已在新判据位置 \(scan.alreadyCorrectCount) 条") }
+        if scan.undeterminedCount > 0 { parts.append("无法判定 \(scan.undeterminedCount) 条") }
+        if scan.unchangedCount > 0 { parts.append("无判据变化 \(scan.unchangedCount) 条") }
+        if scan.noPhotoCount > 0 { parts.append("找不到照片 \(scan.noPhotoCount) 条") }
+        return "本次扫描：" + parts.joined(separator: " · ")
+    }
+
+    private static let stamp: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text("这些停留点是用**旧判据**导入的：当时把安卓机型的原拍 WGS-84 坐标当成了 GCJ-02 反解，凭空推走几百米。下面是按新判据重算后的位置。")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                    Text(scanSummaryText)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } header: {
+                    Text("说明")
+                }
+
+                Section {
+                    HStack {
+                        Button("全选") {
+                            Haptics.selection()
+                            selectedIDs = Set(repairs.map(\.id))
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("清空") {
+                            Haptics.selection()
+                            selectedIDs.removeAll()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Spacer()
+
+                        Button {
+                            UIPasteboard.general.string = PhotoFootprints.exportRepairList(selectedRepairs)
+                            Haptics.success()
+                            didCopy = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { didCopy = false }
+                        } label: {
+                            Text(didCopy ? "已复制" : "复制清单（\(selectedRepairs.count)）")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(selectedRepairs.isEmpty)
+                    }
+
+                    Toggle("重算后重新识别这些地点的名称", isOn: $retagUnlabeled)
+                } footer: {
+                    Text("只改经纬度，自定义名称与备注一律保留。勾选「重新识别」会把无自定义名称的记录重置为待识别。应用前会自动创建本地快照。\n\n只有停留点确实落在旧判据位置时才会进入清单：已经在新判据位置的、以及时间窗内照片对不上的都不会被改动。")
+                }
+
+                Section("待重算清单（\(repairs.count) 条 · 点击勾选）") {
+                    ForEach(repairs) { item in
+                        Button {
+                            Haptics.selection()
+                            if selectedIDs.contains(item.id) {
+                                selectedIDs.remove(item.id)
+                            } else {
+                                selectedIDs.insert(item.id)
+                            }
+                        } label: {
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: selectedIDs.contains(item.id) ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundColor(selectedIDs.contains(item.id) ? .accentColor : Color(.tertiaryLabel))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.stay.placeName ?? item.stay.customName ?? "（未命名）")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(.primary)
+                                    Text(Self.stamp.string(from: item.stay.arrival))
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                    Text(String(format: "偏移 %.0f 米 · 窗内 %d 张，其中 %d 张不再反解",
+                                                item.shiftMeters, item.assetCount, item.changedAssetCount))
+                                        .font(.caption2.monospaced())
+                                        .foregroundColor(.secondary)
+                                    Text(String(format: "%.6f, %.6f → %.6f, %.6f",
+                                                item.oldCoordinate.latitude, item.oldCoordinate.longitude,
+                                                item.newCoordinate.latitude, item.newCoordinate.longitude))
+                                        .font(.caption2.monospaced())
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .disabled(isApplying)
+            .overlay {
+                if isApplying {
+                    ZStack {
+                        Color.black.opacity(0.32).ignoresSafeArea()
+                        VStack(spacing: 14) {
+                            ProgressView()
+                                .controlSize(.large)
+                            Text("正在重算相册停留点坐标")
+                                .font(.headline)
+                        }
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 22)
+                        .frame(maxWidth: 280)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .shadow(color: .black.opacity(0.18), radius: 18, y: 8)
+                    }
+                }
+            }
+            .navigationTitle("重算停留点坐标")
+            .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(isApplying)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                        .disabled(isApplying)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("重算(\(selectedRepairs.count))") { startApply() }
+                        .fontWeight(.semibold)
+                        .disabled(isApplying || selectedRepairs.isEmpty)
+                }
+            }
+        }
+    }
+
+    private func startApply() {
+        let targets = selectedRepairs
+        guard !isApplying, !targets.isEmpty else { return }
+        Haptics.selection()
+        isApplying = true
+        Task { @MainActor in
+            _ = store.createAutoBackup(reason: .beforePhotoFix, skipIfEmpty: false)
+            let res = await PhotoFootprints.applyPhotoStayCoordinateRepairs(
+                targets,
+                retagUnlabeled: retagUnlabeled,
+                in: store
+            )
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            isApplying = false
+            onCompleted(res)
+        }
+    }
+}
+
 private struct PhotoManualLocationFixPreviewSheet: View {
     enum ModTimeFilter: String, CaseIterable, Identifiable {
         case recent7Days = "最近7天"
@@ -2614,18 +3151,37 @@ private struct PhotoFixCandidateRow: View {
             opts.deliveryMode = .fastFormat
             opts.resizeMode = .fast
             opts.isNetworkAccessAllowed = false
-            var resumed = false
-            PHImageManager.default().requestImage(
+            // ⚠️ PhotoKit 回调在任意队列触发，裸 `var resumed` 存在数据竞争，
+            // 必须用带锁的闸门保证 continuation 只 resume 一次。
+            let flag = ThumbResumeFlag()
+            let requestID = PHImageManager.default().requestImage(
                 for: asset,
                 targetSize: CGSize(width: 96, height: 96),
                 contentMode: .aspectFill,
                 options: opts
             ) { image, _ in
-                guard !resumed else { return }
-                resumed = true
-                continuation.resume(returning: image)
+                if flag.claim() { continuation.resume(returning: image) }
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 4.0) {
+                if flag.claim() {
+                    PHImageManager.default().cancelImageRequest(requestID)
+                    continuation.resume(returning: nil)
+                }
             }
         }
+    }
+}
+
+/// 保证 continuation 只被 resume 一次的闸门（PhotoKit 回调与超时兜底会竞争）。
+private final class ThumbResumeFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
     }
 }
 
@@ -3992,6 +4548,8 @@ private struct PlaceCategoryEditorSheet: View {
     @State private var pinToMainMenu: Bool
     @State private var keywordsText: String
     @State private var expandedSymbolGroups: Set<String>
+    @FocusState private var keywordsFocused: Bool
+    @FocusState private var titleFocused: Bool
 
     init(target: CategoryEditorTarget, onRequestDeleteCustom: @escaping (CustomPlaceCategory) -> Void) {
         self.target = target
@@ -4108,6 +4666,9 @@ private struct PlaceCategoryEditorSheet: View {
                         TextField("输入类型名称（如：健身房、老家）", text: $title)
                             .multilineTextAlignment(.center)
                             .font(.title3.weight(.semibold))
+                            .focused($titleFocused)
+                            .submitLabel(.done)
+                            .onSubmit { titleFocused = false }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 11)
                             .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -4158,9 +4719,21 @@ private struct PlaceCategoryEditorSheet: View {
                         footer: "当苹果地图未返回明确类型或仅返回「商店」时，商户名包含以上任意关键词会自动归入此类型。"
                     ) {
                         VStack(alignment: .leading, spacing: 10) {
-                            TextField("用顿号、逗号或空格分隔（如：理发、美发、造型）", text: $keywordsText, axis: .vertical)
-                                .lineLimit(2...5)
+                            // 单行输入：回车就是「完成」并收起键盘。
+                            // 竖向多行输入在 iOS 16 下回车固定换行（submitLabel 只改键名），
+                            // 且内容刚好占满最小行数时内部会滚动、把首行裁掉一半，看起来像多了一行空白。
+                            TextField("用顿号、逗号或空格分隔（如：理发、美发、造型）", text: $keywordsText)
                                 .font(.subheadline)
+                                .focused($keywordsFocused)
+                                .submitLabel(.done)
+                                .onSubmit { keywordsFocused = false }
+                            let parsedKeywords = PlaceCategoryPreferences.parseKeywords(keywordsText)
+                            if !parsedKeywords.isEmpty {
+                                Text(parsedKeywords.joined(separator: "、"))
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                             if !builtInDefaultKeywords.isEmpty {
                                 let currentParsed = PlaceCategoryPreferences.parseKeywords(keywordsText)
                                 if currentParsed != builtInDefaultKeywords {
@@ -4542,6 +5115,193 @@ private struct VisitDwellThresholdView: View {
             }
         }
         .navigationTitle("多久算一次到访")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 分模式「精度阈值 + 记录步长」配置页
+
+private struct PrecisionTuningView: View {
+    @EnvironmentObject private var engine: LocationEngine
+
+    private static let accuracyPresets: [Double] = [15, 25, 35, 50, 65, 100, 150, 250]
+    private static let stepPresets: [Double] = [5, 10, 15, 20, 30, 50, 80, 100, 150, 200, 300, 500]
+    private static let customTag: Double = -1
+
+    @State private var customAccuracyModes: Set<String> = []
+    @State private var customStepModes: Set<String> = []
+
+    private var tunableModes: [LocationEngine.Precision] {
+        LocationEngine.Precision.allCases.filter { $0 != .stayOnly }
+    }
+
+    private func accuracySelection(for mode: LocationEngine.Precision) -> Binding<Double> {
+        Binding(
+            get: {
+                if customAccuracyModes.contains(mode.rawValue) { return Self.customTag }
+                let value = engine.tuning(for: mode).accuracy
+                return Self.accuracyPresets.contains(value) ? value : Self.customTag
+            },
+            set: { newValue in
+                Haptics.selection()
+                if newValue == Self.customTag {
+                    customAccuracyModes.insert(mode.rawValue)
+                    return
+                }
+                customAccuracyModes.remove(mode.rawValue)
+                var tuning = engine.tuning(for: mode)
+                tuning.accuracy = newValue
+                engine.setTuning(tuning, for: mode)
+            }
+        )
+    }
+
+    private func stepSelection(for mode: LocationEngine.Precision) -> Binding<Double> {
+        Binding(
+            get: {
+                if customStepModes.contains(mode.rawValue) { return Self.customTag }
+                let value = engine.tuning(for: mode).step
+                return stepPresets(for: mode).contains(value) ? value : Self.customTag
+            },
+            set: { newValue in
+                Haptics.selection()
+                if newValue == Self.customTag {
+                    customStepModes.insert(mode.rawValue)
+                    return
+                }
+                customStepModes.remove(mode.rawValue)
+                var tuning = engine.tuning(for: mode)
+                tuning.step = newValue
+                engine.setTuning(tuning, for: mode)
+            }
+        )
+    }
+
+    private func accuracyValue(for mode: LocationEngine.Precision) -> Binding<Double> {
+        Binding(
+            get: { engine.tuning(for: mode).accuracy },
+            set: { newValue in
+                var tuning = engine.tuning(for: mode)
+                tuning.accuracy = newValue
+                engine.setTuning(tuning, for: mode)
+            }
+        )
+    }
+
+    private func stepValue(for mode: LocationEngine.Precision) -> Binding<Double> {
+        Binding(
+            get: { engine.tuning(for: mode).step },
+            set: { newValue in
+                var tuning = engine.tuning(for: mode)
+                tuning.step = newValue
+                engine.setTuning(tuning, for: mode)
+            }
+        )
+    }
+
+    private func isAccuracyCustom(_ mode: LocationEngine.Precision) -> Bool {
+        customAccuracyModes.contains(mode.rawValue) || !Self.accuracyPresets.contains(engine.tuning(for: mode).accuracy)
+    }
+
+    private func isStepCustom(_ mode: LocationEngine.Precision) -> Bool {
+        customStepModes.contains(mode.rawValue) || !stepPresets(for: mode).contains(engine.tuning(for: mode).step)
+    }
+
+    /// 该模式可选的步长档位：只保留不低于系统硬件距离过滤的值（再小系统也不会下发更密的点）
+    private func stepPresets(for mode: LocationEngine.Precision) -> [Double] {
+        let lower = LocationEngine.hardwareDistanceFilter(for: mode)
+        return Self.stepPresets.filter { $0 >= lower }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Text("精度阈值：定位精度差于该值的点直接丢弃，不写入轨迹。\n记录步长：与上一个落盘点距离不足该值时不记录；下限是该模式的系统硬件距离过滤（省电 150 米 / 均衡 20 米 / 精细与持续 5 米），比它更小的选项已去掉。\n阈值越紧轨迹越贴合街道，但室内/高楼等信号差的环境更容易出现断点。")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            }
+
+            ForEach(tunableModes) { mode in
+                Section {
+                    Picker(selection: accuracySelection(for: mode)) {
+                        ForEach(Self.accuracyPresets, id: \.self) { value in
+                            Text("\(Int(value)) 米").tag(value)
+                        }
+                        Text("自定义").tag(Self.customTag)
+                    } label: {
+                        SettingsRowLabel(title: "精度阈值", symbol: "scope", color: .blue)
+                    }
+
+                    if isAccuracyCustom(mode) {
+                        Stepper(value: accuracyValue(for: mode), in: LocationEngine.PrecisionTuning.accuracyRange, step: 5) {
+                            HStack {
+                                Text("自定义精度阈值")
+                                Spacer()
+                                Text("\(Int(engine.tuning(for: mode).accuracy.rounded())) 米")
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+
+                    Picker(selection: stepSelection(for: mode)) {
+                        ForEach(stepPresets(for: mode), id: \.self) { value in
+                            Text("\(Int(value)) 米").tag(value)
+                        }
+                        Text("自定义").tag(Self.customTag)
+                    } label: {
+                        SettingsRowLabel(title: "记录步长", symbol: "arrow.left.and.right", color: .teal)
+                    }
+
+                    if isStepCustom(mode) {
+                        Stepper(
+                            value: stepValue(for: mode),
+                            in: LocationEngine.hardwareDistanceFilter(for: mode)...LocationEngine.PrecisionTuning.stepRange.upperBound,
+                            step: 5
+                        ) {
+                            HStack {
+                                Text("自定义记录步长")
+                                Spacer()
+                                Text("\(Int(engine.tuning(for: mode).step.rounded())) 米")
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                } header: {
+                    HStack(spacing: 6) {
+                        Text("\(mode.title)模式")
+                        if mode == engine.precision {
+                            Text("当前")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.accentColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        }
+                    }
+                } footer: {
+                    let defaults = LocationEngine.defaultTuning(for: mode)
+                    let hardware = Int(LocationEngine.hardwareDistanceFilter(for: mode).rounded())
+                    if engine.tuning(for: mode) == defaults {
+                        Text("默认：精度阈值 \(Int(defaults.accuracy.rounded())) 米 · 记录步长 \(Int(defaults.step.rounded())) 米。系统硬件距离过滤 \(hardware) 米，步长不能低于它。")
+                    } else {
+                        Text("已自定义（默认精度阈值 \(Int(defaults.accuracy.rounded())) 米 · 记录步长 \(Int(defaults.step.rounded())) 米）。系统硬件距离过滤 \(hardware) 米，步长不能低于它。")
+                    }
+                }
+            }
+
+            Section {
+                Button("全部恢复默认", role: .destructive) {
+                    engine.resetAllTunings()
+                    customAccuracyModes.removeAll()
+                    customStepModes.removeAll()
+                    Haptics.success()
+                }
+                .disabled(engine.precisionTunings.isEmpty)
+            } footer: {
+                Text("「仅停留」模式不记录 GPS 轨迹点，无需设置精度阈值与步长。修改后立即对后续定位生效，无需重启记录。")
+            }
+        }
+        .navigationTitle("精度阈值与步长")
         .navigationBarTitleDisplayMode(.inline)
     }
 }

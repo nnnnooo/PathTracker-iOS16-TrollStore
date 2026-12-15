@@ -27,9 +27,10 @@ final class StayAnnotation: NSObject, MKAnnotation {
     var title: String? { stay.displayName }
     var subtitle: String? { stay.subtitle }
 
-    init(stay: Stay) {
+    /// `displayCoordinate`：命中活跃地点规则时传规则位置，同一地点的多次到访在地图上只显示一个标记
+    init(stay: Stay, displayCoordinate: CLLocationCoordinate2D? = nil) {
         self.stay = stay
-        self.coordinate = stay.coordinate.onMap
+        self.coordinate = (displayCoordinate ?? stay.coordinate).onMap
     }
 }
 
@@ -161,6 +162,8 @@ struct DayRouteMapView: UIViewRepresentable {
     let chunks: [TrackChunk]
     let pendingPoints: [TrackPoint]
     let stays: [Stay]
+    /// 命中活跃地点规则的停留统一画在规则位置上，避免同一地点的多次到访出现两个标记
+    var stayDisplayCoordinates: [UUID: CLLocationCoordinate2D] = [:]
     let currentLocation: CLLocation?
     var dayKey: Date? = nil
     var useFlatElevation: Bool = false
@@ -172,6 +175,8 @@ struct DayRouteMapView: UIViewRepresentable {
     var isDebugWalker: Bool = false
     var debugWalkerMoving: Bool = false
     var debugWalkerSpeedKmh: Double = 0
+    /// 系统罗盘固定在地图右上角，会和叠加在右上角的自定义按钮重叠；小地图上不需要方向复位。
+    var showsCompass: Bool = true
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -182,7 +187,7 @@ struct DayRouteMapView: UIViewRepresentable {
         map.preferredConfiguration = config
         map.delegate = context.coordinator
         map.showsUserLocation = (currentLocation != nil && !isDebugSimulating)
-        map.showsCompass = true
+        map.showsCompass = showsCompass
         return map
     }
 
@@ -230,7 +235,7 @@ struct DayRouteMapView: UIViewRepresentable {
         let activeSleepID = isSleeping ? sleepingStayID : nil
         context.coordinator.sleepingStayID = activeSleepID
         let chunksSig = chunks.map {
-            "\($0.id.uuidString):\($0.pointCount):\(Int($0.distance.rounded())):\($0.modeRaw)"
+            "\($0.id.uuidString):\($0.pointCount):\(SafeNumber.int($0.distance, rounding: .toNearestOrAwayFromZero)):\($0.modeRaw)"
         }.joined(separator: ",")
         let staysSig = stays.map { "\($0.id.uuidString):\($0.displayName):\($0.categoryRaw ?? ""):\($0.isLandmark)" }.joined(separator: ",") + "|\(activeSleepID?.uuidString ?? "")"
         let visiblePendingPoints: [TrackPoint]
@@ -327,7 +332,7 @@ struct DayRouteMapView: UIViewRepresentable {
             let oldStays = map.annotations.filter { $0 is StayAnnotation }
             if !oldStays.isEmpty { map.removeAnnotations(oldStays) }
             for stay in stays {
-                let ann = StayAnnotation(stay: stay)
+                let ann = StayAnnotation(stay: stay, displayCoordinate: stayDisplayCoordinates[stay.id])
                 map.addAnnotation(ann)
                 if !context.coordinator.hasFittedInitialRegion {
                     allCoords.append(ann.coordinate)

@@ -196,7 +196,9 @@ final class CalendarExportService: ObservableObject {
         let status = EKEventStore.authorizationStatus(for: .event)
         if #available(iOS 17.0, *) {
             // iOS 17 起授权成功后的状态是 .fullAccess，旧的 == .authorized 判断会永远返回 false。
-            return status == .fullAccess || status == .authorized
+            // 本服务只「写」日历（仅 eventStore.save），不读事件，.writeOnly 足够用。
+            // 旧实现不认 .writeOnly，老用户升级后导出功能失效且不会再弹授权窗，只能手动去设置。
+            return status == .fullAccess || status == .writeOnly || status == .authorized
         }
         return status == .authorized
     }
@@ -205,7 +207,7 @@ final class CalendarExportService: ObservableObject {
         let status = EKEventStore.authorizationStatus(for: .event)
         if #available(iOS 17.0, *) {
             switch status {
-            case .fullAccess:
+            case .fullAccess, .writeOnly:
                 return true
             case .notDetermined:
                 return (try? await eventStore.requestFullAccessToEvents()) ?? false

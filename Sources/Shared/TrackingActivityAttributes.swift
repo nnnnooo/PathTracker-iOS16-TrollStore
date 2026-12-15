@@ -18,6 +18,8 @@ struct TrackingActivityAttributes: ActivityAttributes {
         var isLocked: Bool = false
         var sinceDate: Date
         var updatedAt: Date
+        /// 充电锁定保护中（可从锁屏/灵动岛一键「本次充电不再锁定」）。可选值：旧卡片状态没有这个键时解码为 nil
+        var isChargingLocked: Bool? = nil
     }
 
     /// 区分正式版 (waytrace16) 与并存测试版 (waytrace16test) 的 URL Scheme

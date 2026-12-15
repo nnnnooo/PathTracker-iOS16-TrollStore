@@ -23,6 +23,7 @@ struct StayDetailSheet: View {
         case renamePlace
         case adjustTime
         case placeRule
+        case splitStay
         #if DEBUG
         case debugRawAppleData
         #endif
@@ -202,6 +203,16 @@ struct StayDetailSheet: View {
                         }
                         .disabled(tagger.isTagging)
 
+                        // 识别错了（一条停留其实去了两个地方）时拆成两条：外沿时间不动，拆完再单独改地点
+                        if let dep = current.departure, dep.timeIntervalSince(current.arrival) >= StaySplitSheet.minPartDuration * 2 {
+                            Button {
+                                Haptics.selection()
+                                activeSheet = ActiveSheet(kind: .splitStay)
+                            } label: {
+                                Label("分割停留", systemImage: "scissors")
+                            }
+                        }
+
                         if ChinaCoordinates.isInMainland(current.coordinate) {
                             Button {
                                 Haptics.selection()
@@ -302,6 +313,10 @@ struct StayDetailSheet: View {
                     }
                 case .placeRule:
                     PlaceRuleEditorSheet(stay: current)
+                case .splitStay:
+                    StaySplitSheet(stay: current) { splitDate, first, second in
+                        splitStay(current, at: splitDate, first: first, second: second)
+                    }
                 #if DEBUG
                 case .debugRawAppleData:
                     DebugAppleRawDataSheet(stay: current)
@@ -387,7 +402,7 @@ struct StayDetailSheet: View {
             } message: {
                 Text(calendarExportMessage ?? "")
             }
-            .task(id: "\(current.id.uuidString)|\(store.stays.count)") {
+            .task(id: "\(current.id.uuidString)|\(store.placesRevision)") {
                 let dayStays = store.stays(on: current.arrival)
                 photos = await StintPhotoFetcher.shared.stayPhotoItems(for: current, among: dayStays)
             }
@@ -871,6 +886,66 @@ struct StayDetailSheet: View {
             Task {
                 _ = await tagger.retagWithPOI(stayID: stayID)
             }
+        }
+    }
+
+    /// 把一条停留按分割点拆成两条（参考 Rond「划分为多活动」）。
+    ///
+    /// - 第一段沿用原记录：ID、照片、备注都不动，只是离开时间收到分割点；
+    /// - 第二段是同内容的新记录：到达时间从分割点开始，离开时间保持原值；
+    /// - 两段的外沿时间不变，所以分割后不需要再手动改时间；
+    /// - 地点与类型可以在分割页就地改（`first` / `second`），不改就沿用原记录。
+    private func splitStay(
+        _ target: Stay,
+        at splitDate: Date,
+        first: StaySplitSheet.PartOverride,
+        second: StaySplitSheet.PartOverride
+    ) {
+        guard let departure = target.departure else { return }
+        let total = departure.timeIntervalSince(target.arrival)
+        guard total >= StaySplitSheet.minPartDuration * 2,
+              splitDate.timeIntervalSince(target.arrival) >= StaySplitSheet.minPartDuration,
+              departure.timeIntervalSince(splitDate) >= StaySplitSheet.minPartDuration else {
+            Haptics.warning()
+            return
+        }
+        let ratio = SafeNumber.unit(splitDate.timeIntervalSince(target.arrival) / total)
+        let firstSamples = min(max(1, SafeNumber.int(Double(target.sampleCount) * ratio)), max(1, target.sampleCount - 1))
+
+        var part1 = target
+        part1.departure = splitDate
+        part1.sampleCount = firstSamples
+        applySplitOverride(first, to: &part1)
+        var part2 = target
+        part2.id = UUID()
+        part2.arrival = splitDate
+        part2.sampleCount = max(1, target.sampleCount - firstSamples)
+        applySplitOverride(second, to: &part2)
+
+        // 两条记录首尾相接（不重叠），用批量写入避免触发重叠清理逻辑
+        guard store.updateStaysBatch([part1, part2]) else {
+            Haptics.warning()
+            return
+        }
+        Haptics.success()
+    }
+
+    /// 把分割页里选的地点/类型落到这一段上
+    private func applySplitOverride(_ override: StaySplitSheet.PartOverride, to stay: inout Stay) {
+        if let place = override.place {
+            stay.customName = place.name.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            stay.isUserLabeled = true
+            if place.replacesLocation {
+                stay.latitude = place.coordinate.latitude
+                stay.longitude = place.coordinate.longitude
+                if let street = place.street, !street.isEmpty { stay.street = street }
+                stay.placeName = place.name
+            }
+        }
+        if override.categoryChosen {
+            stay.categoryRaw = override.categoryRaw
+            stay.isLandmark = override.isLandmark
+            if override.categoryRaw != nil { stay.isUserLabeled = true }
         }
     }
 
@@ -2313,6 +2388,285 @@ private struct StayTimeAdjustSheet: View {
     }
 }
 
+// MARK: - Rond-style Split Stay Sheet（划分为多活动）
+
+/// 把一条停留按分割点拆成前后两条：外沿时间不变，只决定从哪里切开。
+/// 参考 Rond 的「划分为多活动」：待分割信息 → 分割点滑杆 → 两段各自可改地点与类型。
+private struct StaySplitSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    /// 每一段至少要有的时长，避免切出几秒的碎片
+    static let minPartDuration: TimeInterval = 60
+
+    /// 一段的可选改法：地点与类型都不动就沿用原记录
+    struct PartOverride {
+        var place: PlaceCandidate?
+        var categoryRaw: String?
+        var isLandmark: Bool = false
+        /// 用户是否手动选过类型（选过就不再被新地点自带的类型覆盖）
+        var categoryChosen = false
+    }
+
+    private struct PartIndex: Identifiable {
+        let id: Int
+    }
+
+    let stay: Stay
+    let onSplit: (Date, PartOverride, PartOverride) -> Void
+
+    /// 分割点相对到达时间的秒数
+    @State private var splitOffset: TimeInterval
+    @State private var part1 = PartOverride()
+    @State private var part2 = PartOverride()
+    @State private var pickingPart: PartIndex?
+    @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
+
+    init(stay: Stay, onSplit: @escaping (Date, PartOverride, PartOverride) -> Void) {
+        self.stay = stay
+        self.onSplit = onSplit
+        let total = max(0, (stay.departure ?? stay.arrival).timeIntervalSince(stay.arrival))
+        // 默认切在正中间（按分钟取整），并保证两端各留够最小时长
+        let mid = (total / 2 / 60).rounded() * 60
+        let lower = Self.minPartDuration
+        let upper = max(lower, total - Self.minPartDuration)
+        _splitOffset = State(initialValue: min(max(mid, lower), upper))
+    }
+
+    private var departure: Date { stay.departure ?? stay.arrival }
+    private var totalDuration: TimeInterval { max(0, departure.timeIntervalSince(stay.arrival)) }
+    private var splitDate: Date { stay.arrival.addingTimeInterval(splitOffset) }
+    private var sliderRange: ClosedRange<TimeInterval> {
+        let lower = Self.minPartDuration
+        return lower...max(lower, totalDuration - Self.minPartDuration)
+    }
+    private var canSplit: Bool {
+        totalDuration >= Self.minPartDuration * 2
+            && splitOffset >= Self.minPartDuration
+            && totalDuration - splitOffset >= Self.minPartDuration
+    }
+
+    private func override(for index: Int) -> PartOverride { index == 1 ? part1 : part2 }
+    private func setOverride(_ value: PartOverride, for index: Int) {
+        if index == 1 { part1 = value } else { part2 = value }
+    }
+
+    /// 跨天的停留补上日期，避免「23:30 – 00:15」看不出是第二天
+    private func timeLabel(_ date: Date) -> String {
+        if Calendar.current.isDate(date, inSameDayAs: stay.arrival) {
+            return Formatters.string(date, format: "HH:mm")
+        }
+        return Formatters.string(date, format: "M/d HH:mm")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("待分割") {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            Circle()
+                                .fill(Color(.tertiarySystemFill))
+                                .frame(width: 40, height: 40)
+                            Image(systemName: stay.categoryDisplaySymbol)
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(.secondary)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(stay.displayName)
+                                    .font(.headline)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(Formatters.duration(totalDuration))
+                                    .font(.caption.weight(.medium).monospacedDigit())
+                                    .foregroundColor(.secondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color(.tertiarySystemFill), in: Capsule())
+                            }
+                            Text("\(Formatters.string(stay.arrival, format: "M月d日 HH:mm")) – \(Formatters.string(departure, format: "HH:mm"))")
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("分割点") {
+                    HStack {
+                        Text("分割点")
+                        Spacer()
+                        Text(Formatters.string(splitDate, format: "HH:mm"))
+                            .font(.body.weight(.semibold).monospacedDigit())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    Slider(value: $splitOffset, in: sliderRange, step: 60)
+                        .onChange(of: splitOffset) { newValue in
+                            // 每拖过 5 分钟震一下，长停留快速拖动时不会震成一片
+                            let minute = SafeNumber.int(newValue / 60, rounding: .toNearestOrAwayFromZero)
+                            if minute % 5 == 0 { Haptics.selection() }
+                        }
+                    HStack {
+                        Text(timeLabel(stay.arrival))
+                        Spacer()
+                        Text(timeLabel(departure))
+                    }
+                    .font(.caption.monospacedDigit())
+                    .foregroundColor(.secondary)
+                }
+
+                partSection(index: 1, start: stay.arrival, end: splitDate)
+                partSection(index: 2, start: splitDate, end: departure)
+            }
+            .navigationTitle("分割停留")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        Haptics.selection()
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("分割") {
+                        Haptics.medium()
+                        let target = splitDate
+                        let first = part1
+                        let second = part2
+                        dismiss()
+                        // 先关弹窗，下一帧再写库，避免 dismiss 与写库同帧竞争
+                        DispatchQueue.main.async { onSplit(target, first, second) }
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(!canSplit)
+                }
+            }
+            .sheet(item: $pickingPart, onDismiss: { pickingPart = nil }) { item in
+                StayChangePlaceSheet(stay: anchorStay(for: item.id)) { candidate in
+                    apply(candidate: candidate, to: item.id)
+                }
+            }
+        }
+    }
+
+    /// 一段的预览卡片：停留时长 + 地点 + 类型，两项都能就地改
+    private func partSection(index: Int, start: Date, end: Date) -> some View {
+        let part = override(for: index)
+        let raw = part.categoryChosen ? part.categoryRaw : stay.categoryRaw
+        let isLandmark = part.categoryChosen ? part.isLandmark : stay.isLandmark
+        return Section {
+            LabeledContent("停留时长", value: Formatters.duration(max(0, end.timeIntervalSince(start))))
+
+            Button {
+                Haptics.selection()
+                pickingPart = PartIndex(id: index)
+            } label: {
+                HStack {
+                    Text("地点")
+                    Spacer()
+                    Text(part.place?.name ?? stay.displayName)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(Color(.tertiaryLabel))
+                }
+            }
+            .foregroundColor(.primary)
+
+            Menu {
+                ForEach(categoryPrefs.pinnedEntries) { entry in
+                    let entryRaw = entry.kindRawValue ?? entry.id
+                    Button {
+                        Haptics.selection()
+                        setCategory(entryRaw, isLandmark: entryRaw == "sight", for: index)
+                    } label: {
+                        HStack {
+                            Label(entry.title, systemImage: entry.symbol)
+                            if raw == entryRaw { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+                PlaceCategoryMoreMenu(currentRaw: raw) { selection in
+                    Haptics.selection()
+                    switch selection {
+                    case .kind(let rawValue):
+                        setCategory(rawValue == "none" ? nil : rawValue, isLandmark: rawValue == "sight", for: index)
+                    case .raw(let rawValue):
+                        setCategory(rawValue, isLandmark: rawValue == "MKPOICategoryLandmark", for: index)
+                    }
+                }
+                Divider()
+                Button {
+                    Haptics.selection()
+                    setCategory(nil, isLandmark: false, for: index)
+                } label: {
+                    Label("无类型", systemImage: "minus.circle")
+                }
+            } label: {
+                HStack {
+                    Text("类型")
+                    Spacer()
+                    HStack(spacing: 5) {
+                        Image(systemName: isLandmark ? "star.fill" : PlaceCategory.displaySymbol(forRawValue: raw))
+                            .font(.caption.weight(.semibold))
+                        Text(isLandmark ? PlaceCategory.displayTitle(forRawValue: "sight") : PlaceCategory.displayTitle(forRawValue: raw))
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .opacity(0.65)
+                    }
+                    .foregroundColor(isLandmark ? PlaceCategory.displayTint(forRawValue: "sight") : PlaceCategory.displayTint(forRawValue: raw))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background((isLandmark ? PlaceCategory.displayTint(forRawValue: "sight") : PlaceCategory.displayTint(forRawValue: raw)).opacity(0.14), in: Capsule())
+                }
+                .foregroundColor(.primary)
+            }
+        } header: {
+            Text("\(timeLabel(start)) – \(timeLabel(end))")
+        } footer: {
+            if index == 2 {
+                Text("两段的外沿时间保持不变，不用再改时间。地点和类型可以在这里直接改，也可以分割后到各自详情页再改。")
+            }
+        }
+    }
+
+    private func setCategory(_ raw: String?, isLandmark: Bool, for index: Int) {
+        var part = override(for: index)
+        part.categoryRaw = raw
+        part.isLandmark = isLandmark
+        part.categoryChosen = true
+        setOverride(part, for: index)
+    }
+
+    /// 选点页的锚点：用这一段的时间（已选过新地点就用新地点的坐标）
+    private func anchorStay(for index: Int) -> Stay {
+        var copy = stay
+        if index == 1 { copy.departure = splitDate } else { copy.arrival = splitDate }
+        if let place = override(for: index).place, place.replacesLocation {
+            copy.latitude = place.coordinate.latitude
+            copy.longitude = place.coordinate.longitude
+        }
+        return copy
+    }
+
+    private func apply(candidate: PlaceCandidate, to index: Int) {
+        Haptics.selection()
+        var part = override(for: index)
+        part.place = candidate
+        // 换了地点且用户还没手动选过类型：跟随新地点自带的类型
+        if !part.categoryChosen, candidate.replacesLocation, let raw = candidate.categoryRaw {
+            part.categoryRaw = raw
+            part.isLandmark = (raw == "sight" || raw == "MKPOICategoryLandmark")
+        }
+        setOverride(part, for: index)
+    }
+}
+
 // MARK: - Rond-style Place Rule Adjustment Sheet (Active / Radius / Min Dwell / Drift Scatter)
 
 /// 「更多类型」二级菜单：完整覆盖苹果原生地图类型，按类别分组；
@@ -2907,7 +3261,7 @@ struct PlaceRuleEditorSheet: View {
                 } else {
                     placeName = stay.displayName
                     centerCoord = stay.coordinate
-                    radius = 150
+                    radius = 100
                     minDwellMinutes = 10
                     isActive = false
                 }

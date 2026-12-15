@@ -336,6 +336,11 @@ struct AllRoutesMapScreen: View {
     @State private var cachedTotalDistanceText: String = RoutesAtlasCache.totalDistanceText
     @State private var landscapeControlsCollapsed = false
     @State private var recenterToken = 0
+    /// 筛选条件变化后必须重新取景。
+    /// ⚠️ 不能靠 coordinator 比较 `focus`/`kind` 判断：`shown` 是在 `.onChange` 里重算的，
+    /// 而视图会先用「新筛选 + 旧数据」更新一次地图（按旧数据取景），随后才换成新数据，
+    /// 第二次更新时 focus/kind 已经没变化，于是不再取景 —— 表现就是「重新选了时间或交通方式，地图不跟着缩放」。
+    @State private var reframeToken = 0
     @State private var captureProxy = RoutesMapCaptureProxy()
     #if DEBUG
     @State private var tuningToken: String = AtlasTuningStore.signature
@@ -423,15 +428,19 @@ struct AllRoutesMapScreen: View {
     private static func formatDistance(_ meters: Double) -> String {
         let km = meters / 1000.0
         if km >= 100 {
-            let formatted = NumberFormatter.localizedString(from: NSNumber(value: Int(km.rounded())), number: .decimal)
+            let formatted = NumberFormatter.localizedString(from: NSNumber(value: SafeNumber.int(km, rounding: .toNearestOrAwayFromZero)), number: .decimal)
             return "\(formatted) 公里"
         } else if km >= 1 {
             return String(format: "%.1f 公里", km)
         }
-        return "\(Int(meters.rounded())) 米"
+        return "\(SafeNumber.int(meters, rounding: .toNearestOrAwayFromZero)) 米"
     }
 
     private func recomputeFilteredSummary() {
+        #if DEBUG
+        let recomputeStart = CFAbsoluteTimeGetCurrent()
+        defer { AtlasTraceBox.shared.time("recomputeFilteredSummary", (CFAbsoluteTimeGetCurrent() - recomputeStart) * 1000) }
+        #endif
         // ⚠️ 原来这里要跑 6 遍全量：`scopeLines` 过滤、`filtered` 过滤、`years` 的 map、
         // `kinds` 对 6 个枚举各做一次 `scopeLines.contains`（6×n）、`days` 的 map、再加一次 reduce。
         // 这个函数挂在 span / kind / selectedPlace / pendingPoints.count 四个 onChange 上，
@@ -467,6 +476,9 @@ struct AllRoutesMapScreen: View {
         }
 
         cachedShown = filtered
+        #if DEBUG
+        AtlasTraceBox.shared.note("筛选：池 \(pool.count) 条 → 显示 \(filtered.count) 条")
+        #endif
         cachedPastYears = yearSet.sorted(by: >)
         cachedAvailableKinds = RouteKind.allCases.filter { k in
             k == .all || modesInScope.contains { k.includes($0) }
@@ -554,6 +566,7 @@ struct AllRoutesMapScreen: View {
                     isLightMap: isLightMap,
                     initialRegion: sharedRegion.wrappedValue,
                     recenterToken: recenterToken,
+                    frameToken: reframeToken,
                     tuningToken: tuningToken,
                     captureProxy: captureProxy,
                     sharedHost: sharedHost,
@@ -574,6 +587,7 @@ struct AllRoutesMapScreen: View {
                     isLightMap: isLightMap,
                     initialRegion: sharedRegion.wrappedValue,
                     recenterToken: recenterToken,
+                    frameToken: reframeToken,
                     tuningToken: tuningToken,
                     captureProxy: captureProxy,
                     sharedHost: nil,
@@ -663,11 +677,23 @@ struct AllRoutesMapScreen: View {
             await buildAtlasLines()
         }
         .onAppear {
-            if isLoaded { recomputeFilteredSummary() }
+            if isLoaded {
+                recomputeFilteredSummary()
+                reframeToken &+= 1
+            }
         }
-        .onChange(of: span) { _ in recomputeFilteredSummary() }
-        .onChange(of: selectedPlace?.id) { _ in recomputeFilteredSummary() }
-        .onChange(of: kind) { _ in recomputeFilteredSummary() }
+        .onChange(of: span) { _ in
+            recomputeFilteredSummary()
+            reframeToken &+= 1
+        }
+        .onChange(of: selectedPlace?.id) { _ in
+            recomputeFilteredSummary()
+            reframeToken &+= 1
+        }
+        .onChange(of: kind) { _ in
+            recomputeFilteredSummary()
+            reframeToken &+= 1
+        }
         .onChange(of: engine.pendingPoints.count) { _ in
             if engine.isRecording { recomputeFilteredSummary() }
         }
@@ -1428,6 +1454,10 @@ struct AllRoutesMapScreen: View {
     }
 
     private func buildAtlasLines() async {
+        #if DEBUG
+        let buildStart = CFAbsoluteTimeGetCurrent()
+        defer { AtlasTraceBox.shared.time("buildAtlasLines.total", (CFAbsoluteTimeGetCurrent() - buildStart) * 1000) }
+        #endif
         let sig = currentDataSignature
         if RoutesAtlasCache.signature == sig, !RoutesAtlasCache.lines.isEmpty {
             allLines = RoutesAtlasCache.lines
@@ -1473,9 +1503,15 @@ struct AllRoutesMapScreen: View {
             let places = RoutePlace.all(from: stays)
             return (lines, places)
         }.value
+        // ⚠️ detached 任务不可取消：`.task(id: currentDataSignature)` 在签名变化时会取消本 task 并起新任务，
+        // 旧任务晚完成若仍写 @State 与全局缓存，界面会回退到过期数据、缓存也会被盖上过期签名。
+        guard !Task.isCancelled else { return }
         allLines = built.0
         allPlaces = built.1
         isLoaded = true
+        #if DEBUG
+        AtlasTraceBox.shared.note("数据规模：轨迹段 \(built.0.count) 条")
+        #endif
         recomputeFilteredSummary()
         RoutesAtlasCache.signature = sig
         RoutesAtlasCache.lines = built.0
@@ -1763,6 +1799,8 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
     let isLightMap: Bool
     let initialRegion: MKCoordinateRegion?
     let recenterToken: Int
+    /// 筛选条件变化时递增，coordinator 据此用**最新数据**重新取景
+    var frameToken: Int = 0
     var tuningToken: String = ""
     let captureProxy: RoutesMapCaptureProxy
     var sharedHost: UnifiedSharedMapHost? = nil
@@ -1821,7 +1859,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
             applyMapStyle(mapStyle, to: map)
         }
         context.coordinator.onRegionChanged = onRegionChanged
-        context.coordinator.update(map, lines: lines, kind: kind, isLightMap: isLightMap, focus: focus, fitsWhole: fitsWhole, everywhere: everywhere, recenterToken: recenterToken, tuningToken: tuningToken)
+        context.coordinator.update(map, lines: lines, kind: kind, isLightMap: isLightMap, focus: focus, fitsWhole: fitsWhole, everywhere: everywhere, recenterToken: recenterToken, frameToken: frameToken, tuningToken: tuningToken)
         if sharedHost != nil && (!lines.isEmpty || !everywhere.isEmpty) {
             sharedHost?.hasFramedInitial = true
         }
@@ -1881,6 +1919,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         private var framed = false
         private var atHome = false
         private var lastRecenterToken = 0
+        private var lastFrameToken = 0
         private var lastTuningToken = ""
         private var drawnDetail: AllRoutesMapScreen.AtlasLine.Detail?
         private var drawnIsLightMap: Bool?
@@ -1935,7 +1974,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
         }
 
         func update(_ map: MKMapView, lines: [AllRoutesMapScreen.AtlasLine], kind: AllRoutesMapScreen.RouteKind,
-                    isLightMap: Bool, focus: String, fitsWhole: Bool, everywhere: [AllRoutesMapScreen.AtlasLine], recenterToken: Int, tuningToken: String = "") {
+                    isLightMap: Bool, focus: String, fitsWhole: Bool, everywhere: [AllRoutesMapScreen.AtlasLine], recenterToken: Int, frameToken: Int = 0, tuningToken: String = "") {
             #if DEBUG
             AtlasTraceBox.shared.time("updateUIView.call", 0)
             let updateStart = CFAbsoluteTimeGetCurrent()
@@ -1950,6 +1989,8 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
 
             let forceRecenter = recenterToken != lastRecenterToken
             lastRecenterToken = recenterToken
+            let reframeRequested = frameToken != lastFrameToken
+            lastFrameToken = frameToken
             if tuningToken != lastTuningToken {
                 lastTuningToken = tuningToken
                 redrawGeneration += 1
@@ -1961,7 +2002,9 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
                 drawnBox = nil
                 drawnTolerance = 0
             }
-            let refilter = (framed && (kind != self.kind || focus != self.focus) && !lines.isEmpty) || (forceRecenter && !lines.isEmpty)
+            // 只认「筛选变了」的显式信号：此时传进来的 lines 已经是按新筛选重算过的数据。
+            // （旧的 focus/kind 比对会先用旧数据取景一次，之后换了数据却不再取景。）
+            let refilter = ((reframeRequested || forceRecenter) && !lines.isEmpty)
             self.lines = lines
             self.kind = kind
             self.isLightMap = isLightMap
@@ -2113,6 +2156,10 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
             let clustered = atlasMeasure("redraw.cluster") { Self.cluster(visible, metersPerPoint: mpp, params: params) }
             var drawn = clustered.lines
             let weights = clustered.weights
+            // 预算截断前的条数。降级判定与密度容差必须按它算：
+            // 旧实现用截断后的 `drawn.count`（≤ maxVisibleLines = 300）去比 3000 / 300 / 800，
+            // 三个阈值永假 —— 街道级降级简化与密度放大全部失效，密集区域反而更吃内存。
+            let preBudgetCount = drawn.count
             if drawn.count > params.maxVisibleLines {
                 let sorted: [AllRoutesMapScreen.AtlasLine]
                 switch params.budgetStrategy {
@@ -2133,13 +2180,13 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
             let merged = visible.count - clustered.lines.count
             AtlasTraceBox.shared.note("聚类 \(visible.count)→\(clustered.lines.count)条(合并\(merged)) 预算后=\(drawn.count)")
             #endif
-            let level: AllRoutesMapScreen.AtlasLine.Detail = (det == .street && drawn.count > 3_000) ? .city : det
+            let level: AllRoutesMapScreen.AtlasLine.Detail = (det == .street && preBudgetCount > 3_000) ? .city : det
             if drawn.count > 200 {
                 redrawGeneration += 1
                 let gen = redrawGeneration
                 DispatchQueue.global(qos: .userInitiated).async { [weak self, weak map] in
                     let overlays = atlasMeasure("build.async") {
-                        Self.buildOverlays(drawn, detail: level, kind: currentKind, isLightMap: currentIsLight, metersPerPoint: mpp, weights: weights)
+                        Self.buildOverlays(drawn, detail: level, kind: currentKind, isLightMap: currentIsLight, metersPerPoint: mpp, weights: weights, densityCount: preBudgetCount)
                     }
                     DispatchQueue.main.async {
                         guard let self, let map, !self.isDismantled, self.redrawGeneration == gen else { return }
@@ -2148,7 +2195,7 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
                 }
             } else {
                 let overlays = atlasMeasure("build.sync") {
-                    Self.buildOverlays(drawn, detail: level, kind: currentKind, isLightMap: currentIsLight, metersPerPoint: mpp, weights: weights)
+                    Self.buildOverlays(drawn, detail: level, kind: currentKind, isLightMap: currentIsLight, metersPerPoint: mpp, weights: weights, densityCount: preBudgetCount)
                 }
                 applyOverlays(overlays, to: map)
             }
@@ -2216,17 +2263,21 @@ private struct AllRoutesMKMapView: UIViewRepresentable {
                                           kind: AllRoutesMapScreen.RouteKind,
                                           isLightMap: Bool,
                                           metersPerPoint: Double,
-                                          weights: [String: Int] = [:]) -> [MKOverlay] {
+                                          weights: [String: Int] = [:],
+                                          densityCount: Int? = nil) -> [MKOverlay] {
             guard !lines.isEmpty else { return [] }
             let params = AtlasParams.current
+            // 密度判定必须用**预算截断前**的条数：lines 可能已被 maxVisibleLines（默认 300）截断，
+            // 用它去比 densityMidCount(300) / densityHighCount(800) 会让两个阈值永假。
+            let densityCount = densityCount ?? lines.count
             let densityBoost: Double = {
                 guard detail != .country else { return 1.0 }
-                if lines.count > params.densityHighCount { return params.densityHighBoost }
-                if lines.count > params.densityMidCount { return params.densityMidBoost }
+                if densityCount > params.densityHighCount { return params.densityHighBoost }
+                if densityCount > params.densityMidCount { return params.densityMidBoost }
                 return 1.0
             }()
             let tol = tolerance(for: detail, metersPerPoint: metersPerPoint, params: params) * densityBoost
-            let haloEnabled = lines.count <= params.haloOffThreshold
+            let haloEnabled = densityCount <= params.haloOffThreshold
             var minLat = Double.greatestFiniteMagnitude, maxLat = -Double.greatestFiniteMagnitude
             var minLon = Double.greatestFiniteMagnitude, maxLon = -Double.greatestFiniteMagnitude
             for l in lines {
@@ -2664,6 +2715,10 @@ final class AtlasTraceBox {
         if shouldPublish { lastPublish = now }
         lock.unlock()
         if shouldPublish { publish() }
+        // 单次明显偏慢时实时推一条（限流），直接定位是哪个路径拖慢了地图
+        if ms >= 150 {
+            wtPerfTiming("地图渲染慢", ms, label, thresholdMs: 150, minInterval: 3)
+        }
     }
 
     func publish() {

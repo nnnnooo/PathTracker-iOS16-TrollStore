@@ -1439,10 +1439,16 @@ private struct YearLongestDayPage: View {
     let backdrop: YearMapBackdrop?
     let isActive: Bool
     @State private var drawn: CGFloat = 0
+    /// 延迟播放任务的句柄。旧的 `asyncAfter` 无法取消：快速翻页时它会在页面失活后
+    /// 继续把 `drawn` 推到 1，造成跨页播放动画。
+    @State private var playTask: Task<Void, Never>?
 
     private func playRouteAnimation() {
+        playTask?.cancel()
         drawn = 0
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+        playTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !Task.isCancelled, isActive else { return }
             withAnimation(.easeInOut(duration: 2.6)) {
                 drawn = 1
             }
@@ -1544,8 +1550,14 @@ private struct YearLongestDayPage: View {
             if active {
                 playRouteAnimation()
             } else {
+                playTask?.cancel()
+                playTask = nil
                 drawn = 0
             }
+        }
+        .onDisappear {
+            playTask?.cancel()
+            playTask = nil
         }
     }
 

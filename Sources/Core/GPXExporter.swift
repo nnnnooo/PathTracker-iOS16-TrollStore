@@ -22,15 +22,17 @@ enum GPXExporter {
     }
 
     /// 通用单日 / 多段轨迹导出。
+    /// - Parameter stays: 传入后会作为 `<wpt>` 一起导出（停留点/地点）；不传则只导轨迹点。
     /// - Parameter excludeGapAndSubway: 为 true 时跳过地铁段与地面断档补出来的两点直线段（飞行轨迹保留）。
     static func exportGPX(
         chunks: [TrackChunk],
+        stays: [Stay] = [],
         fileName: String,
         excludeGapAndSubway: Bool = true
     ) -> URL? {
         write(
             chunks: chunks,
-            stays: [],
+            stays: stays,
             privacyZones: [],
             filename: fileName,
             excludeGapAndSubway: excludeGapAndSubway

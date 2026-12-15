@@ -299,6 +299,21 @@ private struct MapPlaceEntity: Identifiable {
         }
         return "未标记"
     }
+
+    /// 视觉签名：分类 raw + 图标 + 解析后的图钉颜色。
+    /// 增量 diff 只按 key 判断「标注有没有变」，签名不含颜色时，改分类（两个类型共用同一图标）
+    /// 或改了某类型的颜色覆盖之后 key 不变 → 图钉永久停在旧颜色，标注里持有的 entity 快照也是旧的。
+    var styleSignature: String {
+        "\(categoryRaw ?? "")|\(isLandmark ? 1 : 0)|\(displaySymbol)|\(colorSignature(displayTint))"
+    }
+}
+
+/// UIColor → 稳定字符串签名（供 diffKey / 实体签名使用）。
+/// `getRed` 对非 RGB 色彩空间会返回 false，此时退化成常量，该颜色变化将不再触发重建。
+private func colorSignature(_ color: UIColor) -> String {
+    var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+    guard color.getRed(&r, green: &g, blue: &b, alpha: &a) else { return "?" }
+    return "\(SafeNumber.int(Double(r) * 255))|\(SafeNumber.int(Double(g) * 255))|\(SafeNumber.int(Double(b) * 255))|\(SafeNumber.int(Double(a) * 255))"
 }
 
 private enum PlacesFilter: String, CaseIterable, Identifiable {
@@ -337,6 +352,12 @@ private enum PlacesEntityCache {
     static var trackSignature: String = ""
     static var trackLines: [PlacesTrackLine] = []
 }
+
+/// 横屏工具栏的按钮尺寸与间距（7 个按钮 → 占位宽 240pt）。
+/// 改按钮数量或尺寸时必须同步 `placesToolbarButtonCount`，否则右侧出屏夹取会失准。
+private let placesToolbarButtonSize: CGFloat = 30
+private let placesToolbarSpacing: CGFloat = 5
+private let placesToolbarButtonCount = 7
 
 private struct RondPlacesMapContent: View {
     @Binding var sharedRegion: MKCoordinateRegion?
@@ -441,25 +462,31 @@ private struct RondPlacesMapContent: View {
                         .padding(.leading, 12)
 
                         GeometryReader { geo in
-                            HStack(spacing: 5) {
-                                placesActionButtons(size: 30)
+                            let toolbarWidth = CGFloat(placesToolbarButtonCount) * placesToolbarButtonSize
+                                + CGFloat(placesToolbarButtonCount - 1) * placesToolbarSpacing
+                            HStack(spacing: placesToolbarSpacing) {
+                                placesActionButtons(size: placesToolbarButtonSize)
                             }
                             .frame(height: 34)
-                            .padding(.leading, max(0, geo.size.width / 2 + 98))
+                            // 起点与另两页对齐（屏中 + 98）；但窄屏必须夹到右侧不出屏：
+                            // iPhone 8 / SE 横屏只有 667pt，按钮组占 240pt，
+                            // 纯用「屏中 + 98」会让最后一个按钮出屏约 4.5pt。
+                            .padding(.leading, max(0, min(geo.size.width / 2 + 98, geo.size.width - toolbarWidth - 12)))
                         }
                         .frame(height: 34)
                     }
                     .padding(.top, 6)
                 } else {
-                    HStack(alignment: .top, spacing: 8) {
+                    // 筛选条原先是 `.padding(.leading, 12)` 左对齐，右侧到按钮列之间空出一大片，
+                    // 与正上方居中的分段控件不对齐，视觉上就是「左边贴边、右边空」。
+                    // 改为整行居中；右侧按钮列仍贴右，用 ZStack 分层，两者互不挤压。
+                    ZStack(alignment: .topTrailing) {
                         HStack(spacing: 4) {
                             filterChip(.all, count: entities.count)
                             filterChip(.unmarked, count: unmarkedCount)
                             filterChip(.frequent, count: frequentCount)
                         }
-                        .padding(.leading, 12)
-
-                        Spacer(minLength: 4)
+                        .frame(maxWidth: .infinity, alignment: .center)
 
                         VStack(spacing: 8) {
                             placesActionButtons(size: 36)
@@ -670,9 +697,15 @@ private struct RondPlacesMapContent: View {
         }
         let staysSnap = store.stays
         let rulesSnap = store.placeRules
+        #if DEBUG
+        let tCluster = CFAbsoluteTimeGetCurrent()
+        #endif
         let built = await Task.detached(priority: .userInitiated) { () -> [MapPlaceEntity] in
             Self.clusterStays(stays: staysSnap, rules: rulesSnap)
         }.value
+        #if DEBUG
+        wtPerfTiming("停留点聚合", (CFAbsoluteTimeGetCurrent() - tCluster) * 1000.0, "停留 \(staysSnap.count) 个 · 聚合后 \(built.count) 个", thresholdMs: 200)
+        #endif
         guard !Task.isCancelled else { return }
         PlacesEntityCache.signature = sig
         PlacesEntityCache.entities = built
@@ -687,6 +720,9 @@ private struct RondPlacesMapContent: View {
             return
         }
         let chunksSnap = store.chunks
+        #if DEBUG
+        let tLines = CFAbsoluteTimeGetCurrent()
+        #endif
         let built = await Task.detached(priority: .userInitiated) { () -> [PlacesTrackLine] in
             var result: [PlacesTrackLine] = []
             result.reserveCapacity(chunksSnap.count)
@@ -711,6 +747,9 @@ private struct RondPlacesMapContent: View {
             }
             return result
         }.value
+        #if DEBUG
+        wtPerfTiming("地图轨迹构建", (CFAbsoluteTimeGetCurrent() - tLines) * 1000.0, "轨迹段 \(chunksSnap.count) · 生成 \(built.count) 条", thresholdMs: 200)
+        #endif
         guard !Task.isCancelled else { return }
         PlacesEntityCache.trackSignature = sig
         PlacesEntityCache.trackLines = built
@@ -750,6 +789,9 @@ private struct RondPlacesMapContent: View {
         var buckets: [Bucket] = []
         // 空间网格索引加速 10,000+ 条停留记录聚合（~200m 格网）
         var grid: [Int64: [Int]] = [:]
+        // 规则 ID → 桶下标。规则半径最大 500m（约 2~3 格），只靠 3×3 邻域会漏掉同一规则的远处停留，
+        // 从而新建一个 id 相同的桶，导致 ForEach 出现重复 ID。
+        var ruleIndex: [UUID: Int] = [:]
 
         func cellKey(_ lat: Double, _ lon: Double) -> Int64 {
             let gx = Int64((lat / 0.002).rounded(.down))
@@ -764,34 +806,32 @@ private struct RondPlacesMapContent: View {
                     return false
                 }
                 let d = fastMeters(rule.latitude, rule.longitude, stay.latitude, stay.longitude)
-                return d <= rule.radius || (stay.customName == rule.name && d <= max(rule.radius, 140))
+                return d <= rule.radius || (PlaceMatch.sameName(stay: stay, ruleName: rule.name) && d <= max(rule.radius, PlaceMatch.displaySameNameRadius))
             }
 
             let gx = Int64((stay.latitude / 0.002).rounded(.down))
             let gy = Int64((stay.longitude / 0.002).rounded(.down))
-            var foundIdx: Int?
+            var foundIdx: Int? = matchedRule.flatMap { ruleIndex[$0.id] }
 
-            for dx in -1...1 {
-                for dy in -1...1 {
-                    let key = (gx + Int64(dx)) &* 1_000_003 &+ (gy + Int64(dy))
-                    guard let candidates = grid[key] else { continue }
-                    for idx in candidates {
-                        let b = buckets[idx]
-                        if let mr = matchedRule, let br = b.rule, mr.id == br.id {
-                            foundIdx = idx
-                            break
-                        }
-                        if b.name == name {
-                            let d = fastMeters(b.centerLat, b.centerLon, stay.latitude, stay.longitude)
-                            if d <= max(b.rule?.radius ?? 140, 140) {
-                                foundIdx = idx
-                                break
+            if foundIdx == nil {
+                for dx in -1...1 {
+                    for dy in -1...1 {
+                        let key = (gx + Int64(dx)) &* 1_000_003 &+ (gy + Int64(dy))
+                        guard let candidates = grid[key] else { continue }
+                        for idx in candidates {
+                            let b = buckets[idx]
+                            if b.name == name {
+                                let d = fastMeters(b.centerLat, b.centerLon, stay.latitude, stay.longitude)
+                                if d <= max(b.rule?.radius ?? 140, 140) {
+                                    foundIdx = idx
+                                    break
+                                }
                             }
                         }
+                        if foundIdx != nil { break }
                     }
                     if foundIdx != nil { break }
                 }
-                if foundIdx != nil { break }
             }
 
             if let idx = foundIdx {
@@ -841,6 +881,7 @@ private struct RondPlacesMapContent: View {
                 let newIndex = buckets.count
                 buckets.append(b)
                 grid[cellKey(lat, lon), default: []].append(newIndex)
+                if let matchedRule { ruleIndex[matchedRule.id] = newIndex }
             }
         }
 
@@ -860,7 +901,7 @@ private struct RondPlacesMapContent: View {
                 latestStay: b.latestStay,
                 stayIDs: b.stayIDs,
                 searchKeywords: b.keywords.joined(separator: "\n"),
-                noteKeywords: b.noteKeywords.joined(separator: "\n"),
+                noteKeywords: b.noteKeywords.joined(separator: "\u{2028}"),
                 rule: b.rule
             )
         }
@@ -878,21 +919,42 @@ private struct ProjectedEntity {
 
 private protocol DiffablePlaceAnnotation: MKAnnotation {
     var diffKey: String { get }
-    var showLabel: Bool { get set }
-    var priorityScore: Int { get }
+}
+
+/// 散开档标题碰撞布局的几何估算常量（pt）。
+/// MKMarkerAnnotationView 的真实尺寸与标题字号无法从外部读取，只能按经验估算；
+/// 真机若仍有轻微压盖，调大 `pinSize` / `titleGap` / `titleHorizontalPadding` 即可。
+private enum PlaceTitleLayout {
+    /// 图钉气球本身的估算尺寸（标题位于图钉正下方）
+    static let pinSize = CGSize(width: 34, height: 44)
+    /// 标题文本估算字号（MKMarkerAnnotationView 标题约 12pt）
+    static let titleFont = UIFont.systemFont(ofSize: 12)
+    /// 标题行高
+    static let titleHeight: CGFloat = 16
+    /// 标题与图钉底部的间距
+    static let titleGap: CGFloat = 2
+    /// 标题左右额外留白，避免相邻标题贴边
+    static let titleHorizontalPadding: CGFloat = 6
 }
 
 private final class PlaceEntityAnnotation: NSObject, DiffablePlaceAnnotation {
     let diffKey: String
     let entity: MapPlaceEntity
     let coordinate: CLLocationCoordinate2D
-    var showLabel: Bool = true
-    var priorityScore: Int { (entity.isMarked ? 10_000 : 0) + entity.visitCount }
+    /// 本轮布局判定该标题是否放得下（放不下只隐藏标题，图钉仍然保留且可点）。
+    /// ⚠️ 刻意**不进 diffKey**：标题显隐随缩放/平移频繁变化，并进 key 会让标注反复
+    /// remove/add、播放飞入飞出动画而闪烁。改为在增量 diff 里对已存在的标注原地同步。
+    var showsTitle: Bool = true
     var title: String? { entity.name }
     var subtitle: String? { entity.displayCategoryTitle }
 
     init(entity: MapPlaceEntity, coordinate: CLLocationCoordinate2D) {
-        self.diffKey = "p|\(entity.id)"
+        // ⚠️ diffKey 必须带坐标与内容签名：既有标注命中同 key 时不会更新 `coordinate`，
+        // 也不会替换 `entity` 快照。规则圆心被挪动、或地点被改名/改分类后，
+        // 只带 id 的 key 会让图钉永久停在旧位置、图标与颜色也保持旧值，直到它离开视野重建。
+        // 颜色来自 `categoryRaw` 而不是 `displaySymbol`（两个类型可共用同一图标），
+        // 所以必须带 `styleSignature`，否则改分类后颜色不刷新。
+        self.diffKey = "p|\(entity.id)|\(SafeNumber.int(coordinate.latitude * 1e5))|\(SafeNumber.int(coordinate.longitude * 1e5))|\(entity.name)|\(entity.styleSignature)"
         self.entity = entity
         self.coordinate = coordinate
     }
@@ -905,8 +967,6 @@ private final class GridClusterAnnotation: NSObject, DiffablePlaceAnnotation {
     let topEntity: MapPlaceEntity
     let dominantTint: UIColor
     let boundingRect: MKMapRect
-    var showLabel: Bool = true
-    var priorityScore: Int { 20_000 + count * 10 + (topEntity.isMarked ? 5 : 0) }
     var title: String? { topEntity.name }
     var subtitle: String? { "+还有\(max(1, count - 1))条" }
 
@@ -918,7 +978,12 @@ private final class GridClusterAnnotation: NSObject, DiffablePlaceAnnotation {
         dominantTint: UIColor,
         boundingRect: MKMapRect
     ) {
-        self.diffKey = "c|\(cellKey)|\(count)|\(topEntity.id)"
+        // ⚠️ diffKey 必须带质心坐标：既有标注命中同 key 时不更新 `coordinate`，
+        // 平移时若格子成员构成变化（一个离开、一个进入）而 count/topEntity 不变，
+        // 质心已经移动但 key 不变 → 聚合标记永久停在旧位置。
+        // 另需带 `dominantTint` 与包围盒签名：成员分类变了但 count/topEntity.id/质心都没变时，
+        // key 不变会让聚合标记保持旧颜色，点击时也会按旧包围盒缩放。
+        self.diffKey = "c|\(cellKey)|\(count)|\(topEntity.id)|\(SafeNumber.int(coordinate.latitude * 1e5))|\(SafeNumber.int(coordinate.longitude * 1e5))|\(colorSignature(dominantTint))|\(SafeNumber.int(boundingRect.width))|\(SafeNumber.int(boundingRect.height))"
         self.coordinate = coordinate
         self.count = count
         self.topEntity = topEntity
@@ -991,10 +1056,18 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             : UIEdgeInsets(top: 156, left: 28, bottom: 28, right: 64)
 
         // 1. Pre-project entities once per data signature and cluster only visible viewport (O(N), zero flicker diff)
+        // ⚠️ 签名必须覆盖「名称 / 分类」：只带坐标与 isMarked 时，把地点从一个已标记类型改成另一个
+        // 已标记类型（count / 首尾 id / 坐标 / isMarked 全都不变）会让签名不变，
+        // setEntities 与 reclusterVisible 都不会被调用 → 图钉颜色与标注里的 entity 快照永久停在旧值。
+        // 这里只哈希 categoryRaw / name，不解析颜色：颜色解析要加锁查类型偏好表，
+        // 上万个实体在主线程逐个解析会拖慢每次 updateUIView。颜色本身由标注的 diffKey
+        // （`styleSignature`）负责，但那只在签名变化、走到重算时才会生效——
+        // 单独改「某类型的颜色覆盖」不会改动停留/规则，`placesRevision` 不变，这里也不会重算。
         let coordAndMetaHash = entities.reduce(0) { acc, e in
-            let latKey = Int((e.coordinate.latitude * 100_000).rounded())
-            let lonKey = Int((e.coordinate.longitude * 100_000).rounded())
+            let latKey = SafeNumber.int(e.coordinate.latitude * 100_000, rounding: .toNearestOrAwayFromZero)
+            let lonKey = SafeNumber.int(e.coordinate.longitude * 100_000, rounding: .toNearestOrAwayFromZero)
             return acc &+ latKey &* 31 &+ lonKey &+ e.visitCount &+ (e.isMarked ? 7 : 0)
+                &+ (e.categoryRaw?.hashValue ?? 0) &+ e.name.hashValue &+ (e.isLandmark ? 3 : 0)
         }
         let sig = "\(entities.count)|\(entities.first?.id ?? "")|\(entities.last?.id ?? "")|\(coordAndMetaHash)"
         if context.coordinator.lastEntitySig != sig {
@@ -1038,7 +1111,8 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             context.coordinator.lastLocateToken = locateUserToken
             if let coord = userLocation?.onMap ?? map.userLocation.location?.coordinate,
                CLLocationCoordinate2DIsValid(coord), coord.latitude.isFinite, coord.longitude.isFinite {
-                let reg = MKCoordinateRegion(center: coord, latitudinalMeters: 2_500, longitudinalMeters: 2_500)
+                // 定位范围与全屏每日地图（1000m）保持一致；原 2500m 视野过大，看不清当前所在位置。
+                let reg = MKCoordinateRegion(center: coord, latitudinalMeters: 1_000, longitudinalMeters: 1_000)
                 map.setRegion(reg, animated: true)
             }
         }
@@ -1117,6 +1191,9 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         private var lastClusterKey = ""
         private var lastTrackViewKey = ""
         private var wasStreetFanOut = false
+        /// 上一次重算时的缩放档位。只有缩放档位或聚合/散开档位变了，才播聚合/分散的过渡动画；
+        /// 纯平移时进出视野的标注都在屏幕外的缓冲带里，直接增删即可，播动画反而会让它们横穿屏幕。
+        private var lastZoomBucket = Int64.min
         /// 正在播放退场动画、尚未真正从地图移除的标注。下一次重算聚合前必须先清掉，
         /// 否则它们会被当成「已存在」而让同 diffKey 的新标注不再补建，屏幕上就留下一个隐形标记。
         private var dyingAnnotations: [MKAnnotation] = []
@@ -1243,6 +1320,144 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             }
         }
 
+        /// 散开档的局部聚合：把屏幕内「图钉矩形会相交」的点并成一组，返回若干组。
+        ///
+        /// 按 `visitCount` 降序逐个处理：图钉矩形不压到任何已有组 → 自己成一组（单独出图钉）；
+        /// 压到了 → 并入它碰到的第一组，该组的碰撞矩形随之扩成成员矩形的并集（所以相邻的点会连锁合并）。
+        /// 一组的并集矩形超过 `maxSpan` 就不再吸收新成员，避免沿一条街把整片都并成一个大气泡。
+        /// 屏幕外的点（视口外 22% 缓冲带）各自单独成组，既不出气泡也不挡别人。
+        struct FanOutGroup {
+            var key: Int64
+            var members: [ProjectedEntity]
+        }
+
+        static func resolveFanOutGroups(on mapView: MKMapView, items: [ProjectedEntity]) -> [FanOutGroup] {
+            struct Placed {
+                var rect: CGRect
+                var index: Int
+            }
+
+            let bounds = mapView.bounds
+            let pinW = PlaceTitleLayout.pinSize.width
+            let pinH = PlaceTitleLayout.pinSize.height
+            let margin: CGFloat = 2
+            let maxSpan = CGSize(width: pinW * 5, height: pinH * 5)
+
+            let ordered = items.sorted { $0.entity.visitCount > $1.entity.visitCount }
+            var groups: [FanOutGroup] = []
+            var placed: [Placed] = []
+            groups.reserveCapacity(ordered.count)
+            placed.reserveCapacity(ordered.count)
+
+            for item in ordered {
+                let p = mapView.convert(item.coordinate, toPointTo: mapView)
+                let rect = CGRect(
+                    x: p.x - pinW / 2 - margin,
+                    y: p.y - pinH / 2 - margin,
+                    width: pinW + margin * 2,
+                    height: pinH + margin * 2
+                )
+                guard p.x.isFinite, p.y.isFinite, rect.intersects(bounds) else {
+                    groups.append(FanOutGroup(key: Self.fanOutKey([item.entity.id]), members: [item]))
+                    continue
+                }
+
+                var target: Int?
+                for entry in placed where entry.rect.intersects(rect) {
+                    let union = entry.rect.union(rect)
+                    if union.width <= maxSpan.width, union.height <= maxSpan.height {
+                        target = entry.index
+                        break
+                    }
+                }
+
+                if let idx = target {
+                    groups[idx].members.append(item)
+                    groups[idx].key = Self.fanOutKey(groups[idx].members.map { $0.entity.id })
+                    if let slot = placed.firstIndex(where: { $0.index == idx }) {
+                        placed[slot].rect = placed[slot].rect.union(rect)
+                    }
+                } else {
+                    groups.append(FanOutGroup(key: Self.fanOutKey([item.entity.id]), members: [item]))
+                    placed.append(Placed(rect: rect, index: groups.count - 1))
+                }
+            }
+            return groups
+        }
+
+        /// 一组成员的稳定 key：按 id 排序后折叠，成员不变则 key 不变（供聚合标注的 diffKey 使用）。
+        private static func fanOutKey(_ ids: [String]) -> Int64 {
+            var acc: Int64 = 17
+            for id in ids.sorted() {
+                acc = (acc &* 1_000_003) &+ Int64(truncatingIfNeeded: id.hashValue)
+            }
+            return acc | 1
+        }
+
+        /// 散开档标题贪心布局：返回「标题放得下」的 entity id 集合。
+        ///
+        /// 图钉永远保留、永远可点，只对标题做碰撞剔除。抢位顺序按 `visitCount` 降序
+        /// （常去的地方优先，不区分是否已标记）。障碍物 = 已放置的标题矩形 + 所有图钉矩形
+        /// —— 标题不能压在下方图钉上，这是密集区糊成一片的主因之一。
+        /// 屏幕外的图钉不参与（标题也在屏幕外，既不显示也不当障碍物）。
+        /// 复杂度 O(N²)，散开档上限 130/160 个点，开销可忽略。
+        static func resolveVisibleTitles(on mapView: MKMapView, items: [ProjectedEntity]) -> Set<String> {
+            guard !items.isEmpty else { return [] }
+            let bounds = mapView.bounds
+            let attrs: [NSAttributedString.Key: Any] = [.font: PlaceTitleLayout.titleFont]
+
+            struct Candidate {
+                let id: String
+                let visitCount: Int
+                let titleRect: CGRect
+            }
+
+            var pinRects: [CGRect] = []
+            var candidates: [Candidate] = []
+            pinRects.reserveCapacity(items.count)
+            candidates.reserveCapacity(items.count)
+
+            for item in items {
+                let p = mapView.convert(item.coordinate, toPointTo: mapView)
+                guard p.x.isFinite, p.y.isFinite else { continue }
+                let pinRect = CGRect(
+                    x: p.x - PlaceTitleLayout.pinSize.width / 2,
+                    y: p.y - PlaceTitleLayout.pinSize.height / 2,
+                    width: PlaceTitleLayout.pinSize.width,
+                    height: PlaceTitleLayout.pinSize.height
+                )
+                guard pinRect.intersects(bounds) else { continue }
+                pinRects.append(pinRect)
+
+                let textWidth = (item.entity.name as NSString).size(withAttributes: attrs).width
+                let titleWidth = textWidth + PlaceTitleLayout.titleHorizontalPadding * 2
+                let titleRect = CGRect(
+                    x: p.x - titleWidth / 2,
+                    y: pinRect.maxY + PlaceTitleLayout.titleGap,
+                    width: titleWidth,
+                    height: PlaceTitleLayout.titleHeight
+                )
+                candidates.append(
+                    Candidate(id: item.entity.id, visitCount: item.entity.visitCount, titleRect: titleRect)
+                )
+            }
+
+            var placed: [CGRect] = []
+            var result = Set<String>()
+            placed.reserveCapacity(candidates.count)
+            for c in candidates.sorted(by: { $0.visitCount > $1.visitCount }) {
+                var blocked = false
+                for r in placed where r.intersects(c.titleRect) { blocked = true; break }
+                if !blocked {
+                    for r in pinRects where r.intersects(c.titleRect) { blocked = true; break }
+                }
+                if blocked { continue }
+                placed.append(c.titleRect)
+                result.insert(c.id)
+            }
+            return result
+        }
+
         /// O(N) 视口裁剪 + 屏幕空间 68pt 网格聚合 + 严格增量 Diff（保留视野内未变标注，彻底消除平移闪烁与图标串位）
         func reclusterVisible(on mapView: MKMapView, force: Bool = false) {
             guard mapView.bounds.width > 10, mapView.bounds.height > 10 else { return }
@@ -1279,13 +1494,53 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             } else {
                 shouldFanOut = vis.width < 15_000 && visible.count <= 130
             }
+            let prevFanOut = wasStreetFanOut
             wasStreetFanOut = shouldFanOut
+
+            let zoomBucket = Int64(log2(max(1.0, vis.width)) * 8.0)
+            let isZoomDriven = zoomBucket != lastZoomBucket || shouldFanOut != prevFanOut
+            lastZoomBucket = zoomBucket
 
             var desiredByKey: [String: DiffablePlaceAnnotation] = [:]
             if shouldFanOut {
-                desiredByKey.reserveCapacity(visible.count)
-                for item in visible {
+                // 散开档不再「全部散开」：屏幕内图钉会互相压到的点就地合并成一个数量气泡，
+                // 其余的点仍单独出图钉。点数量气泡会放大视野，放大后它们自然散开成单个图钉。
+                // 屏幕外缓冲带里的点不参与合并，避免把屏幕边缘的点也卷进去。
+                let groups = Self.resolveFanOutGroups(on: mapView, items: visible)
+                var singles: [ProjectedEntity] = []
+                singles.reserveCapacity(groups.count)
+                for group in groups where group.members.count > 1 {
+                    let members = group.members
+                    var minX = Double.greatestFiniteMagnitude, maxX = -Double.greatestFiniteMagnitude
+                    var minY = Double.greatestFiniteMagnitude, maxY = -Double.greatestFiniteMagnitude
+                    var sumX = 0.0, sumY = 0.0
+                    for m in members {
+                        let p = m.mapPoint
+                        sumX += p.x; sumY += p.y
+                        minX = min(minX, p.x); maxX = max(maxX, p.x)
+                        minY = min(minY, p.y); maxY = max(maxY, p.y)
+                    }
+                    let center = MKMapPoint(x: sumX / Double(members.count), y: sumY / Double(members.count))
+                    let cluster = GridClusterAnnotation(
+                        cellKey: group.key,
+                        coordinate: center.coordinate,
+                        count: members.count,
+                        topEntity: members[0].entity,
+                        dominantTint: (members.first { $0.entity.isMarked }?.entity ?? members[0].entity).displayTint,
+                        boundingRect: MKMapRect(x: minX, y: minY, width: max(500, maxX - minX), height: max(500, maxY - minY))
+                    )
+                    desiredByKey[cluster.diffKey] = cluster
+                }
+                singles = groups.filter { $0.members.count == 1 }.map { $0.members[0] }
+                desiredByKey.reserveCapacity(singles.count)
+
+                // 单个图钉的标题由 MapKit 直接画在图钉下方，对同优先级标题的避让不可靠 →
+                // 密集区标题互相压盖、读不出完整名字。这里先在屏幕空间做一次贪心布局：
+                // 放得下的显示标题，放不下的只隐藏标题（图钉仍然保留且可点），优先级按 visitCount 降序。
+                let titleIDs = Self.resolveVisibleTitles(on: mapView, items: singles)
+                for item in singles {
                     let ann = PlaceEntityAnnotation(entity: item.entity, coordinate: item.coordinate)
+                    ann.showsTitle = titleIDs.contains(item.entity.id)
                     desiredByKey[ann.diffKey] = ann
                 }
             } else {
@@ -1375,23 +1630,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 }
             }
 
-            // 屏幕空间标签碰撞剔除：高优先级（常去/已标记/聚合）优先保留文字，碰撞的重叠标注仅保留图标
-            let prioritized = desiredByKey.values.sorted { $0.priorityScore > $1.priorityScore }
-            var occupiedLabelRects: [CGRect] = []
-            occupiedLabelRects.reserveCapacity(prioritized.count)
-            for ann in prioritized {
-                let pt = mapView.convert(ann.coordinate, toPointTo: mapView)
-                let labelRect = CGRect(x: pt.x - 46, y: pt.y + 2, width: 92, height: 28)
-                let pinRect = CGRect(x: pt.x - 16, y: pt.y - 34, width: 32, height: 34)
-                let collides = occupiedLabelRects.contains { $0.intersects(labelRect) || $0.intersects(pinRect) }
-                ann.showLabel = !collides
-                occupiedLabelRects.append(pinRect)
-                if ann.showLabel {
-                    occupiedLabelRects.append(labelRect)
-                }
-            }
-
-            // 增量 Diff：已存在的同 diffKey 标注原地更新，仅移除离开视野的、添加新进入视野的
+            // 增量 Diff：已存在的同 diffKey 标注原地保留，仅移除离开视野的、添加新进入视野的
             // 上一次退场动画还没播完的标注先清掉，避免被误判为「已存在」而漏建同 diffKey 的新标注
             if !dyingAnnotations.isEmpty {
                 mapView.removeAnnotations(dyingAnnotations)
@@ -1402,10 +1641,20 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             var toRemove: [MKAnnotation] = []
             for ann in mapView.annotations {
                 if ann is MKUserLocation { continue }
-                if var diffable = ann as? DiffablePlaceAnnotation {
+                if let diffable = ann as? DiffablePlaceAnnotation {
                     if let desired = desiredByKey[diffable.diffKey] {
                         existingKeys.insert(diffable.diffKey)
-                        diffable.showLabel = desired.showLabel
+                        // 标题显隐刻意不进 diffKey（否则缩放时标注反复 remove/add 播动画而闪烁），
+                        // 所以同 key 命中时必须在这里原地同步一次。必须放在下面
+                        // `guard !toRemove.isEmpty || !toAdd.isEmpty` 之前：
+                        // 标注集合没变、只有标题该显隐时，那个 guard 会直接 return。
+                        if let existing = diffable as? PlaceEntityAnnotation,
+                           let want = desired as? PlaceEntityAnnotation,
+                           existing.showsTitle != want.showsTitle {
+                            existing.showsTitle = want.showsTitle
+                            (mapView.view(for: existing) as? MKMarkerAnnotationView)?.titleVisibility =
+                                want.showsTitle ? .visible : .hidden
+                        }
                     } else {
                         toRemove.append(ann)
                     }
@@ -1421,21 +1670,33 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
 
             guard !toRemove.isEmpty || !toAdd.isEmpty else { return }
 
-            // 聚合/散开过渡动画。MapKit 对自定义网格聚合没有原生动画
-            // （原生只有 MKAnnotationView.animatesDrop 的掉落，以及系统 clusteringIdentifier 聚合自带的合并/散开），
-            // 这里用屏幕空间 transform 做「飞入/飞出」：新增标注从最近的旧标注位置弹入，移除标注飞向最近的新标注并淡出。
+            // 聚合/散开过渡动画：新增标注从最近的旧标注位置弹入，移除标注飞向最近的新标注并淡出。
+            // 只在缩放（缩放档位或聚合/散开档位变化）时播放。纯平移时进出视野的标注都在屏幕外的
+            // 缓冲带里，直接增删即可——给它们播「飞行」只会让旧标注从屏幕外横穿进来。
             // 一次性变动过多（首次加载/大范围跳变）时不做动画，避免几百个视图同时跑动画拖垮帧率。
             // 阈值可在「设置 → 调试」里实时调（wt16.debug.clusterAnimThreshold），默认 200。
             let animBudget = Self.clusterAnimThreshold()
-            let shouldAnimate = (toRemove.count + toAdd.count) <= animBudget
+            let shouldAnimate = isZoomDriven && (toRemove.count + toAdd.count) <= animBudget
             guard shouldAnimate else {
                 if !toRemove.isEmpty { mapView.removeAnnotations(toRemove) }
                 if !toAdd.isEmpty { mapView.addAnnotations(toAdd) }
                 return
             }
 
+            // ⚠️ 起点与终点必须在同一时刻、用同一份屏幕点算出来。旧实现把入场终点放到异步块里
+            // 重新换算，而起点用的是这一轮算好的旧点；地图一移动两者就相差一整段平移量，
+            // 算出来的位移随之失真 → 气泡从屏幕外飞进来。
             let addPoints = toAdd.map { mapView.convert($0.coordinate, toPointTo: mapView) }
             let removePoints = toRemove.map { mapView.convert($0.coordinate, toPointTo: mapView) }
+            var entryDeltas: [ObjectIdentifier: CGPoint] = [:]
+            entryDeltas.reserveCapacity(toAdd.count)
+            for (idx, ann) in toAdd.enumerated() {
+                let to = addPoints[idx]
+                let from = removePoints.min(by: {
+                    hypot($0.x - to.x, $0.y - to.y) < hypot($1.x - to.x, $1.y - to.y)
+                }) ?? to
+                entryDeltas[ObjectIdentifier(ann)] = CGPoint(x: from.x - to.x, y: from.y - to.y)
+            }
 
             // 退场：飞向最近的新标注并缩小淡出
             for (idx, ann) in toRemove.enumerated() {
@@ -1452,16 +1713,15 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             dyingAnnotations = toRemove
             mapView.addAnnotations(toAdd)
 
-            // 入场：从最近的旧标注位置弹到位（等 MapKit 完成本轮布局后再取视图）
+            // 入场：从最近的旧标注位置弹到位（等 MapKit 完成本轮布局后再取视图）。
+            // 位移用上面同一时刻算好的 `entryDeltas`，这里不再重新换算坐标。
             DispatchQueue.main.async { [weak self, weak mapView] in
                 guard let self, let mapView, !self.isDismantled else { return }
                 for ann in toAdd {
-                    guard let v = mapView.view(for: ann) else { continue }
-                    let to = mapView.convert(ann.coordinate, toPointTo: mapView)
-                    let from = removePoints.min(by: {
-                        hypot($0.x - to.x, $0.y - to.y) < hypot($1.x - to.x, $1.y - to.y)
-                    }) ?? to
-                    v.transform = CGAffineTransform(translationX: from.x - to.x, y: from.y - to.y).scaledBy(x: 0.35, y: 0.35)
+                    // 已经被后续某一轮判定退场的标注不再入场，否则会被重新淡入、类型也对不上
+                    guard !self.dyingAnnotations.contains(where: { $0 === ann }) else { continue }
+                    guard let v = mapView.view(for: ann), let delta = entryDeltas[ObjectIdentifier(ann)] else { continue }
+                    v.transform = CGAffineTransform(translationX: delta.x, y: delta.y).scaledBy(x: 0.35, y: 0.35)
                     v.alpha = 0
                     UIView.animate(
                         withDuration: 0.46,
@@ -1478,7 +1738,10 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
 
             // 退场动画播完再真正移除，MapKit 才会把视图回收进复用队列
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) { [weak self, weak mapView] in
-                guard let self, let mapView else { return }
+                // ⚠️ 必须查 isDismantled：切换模式时本 coordinator 可能已被拆除，
+                // 而 `toRemove` 会收集所有非 DiffablePlaceAnnotation 的注解（共享地图上含别的模式的），
+                // 继续执行会把新模式刚加上的注解删掉。
+                guard let self, let mapView, !self.isDismantled else { return }
                 mapView.removeAnnotations(toRemove)
                 let ids = Set(toRemove.map { ObjectIdentifier($0) })
                 self.dyingAnnotations.removeAll { ids.contains(ObjectIdentifier($0)) }
@@ -1523,8 +1786,9 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 view.transform = .identity
                 view.alpha = 1
                 view.annotation = cluster
-                // 聚合点点击即缩放散开，不需要气泡
+                // 聚合点点击即缩放散开，不需要气泡；数量已在 glyph 里，标题只会在密集时互相打架
                 view.canShowCallout = false
+                view.titleVisibility = .hidden
                 view.displayPriority = .required
                 view.markerTintColor = cluster.dominantTint
                 view.glyphText = cluster.count > 999 ? "999+" : "\(cluster.count)"
@@ -1541,6 +1805,11 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 view.annotation = ann
                 // 点击直接进详情，不需要系统气泡
                 view.canShowCallout = false
+                // 地点名显示在图钉下方。MapKit 对同优先级标题的避让不可靠，密集区会互相压盖，
+                // 所以显隐由散开档的贪心布局（`resolveVisibleTitles`）决定：
+                // 放不下时只隐藏标题，图钉仍然保留且可点。
+                view.titleVisibility = ann.showsTitle ? .visible : .hidden
+                // 保持 .required：降级会让 MapKit 在密集时连图钉一起隐藏，那比标题重叠更糟。
                 view.displayPriority = .required
                 view.markerTintColor = ann.entity.displayTint
                 view.glyphImage = UIImage(systemName: ann.entity.displaySymbol)
@@ -1619,8 +1888,8 @@ private struct MapPlacesSearchSheet: View {
         guard !q.isEmpty else { return base }
         return base.filter {
             $0.name.localizedCaseInsensitiveContains(q)
-                || $0.searchKeywords.localizedCaseInsensitiveContains(q)
-                || $0.noteKeywords.localizedCaseInsensitiveContains(q)
+                || PlaceMatch.searchableText($0.searchKeywords).localizedCaseInsensitiveContains(q)
+                || PlaceMatch.searchableText($0.noteKeywords).localizedCaseInsensitiveContains(q)
                 || ($0.latestStay.city?.localizedCaseInsensitiveContains(q) ?? false)
                 || ($0.latestStay.street?.localizedCaseInsensitiveContains(q) ?? false)
                 || ($0.latestStay.district?.localizedCaseInsensitiveContains(q) ?? false)
@@ -1749,7 +2018,7 @@ private struct MapPlacesSearchSheet: View {
                 return ("原名/关联", extra, false)
             }
         }
-        for line in entity.noteKeywords.split(separator: "\n") {
+        for line in entity.noteKeywords.split(separator: "\u{2028}") {
             let s = String(line)
             if s.localizedCaseInsensitiveContains(q) {
                 return ("备注", s, true)

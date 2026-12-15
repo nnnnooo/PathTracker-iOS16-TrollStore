@@ -116,7 +116,12 @@ final class PlaceTagger: ObservableObject {
             latest.street = stay.street ?? latest.street
             latest.timeZoneID = stay.timeZoneID ?? latest.timeZoneID
             if let newPlace = stay.placeName?.trimmingCharacters(in: .whitespacesAndNewlines), !newPlace.isEmpty {
-                latest.placeName = newPlace
+                // Rond 导入的点一律保护原名：识别结果只补缺失的省市区/街道，不覆盖导入时带来的地点名
+                let keepsImportedName = latest.sourceRaw == "rond_import"
+                    && !(latest.placeName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                if !keepsImportedName {
+                    latest.placeName = newPlace
+                }
             }
             if !PlaceCategory.chosenRawValues.contains(latest.categoryRaw ?? "") {
                 latest.categoryRaw = stay.categoryRaw ?? latest.categoryRaw
@@ -129,11 +134,26 @@ final class PlaceTagger: ObservableObject {
         return true
     }
 
+    /// 旅程「补全具体地点名」的统一准入条件。
+    /// ⚠️ 必须与 TripsView 按钮上显示的待补全数量用同一个判断，否则数字和实际处理条数对不上。
+    ///
+    /// 旧实现只查 `customName == nil`，漏掉了另外两类手动标记，于是「手动改过类型的」「手动归类为
+    /// 家/公司/学校的」停留点会被自动识别结果覆盖 —— 这正是「已经手动标记修改过的不要再识别」要堵的洞。
+    nonisolated static func needsTripPOIEnrichment(_ stay: Stay) -> Bool {
+        guard !stay.isManuallyLabeled else { return false }
+        let name = stay.placeName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty
+    }
+
     /// 按需对单段旅程中仅有城市名、缺少具体商户名的停留点（含相册点）补全具体 POI 名称
     @discardableResult
     func retagTripStaysWithPOI(stayIDs: [UUID]) async -> Int {
-        let targets = stayIDs.compactMap { id in
-            store.stays.first(where: { $0.id == id && $0.customName == nil && ($0.placeName == nil || $0.placeName?.isEmpty == true) })
+        // id → stay 索引：旧实现每处理一条都 `store.stays.first(where:)` 线性扫一遍，
+        // 目标一多就是 O(n²)，这是识别时页面卡顿的来源之一。
+        var index = Dictionary(store.stays.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let targets = stayIDs.compactMap { id -> Stay? in
+            guard let stay = index[id], Self.needsTripPOIEnrichment(stay) else { return nil }
+            return stay
         }
         guard !targets.isEmpty else { return 0 }
         let prevTagging = isTagging
@@ -144,20 +164,53 @@ final class PlaceTagger: ObservableObject {
                 progressText = nil
             }
         }
-        var namedCache: [Stay] = store.stays.filter {
-            $0.tagState == .tagged && ($0.placeName?.isEmpty == false)
+
+        // 复用池按 ~50m 网格分桶：旧实现每条目标都全量线性扫 namedCache，同样是 O(n²)。
+        // 判定条件（0.0006° 约 66m + 实际距离 ≤ 50m）不变，只是先按桶把候选集缩小到 9 格。
+        func bucketKey(_ lat: Double, _ lon: Double) -> String {
+            "\(Int(lat * 200))|\(Int(lon * 200))"
         }
+        var namedBuckets: [String: [Stay]] = [:]
+        for stay in store.stays where stay.tagState == .tagged && (stay.placeName?.isEmpty == false) {
+            namedBuckets[bucketKey(stay.latitude, stay.longitude), default: []].append(stay)
+        }
+        func reuseCandidate(for stay: Stay) -> Stay? {
+            let latBucket = Int(stay.latitude * 200)
+            let lonBucket = Int(stay.longitude * 200)
+            for dLat in -1...1 {
+                for dLon in -1...1 {
+                    guard let bucket = namedBuckets["\(latBucket + dLat)|\(lonBucket + dLon)"] else { continue }
+                    if let hit = bucket.first(where: {
+                        abs($0.latitude - stay.latitude) < 0.0006
+                            && abs($0.longitude - stay.longitude) < 0.0006
+                            && $0.location.distance(from: stay.location) <= 50
+                    }) { return hit }
+                }
+            }
+            return nil
+        }
+
+        // 逐条 `store.upsertStay` 会让 DataStore 每条都发一次 @Published，
+        // 旅程详情页整页重绘 —— 这是「识别时页面非常卡」最直接的原因。
+        // 改成攒批写入：一个事务 + 一次发布。tagSingle 只改传入的 stay、不读 store，攒批是安全的。
+        var pendingUpserts: [Stay] = []
+        func flush() {
+            guard !pendingUpserts.isEmpty else { return }
+            let batch = pendingUpserts
+            pendingUpserts.removeAll(keepingCapacity: true)
+            if store.updateStaysBatch(batch) {
+                // 批量写完后整体重建索引，避免长循环期间外部改动造成脏读。
+                index = Dictionary(store.stays.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+            }
+        }
+
         var updatedCount = 0
         let total = targets.count
         for (idx, var stay) in targets.enumerated() {
             if isInBackground { break }
             progressText = "补全旅程地点 \(idx + 1)/\(total)"
-            if let reused = namedCache.first(where: {
-                abs($0.latitude - stay.latitude) < 0.0006
-                    && abs($0.longitude - stay.longitude) < 0.0006
-                    && $0.location.distance(from: stay.location) <= 50
-            }) {
-                if var latest = store.stays.first(where: { $0.id == stay.id }) {
+            if let reused = reuseCandidate(for: stay) {
+                if var latest = index[stay.id] {
                     latest.placeName = reused.placeName
                     latest.street = latest.street ?? reused.street
                     if latest.categoryRaw == nil && !PlaceCategory.chosenRawValues.contains(latest.categoryRaw ?? "") {
@@ -165,8 +218,9 @@ final class PlaceTagger: ObservableObject {
                         latest.isLandmark = reused.isLandmark
                     }
                     latest.tagState = .tagged
-                    store.upsertStay(latest)
+                    pendingUpserts.append(latest)
                     updatedCount += 1
+                    if pendingUpserts.count >= 8 { flush() }
                 }
                 continue
             }
@@ -179,7 +233,7 @@ final class PlaceTagger: ObservableObject {
                 outcome = await tagSingle(&stay, lookupPOI: true)
             }
             if outcome != .done { break }
-            if var latest = store.stays.first(where: { $0.id == stay.id }) {
+            if var latest = index[stay.id] {
                 latest.countryCode = stay.countryCode ?? latest.countryCode
                 latest.country = stay.country ?? latest.country
                 latest.region = stay.region ?? latest.region
@@ -196,15 +250,18 @@ final class PlaceTagger: ObservableObject {
                     latest.isLandmark = stay.isLandmark
                 }
                 latest.tagState = stay.tagState
-                store.upsertStay(latest)
+                pendingUpserts.append(latest)
                 if latest.placeName?.isEmpty == false {
-                    namedCache.append(latest)
+                    namedBuckets[bucketKey(latest.latitude, latest.longitude), default: []].append(latest)
                 }
+                if pendingUpserts.count >= 8 { flush() }
             }
             if idx + 1 < total {
                 try? await Task.sleep(nanoseconds: 1_300_000_000)
             }
         }
+        // 无论正常结束还是中途 break（例如退到后台），已识别到的结果都不能丢。
+        flush()
         pendingCount = store.stays.filter { $0.tagState == .pending }.count
         return updatedCount
     }

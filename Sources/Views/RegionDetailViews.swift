@@ -46,6 +46,17 @@ func wtPerfLog(_ kind: String, _ detail: String) {
     #endif
 }
 
+/// 耗时打点（DEBUG）：仅当耗时 ≥ thresholdMs，且距上次同类打点 ≥ minInterval 秒时才写入日志，
+/// 避免后台定位 / 相册扫描这类高频回调把日志刷屏。正式版整段被 `#if DEBUG` 剔除，零开销。
+func wtPerfTiming(_ kind: String, _ ms: Double, _ detail: String, thresholdMs: Double = 200, minInterval: TimeInterval = 3) {
+    #if DEBUG
+    guard ms >= thresholdMs else { return }
+    Task { @MainActor in
+        DebugPerfMonitor.shared.logTimingThrottled(kind, String(format: "%.0fms · %@", ms, detail), minInterval: minInterval)
+    }
+    #endif
+}
+
 // MARK: - City Stint Model (Consecutive Visits to One City)
 
 struct CityStint: Identifiable, Hashable, Sendable {
@@ -354,7 +365,7 @@ struct CountryDetailView: View {
         #if DEBUG
         .debugPerfTrackPage("国家:\(countryName)")
         #endif
-        .task(id: "\(countryCode)-\(store.stays.count)") {
+        .task(id: "\(countryCode)-\(store.placesRevision)") {
             let staysSnap = store.stays
             let code = countryCode
             let computed = await Task.detached(priority: .userInitiated) { () -> CountryDetailPayload in
@@ -562,7 +573,7 @@ struct ProvinceDetailView: View {
         #if DEBUG
         .debugPerfTrackPage("省份:\(province.name)")
         #endif
-        .task(id: "\(province.id)-\(store.stays.count)") {
+        .task(id: "\(province.id)-\(store.placesRevision)") {
             let staysSnap = store.stays
             let targetID = province.id
             let computed = await Task.detached(priority: .userInitiated) { () -> ProvinceDetailPayload in
@@ -665,7 +676,7 @@ struct CityAllVisitsView: View {
         #if DEBUG
         .debugPerfTrackPage("城市:\(city)")
         #endif
-        .task(id: "\(city)-\(store.stays.count)") {
+        .task(id: "\(city)-\(store.placesRevision)") {
             let passed = initialStays
             let allStays = store.stays
             let targetCity = city
@@ -1185,7 +1196,7 @@ struct DayDetailPage: View {
                             startsFullScreenReplay = false
                             showFullMap = true
                         } label: {
-                            Label("查看地图", systemImage: "arrow.up.left.and.arrow.down.right")
+                            Label("地图", systemImage: "arrow.up.left.and.arrow.down.right")
                                 .font(.footnote.weight(.semibold))
                                 .foregroundColor(.primary)
                                 .padding(.horizontal, 12)
@@ -2002,7 +2013,7 @@ actor StintPhotoFetcher {
         let task = Task.detached(priority: .userInitiated) { () -> [PHAsset] in
             let dayEnd = dayStart.addingTimeInterval(86_400)
             let options = PHFetchOptions()
-            options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@", dayStart as NSDate, dayEnd as NSDate)
+            options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@", dayStart as NSDate, dayEnd.addingTimeInterval(PhotoFootprints.gpsTimestampAdoptWindow) as NSDate)
             options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
             options.fetchLimit = 800
             let result = PHAsset.fetchAssets(with: .image, options: options)
@@ -2062,13 +2073,19 @@ actor StintPhotoFetcher {
             for (idx, assets) in fetched { perDay[idx] = assets }
             base = upper
         }
+        // ⚠️ 被取消时必须返回空，绝不能把「只扫了一半天」的截断结果交给调用方：
+        // 调用方会把它写进会话级 stayCache/moveCache，该停留点本次会话永久只显示部分照片。
+        if Task.isCancelled { return [] }
 
         var out: [PHAsset] = []
         out.reserveCapacity(min(limit, 256))
+        // 按天 fetch 的上界放宽了 3 小时，相邻两天的缓存会有重叠；按 localIdentifier 去重。
+        var seen = Set<String>()
         for idx in 0..<days.count {
             guard let assets = perDay[idx] else { continue }
             for asset in assets {
-                guard let created = asset.creationDate, created >= start, created <= end else { continue }
+                guard Self.candidateDates(of: asset).contains(where: { $0 >= start && $0 <= end }) else { continue }
+                guard seen.insert(asset.localIdentifier).inserted else { continue }
                 out.append(asset)
                 if out.count >= limit { return out }
             }
@@ -2121,13 +2138,15 @@ actor StintPhotoFetcher {
 
         let dayEnd = cal.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86_400)
         let options = PHFetchOptions()
-        options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@", dayStart as NSDate, dayEnd as NSDate)
+        options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@", dayStart as NSDate, dayEnd.addingTimeInterval(PhotoFootprints.gpsTimestampAdoptWindow) as NSDate)
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
         options.fetchLimit = 200
         let assets = PHAsset.fetchAssets(with: .image, options: options)
         guard assets.count > 0 else {
             if placeThumbCache.count > 200 { placeThumbCache.removeAll() }
-            placeThumbCache[key] = nil
+            // ⚠️ 负缓存必须用 updateValue：`placeThumbCache` 的 Value 本身是 Optional，
+            // 下标赋 nil 等于**删除键**，导致「该地点没有照片」永远不进缓存、每次重跑都重扫相册。
+            placeThumbCache.updateValue(nil, forKey: key)
             return nil
         }
 
@@ -2140,6 +2159,8 @@ actor StintPhotoFetcher {
         for i in 0..<assets.count {
             let asset = assets.object(at: i)
             guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
+            let dates = Self.candidateDates(of: asset)
+            guard dates.contains(where: { $0 >= dayStart && $0 < dayEnd }) else { continue }
             if place.countryCode != nil {
                 if !requireLocation || Self.hasValidLocation(asset.location) {
                     gpsMatched.append(asset)
@@ -2148,7 +2169,7 @@ actor StintPhotoFetcher {
                 if loc.distance(from: center) <= maxDistance {
                     gpsMatched.append(asset)
                 }
-            } else if !requireLocation, let created = asset.creationDate, abs(created.timeIntervalSince(date)) <= 1_200 {
+            } else if !requireLocation, dates.contains(where: { abs($0.timeIntervalSince(date)) <= 1_200 }) {
                 untaggedNearTime.append(asset)
             }
         }
@@ -2156,7 +2177,8 @@ actor StintPhotoFetcher {
         let candidates = !gpsMatched.isEmpty ? gpsMatched : untaggedNearTime
         guard !candidates.isEmpty else {
             if placeThumbCache.count > 200 { placeThumbCache.removeAll() }
-            placeThumbCache[key] = nil
+            // 见上方说明：负缓存必须用 updateValue，否则下标赋 nil 会删除键。
+            placeThumbCache.updateValue(nil, forKey: key)
             return nil
         }
 
@@ -2187,7 +2209,7 @@ actor StintPhotoFetcher {
 
         let dayEnd = cal.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86_400)
         let options = PHFetchOptions()
-        options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@", dayStart as NSDate, dayEnd as NSDate)
+        options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@", dayStart as NSDate, dayEnd.addingTimeInterval(PhotoFootprints.gpsTimestampAdoptWindow) as NSDate)
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
         options.fetchLimit = 60
         let assets = PHAsset.fetchAssets(with: .image, options: options)
@@ -2196,6 +2218,7 @@ actor StintPhotoFetcher {
         for i in 0..<assets.count {
             let asset = assets.object(at: i)
             guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
+            guard Self.candidateDates(of: asset).contains(where: { $0 >= dayStart && $0 < dayEnd }) else { continue }
             if !requireLocation || Self.hasValidLocation(asset.location) {
                 candidates.append(asset)
             }
@@ -2305,6 +2328,9 @@ actor StintPhotoFetcher {
             for asset in assets {
                 guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
                 if takenByOthers.contains(asset.localIdentifier) { continue }
+                // dayAssets 的 fetch 上界放宽了 3 小时（Δ 规则），这里按候选时间过滤回当天。
+                let dates = Self.candidateDates(of: asset)
+                guard dates.contains(where: { $0 >= dayStart && $0 < dayStart.addingTimeInterval(86_400) }) else { continue }
 
                 if Self.hasValidLocation(asset.location), let loc = asset.location {
                     // 跟所有到访坐标比，取最近的一次 —— 同名地点多次到访的坐标并不完全相同
@@ -2315,10 +2341,11 @@ actor StintPhotoFetcher {
                         tierCandidates[t].append((asset, minDist))
                         break
                     }
-                } else if !requireLocation, let created = asset.creationDate {
+                } else if !requireLocation {
                     // 无 GPS 照片：拍摄时间必须落在某次到访的停留时段内（前后各放宽 30 分钟）。
                     // 旧实现只比「到达时刻 ±30 分钟」，到了之后过几小时拍的照片全部被拒。
-                    if let dt = Self.stayWindowDelta(for: created, in: visits) {
+                    let dt = dates.compactMap { Self.stayWindowDelta(for: $0, in: visits) }.min()
+                    if let dt {
                         untaggedCandidates.append((asset, dt))
                     }
                 }
@@ -2359,7 +2386,8 @@ actor StintPhotoFetcher {
             )
         }
         if frequentPlaceCache.count > 160 { frequentPlaceCache.removeAll() }
-        frequentPlaceCache[placeID] = nil
+        // 见上方说明：负缓存必须用 updateValue，否则下标赋 nil 会删除键。
+        frequentPlaceCache.updateValue(nil, forKey: placeID)
         return nil
     }
 
@@ -2436,8 +2464,8 @@ actor StintPhotoFetcher {
         if hasValidLocation(asset.location), let loc = asset.location {
             return minDistance(from: loc, to: visits) <= widest
         }
-        guard !requireLocation, let created = asset.creationDate else { return false }
-        return stayWindowDelta(for: created, in: visits) != nil
+        guard !requireLocation else { return false }
+        return candidateDates(of: asset).contains { stayWindowDelta(for: $0, in: visits) != nil }
     }
 
     /// 把已选中的照片换成更清晰的版本。iCloud 照片本地只有极小缩略图，
@@ -2473,13 +2501,14 @@ actor StintPhotoFetcher {
 
         let dayEnd = cal.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86_400)
         let options = PHFetchOptions()
-        options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@", dayStart as NSDate, dayEnd as NSDate)
+        options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@", dayStart as NSDate, dayEnd.addingTimeInterval(PhotoFootprints.gpsTimestampAdoptWindow) as NSDate)
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
         options.fetchLimit = 200
         let assets = PHAsset.fetchAssets(with: .image, options: options)
         guard assets.count > 0 else {
             if firstThumbCache.count > 240 { firstThumbCache.removeAll() }
-            firstThumbCache[cacheKey] = nil
+            // 见上方说明：负缓存必须用 updateValue，否则下标赋 nil 会删除键。
+            firstThumbCache.updateValue(nil, forKey: cacheKey)
             return nil
         }
 
@@ -2491,7 +2520,9 @@ actor StintPhotoFetcher {
         for i in 0..<assets.count {
             let asset = assets.object(at: i)
             guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
-            let dt = abs((asset.creationDate ?? date).timeIntervalSince(date))
+            let dates = Self.candidateDates(of: asset)
+            guard dates.contains(where: { $0 >= dayStart && $0 < dayEnd }) else { continue }
+            let dt = dates.map { abs($0.timeIntervalSince(date)) }.min() ?? TimeInterval.greatestFiniteMagnitude
             // [第一轮修复] 统一使用 hasValidLocation 排除 (0, 0) 空 EXIF 坐标壁纸
             if Self.hasValidLocation(asset.location), let loc = asset.location {
                 let dist = loc.distance(from: target)
@@ -2513,7 +2544,8 @@ actor StintPhotoFetcher {
 
         guard let chosen = bestGPS?.asset ?? bestUntagged?.asset else {
             if firstThumbCache.count > 240 { firstThumbCache.removeAll() }
-            firstThumbCache[cacheKey] = nil
+            // 见上方说明：负缓存必须用 updateValue，否则下标赋 nil 会删除键。
+            firstThumbCache.updateValue(nil, forKey: cacheKey)
             return nil
         }
         let img = await requestThumb(asset: chosen, size: CGSize(width: 200, height: 200))
@@ -2625,10 +2657,11 @@ actor StintPhotoFetcher {
 
     /// Assigns each photo exclusively to the single closest CityStint (GPS distance first, then time) so adjacent cities never show duplicate photos.
     private static func bestMatchingStintID(for asset: PHAsset, among stints: [CityStint], locatedOnly: Bool) -> String? {
-        guard let created = asset.creationDate else { return nil }
+        let dates = Self.candidateDates(of: asset)
+        guard !dates.isEmpty else { return nil }
         let hasLoc = hasValidLocation(asset.location)
         let candidates = stints.filter { s in
-            guard stintTimeDistance(from: created, to: s) <= 900 else { return false }
+            guard minStintTimeDistance(from: dates, to: s) <= 900 else { return false }
             if hasLoc, let loc = asset.location {
                 return loc.distance(from: CLLocation(latitude: s.latitude, longitude: s.longitude)) <= 50_000
             }
@@ -2640,15 +2673,15 @@ actor StintPhotoFetcher {
                 let da = loc.distance(from: CLLocation(latitude: a.latitude, longitude: a.longitude))
                 let db = loc.distance(from: CLLocation(latitude: b.latitude, longitude: b.longitude))
                 if abs(da - db) > 50 { return da < db }
-                let ta = stintTimeDistance(from: created, to: a)
-                let tb = stintTimeDistance(from: created, to: b)
+                let ta = minStintTimeDistance(from: dates, to: a)
+                let tb = minStintTimeDistance(from: dates, to: b)
                 if abs(ta - tb) > 1 { return ta < tb }
                 return a.start < b.start
             }?.id
         }
         return candidates.min { a, b in
-            let ta = stintTimeDistance(from: created, to: a)
-            let tb = stintTimeDistance(from: created, to: b)
+            let ta = minStintTimeDistance(from: dates, to: a)
+            let tb = minStintTimeDistance(from: dates, to: b)
             if abs(ta - tb) > 1 { return ta < tb }
             return a.start < b.start
         }?.id
@@ -2707,8 +2740,43 @@ actor StintPhotoFetcher {
                        dayStays.count)            )
         }
         if stayCache.count > 160 { stayCache.removeAll() }
+        // 取消时不能写缓存：截断/空结果一旦落缓存，本会话内该停留点就再也拿不到完整照片。
+        guard !Task.isCancelled else { return items }
         stayCache[cacheKey] = items
         return items
+    }
+
+    /// 照片可以拿来匹配的时间：Δ 规则修正后的「有效时间」+ 相册原始 `creationDate`。
+    ///
+    /// ⚠️ 两者都要留。库里的停留点可能是旧版本（按 `creationDate`）导入的，也可能是新版本
+    /// （按有效时间）导入的，App 无法区分；只按其中一种匹配，另一批照片就会整屏消失
+    /// —— 表现为「1.9.16 能看到照片，换新包后同一批照片不见了」。
+    /// 顺序固定为 [有效时间, creationDate]，归属判定优先用有效时间。
+    /// 配套：按天 fetch 的上界放宽 `gpsTimestampAdoptWindow`，再按候选时间过滤回当天。
+    static func candidateDates(of asset: PHAsset) -> [Date] {
+        guard let created = asset.creationDate else { return [] }
+        let resolved = PhotoFootprints.resolvePhotoTime(for: asset, assetDate: created)
+        return resolved == created ? [created] : [resolved, created]
+    }
+
+    /// 候选时间里离某个停留最近的时间差（候选为空时返回无穷大）。
+    private static func minTimeDistance(from dates: [Date], to stay: Stay) -> TimeInterval {
+        var best = TimeInterval.greatestFiniteMagnitude
+        for date in dates {
+            let dt = timeDistance(from: date, to: stay)
+            if dt < best { best = dt }
+        }
+        return best
+    }
+
+    /// 候选时间里离某个城区到访最近的时间差（候选为空时返回无穷大）。
+    private static func minStintTimeDistance(from dates: [Date], to stint: CityStint) -> TimeInterval {
+        var best = TimeInterval.greatestFiniteMagnitude
+        for date in dates {
+            let dt = stintTimeDistance(from: date, to: stint)
+            if dt < best { best = dt }
+        }
+        return best
     }
 
     private static func effectiveEnd(of stay: Stay) -> Date {
@@ -2725,9 +2793,10 @@ actor StintPhotoFetcher {
 
     /// Assigns each photo exclusively to the single closest stay (by GPS distance first, then time) so the same photo never duplicates across nearby stays.
     private static func bestMatchingStayID(for asset: PHAsset, among stays: [Stay], locatedOnly: Bool) -> UUID? {
-        guard let created = asset.creationDate else { return nil }
+        let dates = Self.candidateDates(of: asset)
+        guard !dates.isEmpty else { return nil }
         let candidates = stays.filter { s in
-            timeDistance(from: created, to: s) <= 120
+            minTimeDistance(from: dates, to: s) <= 120
                 && belongs(photoAt: asset.location, to: s.location, locatedOnly: locatedOnly)
         }
         guard !candidates.isEmpty else { return nil }
@@ -2736,15 +2805,15 @@ actor StintPhotoFetcher {
                 let da = loc.distance(from: a.location)
                 let db = loc.distance(from: b.location)
                 if abs(da - db) > 15 { return da < db }
-                let ta = timeDistance(from: created, to: a)
-                let tb = timeDistance(from: created, to: b)
+                let ta = minTimeDistance(from: dates, to: a)
+                let tb = minTimeDistance(from: dates, to: b)
                 if abs(ta - tb) > 1 { return ta < tb }
                 return a.arrival < b.arrival
             }?.id
         }
         return candidates.min { a, b in
-            let ta = timeDistance(from: created, to: a)
-            let tb = timeDistance(from: created, to: b)
+            let ta = minTimeDistance(from: dates, to: a)
+            let tb = minTimeDistance(from: dates, to: b)
             if abs(ta - tb) > 1 { return ta < tb }
             return a.arrival < b.arrival
         }?.id
@@ -2803,16 +2872,19 @@ actor StintPhotoFetcher {
             // [第一轮修复] 开启「只显示带定位照片」时同步过滤 (0, 0) 等无效坐标图片
             if requireLocation && !Self.hasValidLocation(asset.location) { continue }
             // 如果这张照片已经归属到当天某个停留点，不再在移动段里重复显示
-            if let created = asset.creationDate {
-                let ownedByStay = dayStays.contains { stay in
-                    Self.timeDistance(from: created, to: stay) <= 180
-                        && Self.belongs(photoAt: asset.location, to: stay.location, locatedOnly: requireLocation)
+            let dates = Self.candidateDates(of: asset)
+            if !dates.isEmpty {
+                let ownedByStay = dates.contains { created in
+                    dayStays.contains { stay in
+                        Self.timeDistance(from: created, to: stay) <= 180
+                            && Self.belongs(photoAt: asset.location, to: stay.location, locatedOnly: requireLocation)
+                    }
                 }
                 if ownedByStay { continue }
-                if let moveID, !peers.isEmpty,
-                   let bestID = Self.bestMatchingMoveID(for: created, among: peers),
-                   bestID != moveID {
-                    continue
+                if let moveID, !peers.isEmpty {
+                    // 有效时间 / creationDate 任一落进别的行程段就跳过；两个都落进本段才保留
+                    let owners = dates.compactMap { Self.bestMatchingMoveID(for: $0, among: peers) }
+                    if !owners.isEmpty, !owners.contains(moveID) { continue }
                 }
             }
             candidates.append(asset)
@@ -2833,6 +2905,8 @@ actor StintPhotoFetcher {
             )
         }
         if moveCache.count > 160 { moveCache.removeAll() }
+        // 取消时不能写缓存：截断/空结果一旦落缓存，本会话内该行程段就再也拿不到完整照片。
+        guard !Task.isCancelled else { return items }
         moveCache[key] = items
         return items
     }
@@ -2856,7 +2930,13 @@ actor StintPhotoFetcher {
                 for idx in start..<end {
                     let asset = assets[idx]
                     group.addTask {
-                        guard let img = await self.requestThumb(asset: asset, size: size) else { return (idx, nil) }
+                        var img = await self.requestThumb(asset: asset, size: size)
+                        if img == nil {
+                            // 原图只在 iCloud 时，禁网请求会直接失败；常去地点/城市停留那两条路径早就有兜底，
+                            // 时间线这里原先没有，于是 iCloud 照片整批被丢掉（卡片上就看不到照片）。
+                            img = await self.requestThumbAllowNetwork(asset: asset, size: size)
+                        }
+                        guard let img else { return (idx, nil) }
                         return (idx, PhotoPreviewItem(id: asset.localIdentifier, assetID: asset.localIdentifier, thumbnail: img, caption: caption))
                     }
                 }
@@ -2889,12 +2969,21 @@ actor StintPhotoFetcher {
         }
     }
 
+    /// ⚠️ 超时值在 v1.9.30 被设成 2.5s / 4s，实测会把**本地已有缓存**的缩略图也一起放弃：
+    /// 时间线一屏十几张卡片共用 `PhotoThumbGate` 的 6 个名额，PhotoKit 内部还要再排一轮队，
+    /// 本地取图完全可能超过 2.5 秒 —— 超时后请求被 cancel、返回 nil，这张照片就从卡片上消失了。
+    /// v1.9.16 之前没有超时，所有照片都能看到缩略图。
+    /// 禁网请求只读本地缓存、不会挂在网络上，所以超时只作为「continuation 永不 resume」的兜底，
+    /// 必须远大于正常取图耗时；联网兜底要真下载 iCloud 原图，4 秒几乎必然失败。
+    private static let localThumbTimeout: TimeInterval = 10.0
+    private static let networkThumbTimeout: TimeInterval = 20.0
+
     private func requestThumb(asset: PHAsset, size: CGSize) async -> UIImage? {
-        await requestImageGated(asset: asset, size: size, allowNetwork: false, timeout: 2.5)
+        await requestImageGated(asset: asset, size: size, allowNetwork: false, timeout: Self.localThumbTimeout)
     }
 
     private func requestThumbAllowNetwork(asset: PHAsset, size: CGSize) async -> UIImage? {
-        await requestImageGated(asset: asset, size: size, allowNetwork: true, timeout: 4.0)
+        await requestImageGated(asset: asset, size: size, allowNetwork: true, timeout: Self.networkThumbTimeout)
     }
 
     /// 缩略图请求统一入口：全局限流 + 超时兜底。

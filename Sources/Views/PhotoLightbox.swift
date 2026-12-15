@@ -127,6 +127,9 @@ private struct PhotoLightboxView: View {
 
     @State private var currentIndex: Int
     @State private var dragOffset: CGFloat = 0
+    /// 当前这张照片的拍摄时间文字（按相册标记现查）
+    @State private var takenAtText: String?
+    @State private var takenAtTask: Task<Void, Never>?
 
     init(items: [PhotoPreviewItem], initialIndex: Int, onDismiss: @escaping () -> Void) {
         self.items = items
@@ -202,20 +205,46 @@ private struct PhotoLightboxView: View {
 
                 Spacer()
 
-                if let caption = items[safe: currentIndex]?.caption, !caption.isEmpty {
-                    Text(caption)
-                        .font(.footnote.weight(.medium))
-                        .foregroundColor(.white.opacity(0.92))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(Color.black.opacity(0.55), in: Capsule())
-                        .padding(.bottom, 22)
+                VStack(spacing: 8) {
+                    if let caption = items[safe: currentIndex]?.caption, !caption.isEmpty {
+                        Text(caption)
+                            .font(.footnote.weight(.medium))
+                            .foregroundColor(.white.opacity(0.92))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(Color.black.opacity(0.55), in: Capsule())
+                    }
+                    if let takenAtText {
+                        Text("拍摄时间 \(takenAtText)")
+                            .font(.footnote.monospacedDigit())
+                            .foregroundColor(.white.opacity(0.92))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(Color.black.opacity(0.55), in: Capsule())
+                    }
                 }
+                .padding(.bottom, 22)
             }
             .opacity(backdropOpacity)
         }
+        .onAppear { loadTakenAt(for: currentIndex) }
+        .onChange(of: currentIndex) { newValue in loadTakenAt(for: newValue) }
         .statusBarHidden(false)
         .allowLandscapeOrientation()
+    }
+
+    /// 当前这张照片的拍摄时间：按相册标记现查，查不到就不显示
+    private func loadTakenAt(for index: Int) {
+        takenAtTask?.cancel()
+        guard let assetID = items[safe: index]?.assetID, !assetID.isEmpty else {
+            takenAtText = nil
+            return
+        }
+        takenAtTask = Task { @MainActor in
+            let assets = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil)
+            guard !Task.isCancelled, let date = assets.firstObject?.creationDate else { return }
+            takenAtText = Formatters.string(date, format: "M月d日 HH:mm")
+        }
     }
 }
 

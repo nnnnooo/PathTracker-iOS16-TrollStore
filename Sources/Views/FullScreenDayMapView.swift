@@ -46,6 +46,9 @@ struct FullScreenDayMapView: View {
     var showDebugSimulator: Bool = false
     var isDebugSimulating: Bool = false
     var startsReplay: Bool = false
+    /// 只读模式：不提供「编辑轨迹点」入口。
+    /// 预览态（未确认的交通方式）传入时必须只读，否则撤销会把预览值写回数据库。
+    var allowsEditing: Bool = true
     var onClose: () -> Void
 
     @EnvironmentObject private var store: DataStore
@@ -98,6 +101,7 @@ struct FullScreenDayMapView: View {
         showDebugSimulator: Bool = false,
         isDebugSimulating: Bool = false,
         startsReplay: Bool = false,
+        allowsEditing: Bool = true,
         onClose: @escaping () -> Void
     ) {
         self.date = date
@@ -108,6 +112,7 @@ struct FullScreenDayMapView: View {
         self.showDebugSimulator = showDebugSimulator
         self.isDebugSimulating = isDebugSimulating
         self.startsReplay = startsReplay
+        self.allowsEditing = allowsEditing
         self.onClose = onClose
 
         var flat: [EditablePointItem] = []
@@ -307,13 +312,22 @@ struct FullScreenDayMapView: View {
                 kept.append(tip)
             }
             guard kept.count >= 2 else { return nil }
-            return TrackChunk(id: chunk.id, points: kept, mode: chunk.mode, tripID: chunk.tripID)
+            return TrackChunk(id: chunk.id, points: kept, mode: chunk.mode, tripID: chunk.tripID, sourceRaw: chunk.sourceRaw)
         }
     }
 
     private var displayedStays: [Stay] {
         guard let clock = replay.clock else { return stays }
         return stays.filter { $0.arrival <= clock }
+    }
+
+    /// 命中活跃地点规则的停留统一画在规则位置上：同一地点的多次到访不再在地图上出现两个标记
+    private var stayDisplayCoordinates: [UUID: CLLocationCoordinate2D] {
+        var result: [UUID: CLLocationCoordinate2D] = [:]
+        for stay in displayedStays {
+            if let rule = store.placeRule(for: stay) { result[stay.id] = rule.coordinate }
+        }
+        return result
     }
 
     private var replayHeadCoordinate: CLLocationCoordinate2D? {
@@ -433,6 +447,7 @@ struct FullScreenDayMapView: View {
             items: items,
             chunks: displayedChunks,
             stays: displayedStays,
+            stayDisplayCoordinates: stayDisplayCoordinates,
             pendingPoints: replay.isActive ? [] : pendingPoints,
             selectedIndex: isEditing ? selectedIndex : nil,
             focusToken: focusToken,
@@ -516,7 +531,7 @@ struct FullScreenDayMapView: View {
                         replay.toggle()
                     }
                 }
-                if !items.isEmpty {
+                if allowsEditing, !items.isEmpty {
                     circleButton("pencil", label: "编辑轨迹点") {
                         replay.stop()
                         startEditing()
@@ -1350,6 +1365,8 @@ struct EditableDayTrackMapView: UIViewRepresentable {
     let items: [EditablePointItem]
     let chunks: [TrackChunk]
     let stays: [Stay]
+    /// 命中活跃地点规则的停留统一画在规则位置上，避免同一地点的多次到访出现两个标记
+    let stayDisplayCoordinates: [UUID: CLLocationCoordinate2D]
     let pendingPoints: [TrackPoint]
     let selectedIndex: Int?
     let focusToken: Int
@@ -1546,7 +1563,7 @@ struct EditableDayTrackMapView: UIViewRepresentable {
             hasher.combine(chunk.id)
             hasher.combine(chunk.modeRaw)
             hasher.combine(chunk.pointCount)
-            hasher.combine(Int(chunk.distance.rounded()))
+            hasher.combine(SafeNumber.int(chunk.distance, rounding: .toNearestOrAwayFromZero))
         }
         for item in items {
             hasher.combine(item.point.latitude)
@@ -1960,7 +1977,7 @@ struct EditableDayTrackMapView: UIViewRepresentable {
             }
             var toAdd: [StayAnnotation] = []
             for stay in stays where stayAnnotations[stay.id] == nil {
-                let ann = StayAnnotation(stay: stay)
+                let ann = StayAnnotation(stay: stay, displayCoordinate: parent.stayDisplayCoordinates[stay.id])
                 stayAnnotations[stay.id] = ann
                 toAdd.append(ann)
             }

@@ -195,7 +195,9 @@ for path in swift_files:
 
         brace_depth += code.count("{") - code.count("}")
 
-        if in_rep and brace_depth <= rep_depth and "{" in text[0:] and line_no > rep_start_line:
+        # 结束判定只看括号深度回到声明处；旧实现里的 `"{" in text[0:]` 是恒真条件
+        # （text[0:] 就是整个文件文本），会让这条检查形同虚设。
+        if in_rep and brace_depth <= rep_depth and line_no > rep_start_line:
             if rep_uses_mkmap and not rep_has_dismantle and not rep_ignored:
                 errors.append((rel, rep_start_line, "iOS 16 地图坑位: 使用 MKMapView 的 UIViewRepresentable 必须实现 dismantleUIView 以释放代理/图层防止内存泄漏与假死"))
             in_rep = False

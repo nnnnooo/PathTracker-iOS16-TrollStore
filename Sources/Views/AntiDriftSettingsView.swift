@@ -118,10 +118,32 @@ struct AntiDriftSettingsView: View {
                 .onChange(of: engine.antiDriftConfig.enableChargingLock) { enabled in
                     if enabled { Haptics.selection() }
                 }
+
+                if engine.antiDriftConfig.enableChargingLock {
+                    if engine.isCharging {
+                        Toggle(isOn: Binding(
+                            get: { engine.chargingLockSuppressed },
+                            set: { newValue in
+                                engine.setChargingLockSuppressed(newValue)
+                                Haptics.selection()
+                            }
+                        )) {
+                            SettingsRowLabel(title: "本次充电不再锁定", symbol: "lock.open.fill", color: .green)
+                        }
+                    } else {
+                        HStack(spacing: 12) {
+                            SettingsRowLabel(title: "本次充电不再锁定", symbol: "lock.open.fill", color: .gray)
+                            Spacer(minLength: 8)
+                            Text("插上充电线后可用")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
             } header: {
                 Text("3. 充电强锁定")
             } footer: {
-                Text("习惯睡前插电时推荐开启。设备充电且静止时冻结当前停留点，拔掉充电线后自动解除；若检测到持续乘车（如车载充电 / CarPlay）会自动破锁，避免漏记开车行程。")
+                Text("习惯睡前插电时推荐开启。设备充电且静止时冻结当前停留点，拔掉充电线后自动解除；若检测到持续乘车（如车载充电 / CarPlay）会自动破锁，避免漏记开车行程。\n正在充电时打开「本次充电不再锁定」可临时放行本次充电（不改动上面的总开关），拔掉充电线后自动复位。")
             }
 
             // 4. 当前锁定状态与一键测试

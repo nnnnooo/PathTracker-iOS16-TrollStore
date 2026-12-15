@@ -243,7 +243,7 @@ struct WorldView: View {
                 debouncedSearchResults = matched
                 isSearching = false
             }
-            .task(id: "\(store.stays.count)-\(tagger.pendingCount)-\(borderOverrides.revision)-\(mustSeeUserStore.revision)") {
+            .task(id: "\(store.placesRevision)-\(tagger.pendingCount)-\(borderOverrides.revision)-\(mustSeeUserStore.revision)") {
                 let staysSnapshot = store.stays
                 let manual = mustSeeUserStore.manualVisits
                 let excluded = mustSeeUserStore.excludedAutoIDs
@@ -259,6 +259,9 @@ struct WorldView: View {
                     let latest = Array((entries + provStamps + p.cityStamps).sorted { $0.date > $1.date }.prefix(3))
                     return (p, latest)
                 }.value
+                // ⚠️ detached 任务内部不响应取消（Task.isCancelled 在 detached 里恒为 false），
+                // 签名变化会取消本 task 并起新任务；若旧任务晚完成并覆盖状态，用户看到的就是上一版数据。
+                guard !Task.isCancelled else { return }
                 let passportSummary = stage1.0
                 latestStamps = stage1.1
 
@@ -337,6 +340,7 @@ struct WorldView: View {
                     )
                     return (preview, countries, cities, landmarks, freq, uniquePlaces)
                 }.value
+                guard !Task.isCancelled else { return }
 
                 passportPreview = computed.0
                 countryStats = computed.1
@@ -886,6 +890,33 @@ private struct FrequentPlacesListSheet: View {
     }
 }
 
+/// 相册导入的时间范围。`all` 为不限时间（历史行为）。
+private enum PhotoImportRange: String, CaseIterable, Identifiable {
+    case all, last1y, last3y, last5y, custom
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: return "全部"
+        case .last1y: return "近1年"
+        case .last3y: return "近3年"
+        case .last5y: return "近5年"
+        case .custom: return "自定义"
+        }
+    }
+
+    /// 预设区间按「现在往前推 N 年」算；`all` / `custom` 不走这里。
+    var years: Int? {
+        switch self {
+        case .last1y: return 1
+        case .last3y: return 3
+        case .last5y: return 5
+        case .all, .custom: return nil
+        }
+    }
+}
+
 struct PhotoImportSheet: View {
     @EnvironmentObject private var store: DataStore
     @EnvironmentObject private var tagger: PlaceTagger
@@ -896,6 +927,24 @@ struct PhotoImportSheet: View {
     @State private var totalCount = 0
     @State private var summary: PhotoFootprints.Summary?
     @State private var permissionDenied = false
+    @State private var range: PhotoImportRange = .all
+    @State private var customStart: Date = Calendar.current.date(byAdding: .year, value: -1, to: Date()) ?? Date()
+    @State private var customEnd: Date = Date()
+
+    /// 传给 `importLibrary` 的闭区间；`nil` 表示不限时间。
+    private var resolvedDateRange: ClosedRange<Date>? {
+        let now = Date()
+        let cal = Calendar.current
+        if let years = range.years, let lower = cal.date(byAdding: .year, value: -years, to: now) {
+            return lower...now
+        }
+        guard range == .custom else { return nil }
+        // 自定义按整天算：开始取当天 00:00，结束取当天 23:59:59，避免漏掉首尾两天的照片。
+        let lo = cal.startOfDay(for: min(customStart, customEnd))
+        let hi = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: max(customStart, customEnd)))?
+            .addingTimeInterval(-1) ?? now
+        return lo...hi
+    }
 
     var body: some View {
         NavigationStack {
@@ -913,6 +962,43 @@ struct PhotoImportSheet: View {
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 24)
+
+                // 时间范围筛选：快捷区间一键选，「自定义」再展开起止日期。
+                VStack(spacing: 8) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(PhotoImportRange.allCases) { item in
+                                let selected = (range == item)
+                                Button {
+                                    Haptics.selection()
+                                    range = item
+                                } label: {
+                                    Text(item.title)
+                                        .font(.subheadline.weight(selected ? .semibold : .regular))
+                                        .foregroundColor(selected ? .white : .primary)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            selected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color(.secondarySystemGroupedBackground)),
+                                            in: Capsule()
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 24)
+                    }
+
+                    if range == .custom {
+                        VStack(spacing: 4) {
+                            DatePicker("开始日期", selection: $customStart, displayedComponents: .date)
+                            DatePicker("结束日期", selection: $customEnd, displayedComponents: .date)
+                        }
+                        .font(.subheadline)
+                        .padding(.horizontal, 24)
+                    }
+                }
+                .disabled(isScanning)
 
                 if isScanning {
                     VStack(spacing: 8) {
@@ -980,12 +1066,12 @@ struct PhotoImportSheet: View {
                 return
             }
             isScanning = true
-            let result = await PhotoFootprints.importLibrary(into: store) { current, total in
+            let result = await PhotoFootprints.importLibrary(into: store, progress: { current, total in
                 Task { @MainActor in
                     scannedCount = current
                     totalCount = total
                 }
-            }
+            }, dateRange: resolvedDateRange)
             summary = result
             isScanning = false
             tagger.enqueue()

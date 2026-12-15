@@ -8,6 +8,8 @@ enum GPXImporter {
         var skippedDuplicates = 0
         var removedDrift = 0
         var totalPoints = 0
+        /// 坐标合法但没有 `<time>`、因此被丢弃的路点数。
+        var skippedTimelessWaypoints = 0
         var errorMessage: String?
     }
 
@@ -16,6 +18,8 @@ enum GPXImporter {
         var waypoints: [RawWaypoint]
         var totalPoints: Int
         var errorMessage: String?
+        /// 坐标合法但没有 `<time>`、因此被丢弃的路点数。必须在导入结果里提示，否则用户只会发现「标记点怎么没了」。
+        var skippedTimelessWaypoints: Int = 0
     }
 
     struct RawWaypoint: Sendable {
@@ -28,14 +32,60 @@ enum GPXImporter {
     /// A fix its own recorder rated worse than this accuracy (metres) is dropped from CSV imports.
     static let worstAccuracy: Double = 100
 
-    /// Returns true if more than half of `span` is already covered by any recorded interval.
+    /// Returns true if more than half of `span` is already covered by the recorded intervals.
+    ///
+    /// 覆盖率按**并集**计算：一条新轨迹往往横跨多条已有切片（导入时每 400 点切一段），
+    /// 旧实现只看「单条已有区间是否覆盖过半」，重复导入同一份轨迹时每段都只被几条切片各盖一点，
+    /// 于是全部漏判，库里就出现两份一模一样的轨迹。
     static func isAlreadyRecorded(_ span: DateInterval, in recorded: [DateInterval]) -> Bool {
         let length = max(span.duration, 1)
-        return recorded.contains { existing in
+        var covered: TimeInterval = 0
+        var cursor: Date?
+        let overlaps = recorded.compactMap { existing -> DateInterval? in
             let start = max(existing.start, span.start)
             let end = min(existing.end, span.end)
-            return end > start && end.timeIntervalSince(start) / length > 0.5
+            guard end > start else { return nil }
+            return DateInterval(start: start, end: end)
+        }.sorted { $0.start < $1.start }
+        for iv in overlaps {
+            if let c = cursor, iv.start <= c {
+                let newEnd = max(c, iv.end)
+                covered += newEnd.timeIntervalSince(c)
+                cursor = newEnd
+            } else {
+                covered += iv.duration
+                cursor = iv.end
+            }
+            if covered / length > 0.5 { return true }
         }
+        return covered / length > 0.5
+    }
+
+    /// 按停留区间把一段轨迹切开：停留时间段内的点剔除，停留前后各成一段。
+    /// 例如下午 13:00–15:00 的行车记录里 13:30 停下来休息，就会得到 13:00–13:30 与休息之后两段，
+    /// 而不是按每 400 个点随便切。
+    nonisolated static func splitAtDwells(_ points: [TrackPoint], dwells: [DwellFinder.Dwell]) -> [[TrackPoint]] {
+        guard !dwells.isEmpty else { return [points] }
+        let ordered = dwells.sorted { $0.start < $1.start }
+        var pieces: [[TrackPoint]] = []
+        var current: [TrackPoint] = []
+        var index = 0
+        for point in points {
+            while index < ordered.count, point.timestamp > ordered[index].end { index += 1 }
+            let inDwell = index < ordered.count
+                && point.timestamp >= ordered[index].start
+                && point.timestamp <= ordered[index].end
+            if inDwell {
+                if !current.isEmpty {
+                    pieces.append(current)
+                    current = []
+                }
+            } else {
+                current.append(point)
+            }
+        }
+        if !current.isEmpty { pieces.append(current) }
+        return pieces
     }
 
     /// GPX is XML (`<...`); anything else is tried as a CSV table (e.g. 灵敢足迹).
@@ -96,7 +146,8 @@ enum GPXImporter {
             segments: delegate.trackSegments,
             waypoints: delegate.waypoints,
             totalPoints: delegate.totalPoints,
-            errorMessage: nil
+            errorMessage: nil,
+            skippedTimelessWaypoints: delegate.skippedTimelessWaypoints
         )
     }
 
@@ -114,6 +165,7 @@ enum GPXImporter {
         let totalTrackPoints: Int
         let totalSegments: Int
         let totalWaypoints: Int
+        let skippedTimelessWaypoints: Int
         let earliestDate: Date?
         let latestDate: Date?
         let errorMessage: String?
@@ -154,6 +206,7 @@ enum GPXImporter {
             var totalTrackPoints = 0
             var totalSegments = 0
             var totalWaypoints = 0
+            var skippedTimelessWaypoints = 0
             var earliest: Date?
             var latest: Date?
             var firstError: String?
@@ -184,6 +237,7 @@ enum GPXImporter {
                     }
                 }
                 totalWaypoints += parsed.waypoints.count
+                skippedTimelessWaypoints += parsed.skippedTimelessWaypoints
                 for w in parsed.waypoints {
                     if earliest == nil || w.time < earliest! { earliest = w.time }
                     if latest == nil || w.time > latest! { latest = w.time }
@@ -200,6 +254,7 @@ enum GPXImporter {
                 totalTrackPoints: totalTrackPoints,
                 totalSegments: totalSegments,
                 totalWaypoints: totalWaypoints,
+                skippedTimelessWaypoints: skippedTimelessWaypoints,
                 earliestDate: earliest,
                 latestDate: latest,
                 errorMessage: err
@@ -263,6 +318,7 @@ enum GPXImporter {
                 let baseFrac = 0.08 + 0.52 * (Double(fileIdx) / Double(totalFiles))
                 let fileSpan = 0.52 / Double(totalFiles)
                 let filePrefix = totalFiles > 1 ? "（第 \(fileIdx + 1)/\(totalFiles) 个）" : ""
+                summary.skippedTimelessWaypoints += parsed.skippedTimelessWaypoints
 
                 if (options.importTracks || options.detectStaysFromTracks) && !parsed.segments.isEmpty {
                     report(baseFrac + fileSpan * 0.25, "正在清理漂移并切分轨迹\(filePrefix)…")
@@ -295,9 +351,23 @@ enum GPXImporter {
                                     continue
                                 }
 
-                                for idx in stride(from: 0, to: segment.count, by: 400) {
-                                    let slice = Array(segment[max(0, idx - 1)..<min(idx + 400, segment.count)])
+                                // 停留处断开：中途停下来休息的那段时间不并进轨迹，前后各成一段
+                                var splitFinder = DwellFinder(minimum: minimumDwell)
+                                splitFinder.add(segment)
+                                let pieces = Self.splitAtDwells(segment, dwells: splitFinder.finish())
+                                for piece in pieces where piece.count >= 2 {
+                                for idx in stride(from: 0, to: piece.count, by: 400) {
+                                    let slice = Array(piece[max(0, idx - 1)..<min(idx + 400, piece.count)])
                                     guard slice.count >= 2 else { continue }
+                                    guard let sliceStart = slice.first?.timestamp,
+                                          let sliceLast = slice.last?.timestamp else { continue }
+                                    // 切片级查重：整段只被部分覆盖时（例如上次只导到某个日期），
+                                    // 已经存在的那几段切片也要跳过，否则会多出一份重复轨迹
+                                    let sliceSpan = DateInterval(start: sliceStart, end: max(sliceLast, sliceStart))
+                                    if isAlreadyRecorded(sliceSpan, in: knownRanges) {
+                                        summary.skippedDuplicates += 1
+                                        continue
+                                    }
                                     let dist = TrackPoint.distance(of: slice)
                                     guard dist >= 15 else { continue }
                                     let dur = max(1, slice.last!.timestamp.timeIntervalSince(slice.first!.timestamp))
@@ -314,8 +384,9 @@ enum GPXImporter {
                                     } else {
                                         mode = MotionClassifier.mode(forSpeeds: slice.map(\.speed))
                                     }
-                                    newChunks.append(TrackChunk(points: slice, mode: mode))
+                                    newChunks.append(TrackChunk(points: slice, mode: mode, sourceRaw: TrackChunkSource.gpxImport))
                                     summary.addedChunks += 1
+                                }
                                 }
                                 knownRanges.append(span)
                             }
@@ -647,6 +718,7 @@ private final class GPXParserDelegate: NSObject, XMLParserDelegate {
     var trackSegments: [[TrackPoint]] = []
     var waypoints: [GPXImporter.RawWaypoint] = []
     var totalPoints = 0
+    var skippedTimelessWaypoints = 0
 
     private let onProgress: (@Sendable (Int) -> Void)?
     private var currentSegment: [TrackPoint] = []
@@ -720,7 +792,9 @@ private final class GPXParserDelegate: NSObject, XMLParserDelegate {
                 guard currentLat.isFinite, currentLon.isFinite,
                       abs(currentLat) <= 90, abs(currentLon) <= 180,
                       (currentLat != 0 || currentLon != 0) else { return }
-                let ts = currentTime ?? currentSegment.last?.timestamp.addingTimeInterval(5) ?? Date()
+                // ⚠️ 没有 <time> 且段内也没有前点时**无法确定时间锚点**，必须丢弃。
+                // 旧实现回退成 `Date()`，会让整条历史轨迹被平移到「现在」。
+                guard let ts = currentTime ?? currentSegment.last?.timestamp.addingTimeInterval(5) else { return }
                 totalPoints += 1
                 if totalPoints % 5000 == 0 {
                     onProgress?(totalPoints)
@@ -754,18 +828,23 @@ private final class GPXParserDelegate: NSObject, XMLParserDelegate {
         case "wpt", "WPT":
             if inWpt {
                 inWpt = false
-                if currentLat.isFinite, currentLon.isFinite,
-                   abs(currentLat) <= 90, abs(currentLon) <= 180,
-                   (currentLat != 0 || currentLon != 0) {
-                    waypoints.append(
-                        GPXImporter.RawWaypoint(
-                            lat: currentLat,
-                            lon: currentLon,
-                            name: currentName,
-                            time: currentTime ?? Date()
-                        )
-                    )
+                guard currentLat.isFinite, currentLon.isFinite,
+                      abs(currentLat) <= 90, abs(currentLon) <= 180,
+                      (currentLat != 0 || currentLon != 0) else { return }
+                // 路点同样不能回退 `Date()`：没有 <time> 就无法确定它属于哪一天，只能丢弃。
+                // 但必须计数并提示 —— 很多导出工具不给路点写 <time>，静默丢弃等于数据消失。
+                guard let wptTime = currentTime else {
+                    skippedTimelessWaypoints += 1
+                    return
                 }
+                waypoints.append(
+                    GPXImporter.RawWaypoint(
+                        lat: currentLat,
+                        lon: currentLon,
+                        name: currentName,
+                        time: wptTime
+                    )
+                )
             }
         default:
             break

@@ -14,6 +14,8 @@ struct RondImportPreviewSheet: View {
     @State private var importStays: Bool
     @State private var importTrips: Bool
     @State private var allowRegeocodePlaces = false
+    /// 用户手动打开「仍然导入」的疑似重复记录 id
+    @State private var forcedDuplicateIDs: Set<UUID> = []
 
     private let defaultStart: Date
     private let defaultEnd: Date
@@ -43,8 +45,15 @@ struct RondImportPreviewSheet: View {
         preset.resolvedRange(customStart: customStart, customEnd: customEnd)
     }
 
+    /// 疑似重复中被用户手动放行的记录（与「导入到访记录」开关无关）
+    private var forcedDuplicates: [RondImporter.ParsedStayItem] {
+        preview.filteredSuspected(in: activeDateRange)
+            .filter { forcedDuplicateIDs.contains($0.id) }
+            .map(\.item)
+    }
+
     private var selectedStays: [RondImporter.ParsedStayItem] {
-        importStays ? preview.filteredStays(in: activeDateRange) : []
+        (importStays ? preview.filteredStays(in: activeDateRange) : []) + forcedDuplicates
     }
 
     private var selectedTrips: [Trip] {
@@ -105,9 +114,14 @@ struct RondImportPreviewSheet: View {
                     }
                 } else {
                     filterSection
-                    if !filteredCategorySummaries.isEmpty {
-                        categoryMappingSection
-                    }
+                }
+
+                if !preview.suspectedDuplicates.isEmpty {
+                    suspectedDuplicatesSection
+                }
+
+                if !filteredCategorySummaries.isEmpty {
+                    categoryMappingSection
                 }
             }
             .navigationTitle("确认导入 Rond 数据")
@@ -123,7 +137,8 @@ struct RondImportPreviewSheet: View {
                             dateRange: activeDateRange,
                             importStays: importStays,
                             importTrips: importTrips,
-                            allowRegeocodePlaces: allowRegeocodePlaces
+                            allowRegeocodePlaces: allowRegeocodePlaces,
+                            forceImportStayIDs: forcedDuplicateIDs
                         )
                         onConfirm(mappings, options)
                     }
@@ -166,7 +181,7 @@ struct RondImportPreviewSheet: View {
                 }
             }
             LabeledContent("自动跳过重复") {
-                Text("\(preview.totalSkipped) 条")
+                Text("\(max(0, preview.totalSkipped - forcedDuplicateIDs.count)) 条")
                     .monospacedDigit()
                     .foregroundColor(preview.totalSkipped > 0 ? .orange : .secondary)
             }
@@ -180,6 +195,48 @@ struct RondImportPreviewSheet: View {
         } footer: {
             Text("已自动按「固定主键 UUID + 时间空间重叠」双层比对本地历史记录；中国大陆坐标也会在入库前自动反算纠偏，后续每隔一段时间再导入新备份也不会产生重复。")
         }
+    }
+
+    private var suspectedDuplicatesSection: some View {
+        let items = preview.filteredSuspected(in: activeDateRange)
+        return Section {
+            ForEach(items) { dup in
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(dup.item.stay.displayName.isEmpty ? "（无名称）" : dup.item.stay.displayName)
+                            .font(.subheadline.weight(.medium))
+                        Text("Rond：\(Self.rangeText(start: dup.item.stay.arrival, end: dup.item.stay.departure ?? dup.item.stay.arrival))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.secondary)
+                        Text("本机：\(dup.existingName.isEmpty ? "（无名称）" : dup.existingName) · \(Self.rangeText(start: dup.existingStart, end: dup.existingEnd)) · 相距 \(SafeNumber.int(dup.distanceMeters, rounding: .toNearestOrAwayFromZero)) 米")
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("", isOn: Binding(
+                        get: { forcedDuplicateIDs.contains(dup.id) },
+                        set: { isOn in
+                            Haptics.selection()
+                            if isOn {
+                                forcedDuplicateIDs.insert(dup.id)
+                            } else {
+                                forcedDuplicateIDs.remove(dup.id)
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                }
+                .padding(.vertical, 2)
+            }
+        } header: {
+            Text("疑似重复（\(items.count) 条，默认跳过）")
+        } footer: {
+            Text("这些 Rond 记录与本机已有记录时间高度重叠、位置接近，默认不导入。确认它们不是重复（例如本机那条被误删过），打开右侧开关就会一并导入。")
+        }
+    }
+
+    private static func rangeText(start: Date, end: Date) -> String {
+        "\(Formatters.string(start, format: "M月d日 HH:mm")) – \(Formatters.string(end, format: "HH:mm"))"
     }
 
     private var filterSection: some View {

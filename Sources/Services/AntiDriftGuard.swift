@@ -129,6 +129,9 @@ final class AntiDriftGuard {
         }
     }
 
+    /// ⚠️ `UIDevice` 只能在主线程访问。`AntiDriftGuard` 的两个 `evaluate*` 是 nonisolated async，
+    /// 函数体会脱离主线程执行，直接读 `UIDevice.current` 属于 UIKit 主线程违规，必须标 @MainActor。
+    @MainActor
     static func isDeviceCharging() -> Bool {
         UIDevice.current.isBatteryMonitoringEnabled = true
         let state = UIDevice.current.batteryState
@@ -147,7 +150,8 @@ final class AntiDriftGuard {
         if isLockedByShortcut {
             return .block(kind: "快捷指令锁定", reason: "已通过快捷指令锁定当前停留点，忽略 CLVisit")
         }
-        if config.enableChargingLock && Self.isDeviceCharging() {
+        // `await` 不能写在 `&&` 右侧（自动闭包不支持并发），改用逗号条件列表。
+        if config.enableChargingLock, await Self.isDeviceCharging() {
             // 防止车载充电 / 有线 CarPlay 误锁停留：检测到持续乘车或活跃运动时自动破锁放行
             let movingWhileCharging = await classifier.hasVehicleOrActiveMotion(withinMinutes: 5, now: now)
             if !movingWhileCharging {
@@ -155,7 +159,7 @@ final class AntiDriftGuard {
             }
         }
         if config.isInNightSilenceWindow(now: now) {
-            if config.enableNightMotionWake, await classifier.hasSustainedMotion(withinMinutes: 10, minimumMotionSeconds: 120) {
+            if config.enableNightMotionWake, await classifier.hasSustainedMotion(withinMinutes: 10, minimumMotionSeconds: 120, now: now) {
                 // 检测到持续步行/乘车 ≥ 2 分钟，打破夜间静默
             } else {
                 return .block(kind: "夜间静默", reason: "处于夜间静默时段（\(config.nightRangeLabel)），未检测到持续运动，忽略 CLVisit")
@@ -194,7 +198,8 @@ final class AntiDriftGuard {
         if isLockedByShortcut {
             return .block(kind: "快捷指令锁定", reason: "已通过快捷指令锁定停留点，忽略\(eventLabel)")
         }
-        if config.enableChargingLock && Self.isDeviceCharging() && hasOpenStay {
+        // `await` 不能写在 `&&` 右侧（自动闭包不支持并发），改用逗号条件列表。
+        if config.enableChargingLock, await Self.isDeviceCharging(), hasOpenStay {
             // 车载充电 / CarPlay 自动破锁：检测到乘车或骑行/奔跑运动时不拦截离开
             let movingWhileCharging = await classifier.hasVehicleOrActiveMotion(withinMinutes: 5, now: now)
             if !movingWhileCharging {
@@ -202,7 +207,7 @@ final class AntiDriftGuard {
             }
         }
         if config.isInNightSilenceWindow(now: now) && hasOpenStay {
-            if config.enableNightMotionWake, await classifier.hasSustainedMotion(withinMinutes: 10, minimumMotionSeconds: 120) {
+            if config.enableNightMotionWake, await classifier.hasSustainedMotion(withinMinutes: 10, minimumMotionSeconds: 120, now: now) {
                 // 夜间真出门（连续运动 ≥ 2 分钟），放行唤醒
             } else {
                 return .block(kind: "夜间静默", reason: "处于夜间静默时段（\(config.nightRangeLabel)），未检测到持续运动，忽略\(eventLabel)")

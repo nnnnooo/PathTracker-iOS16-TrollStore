@@ -716,7 +716,14 @@ private struct VisaEditorSheet: View {
 
     private var preview: VisaRecord {
         var copy = document
-        if !hasIssued { copy.issuedDate = nil }
+        if !hasIssued {
+            copy.issuedDate = nil
+        } else if copy.issuedDate == nil {
+            // ⚠️ 开关打开但用户没动过 DatePicker 时，界面显示的是 `Date()` 兜底值，
+            // 旧实现只在「开关关闭」时清空，于是保存出来的记录没有签发日期。
+            // 这里把界面显示的那一天真正落库，并保证不超过到期日期（DatePicker 的 `in:` 约束）。
+            copy.issuedDate = min(Date(), copy.expiryDate)
+        }
         if !hasStay || copy.kind == .passport { copy.stayDays = nil }
         if copy.kind == .passport && copy.countryCode == VisaCatalog.schengenCode {
             copy.countryCode = "CN"
