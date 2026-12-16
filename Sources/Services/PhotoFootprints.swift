@@ -755,14 +755,18 @@ enum PhotoFootprints {
 
         func finish() {
             if settle() {
-                if let id = requestID {
+                // 句柄要在锁内读：requestID 由主调线程写、回调线程读，裸读是数据竞争
+                lock.lock()
+                let id = requestID
+                lock.unlock()
+                if let id {
                     PHAssetResourceManager.default().cancelDataRequest(id)
                 }
                 semaphore.signal()
             }
         }
 
-        requestID = PHAssetResourceManager.default().requestData(
+        let startedID = PHAssetResourceManager.default().requestData(
             for: resource,
             options: options,
             dataReceivedHandler: { chunk in
@@ -785,6 +789,15 @@ enum PhotoFootprints {
             },
             completionHandler: { _ in finish() }
         )
+        lock.lock()
+        requestID = startedID
+        let settledBeforeID = settled
+        lock.unlock()
+        // ⚠️ 本地资源的回调可能在 requestData 返回之前就已经收工：那时 finish() 还拿不到句柄，
+        // 下面的兜底 finish() 也已被 settle() 挡掉，请求会继续把整份原图下完。这里补一次取消。
+        if settledBeforeID {
+            PHAssetResourceManager.default().cancelDataRequest(startedID)
+        }
 
         // 兜底超时：极端情况下两个回调都不来也不能把导入/扫描线程永远挂住。
         // 超时同样要主动取消，否则请求会继续在后台把整份原图下完。

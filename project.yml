@@ -22,7 +22,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.waytrace.ios16
         PRODUCT_NAME: Waytrace16
-        MARKETING_VERSION: "1.9.41"
+        MARKETING_VERSION: "1.9.53"
         CURRENT_PROJECT_VERSION: "261208"
         SWIFT_VERSION: "5.9"
         INFOPLIST_FILE: Sources/Info.plist
@@ -49,7 +49,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.waytrace.ios16.widgets
         PRODUCT_NAME: Waytrace16Widgets
-        MARKETING_VERSION: "1.9.41"
+        MARKETING_VERSION: "1.9.53"
         CURRENT_PROJECT_VERSION: "261208"
         SWIFT_VERSION: "5.9"
         INFOPLIST_FILE: Widgets/Info.plist

@@ -1569,6 +1569,13 @@ struct EditableDayTrackMapView: UIViewRepresentable {
             hasher.combine(item.point.latitude)
             hasher.combine(item.point.longitude)
         }
+        // 停留标注的实际落点（命中规则时是规则圆心）也要进签名：改了地点规则圆心后图钉要跟着挪过去
+        for stay in stays {
+            hasher.combine(stay.id)
+            let c = stayDisplayCoordinates[stay.id] ?? stay.coordinate
+            hasher.combine(c.latitude)
+            hasher.combine(c.longitude)
+        }
         return String(hasher.finalize())
     }
 
@@ -1923,11 +1930,25 @@ struct EditableDayTrackMapView: UIViewRepresentable {
             var lines: [DayTrackOverlay.Line] = []
             var dots: [CLLocationCoordinate2D] = []
             var dotRuns: [DayTrackOverlay.DotRun] = []
+            var previousLast: (point: TrackPoint, source: String?)?
 
             for chunk in chunks {
                 let points = chunk.points
                 guard !points.isEmpty else { continue }
-                let coords = points.map { $0.coordinate.onMap }
+                var coords = points.map { $0.coordinate.onMap }
+                // 写入时相邻两段已不再共用边界点，这里把上一段的末点接到本段线头：
+                // 时间上紧挨着的两段（同来源、间隔 ≤ 60 秒）在地图上仍然连成一条线；
+                // 中间隔了停留或断档的保持断开。
+                if let previous = previousLast,
+                   let first = points.first,
+                   TrackChunkSource.isSame(previous.source, chunk.sourceRaw) {
+                    let gap = first.timestamp.timeIntervalSince(previous.point.timestamp)
+                    let moved = previous.point.latitude != first.latitude || previous.point.longitude != first.longitude
+                    if gap >= -1, gap <= 60, moved {
+                        coords.insert(previous.point.coordinate.onMap, at: 0)
+                    }
+                }
+                if let last = points.last { previousLast = (last, chunk.sourceRaw) }
                 let color = chunk.mode.uiColor
                 lines.append(DayTrackOverlay.Line(
                     coords: coords,
@@ -1937,7 +1958,7 @@ struct EditableDayTrackMapView: UIViewRepresentable {
                 ))
                 if showsDots {
                     let start = dots.count
-                    dots.append(contentsOf: coords)
+                    dots.append(contentsOf: points.map { $0.coordinate.onMap })
                     dotRuns.append(DayTrackOverlay.DotRun(range: start..<dots.count, color: color))
                 }
             }
@@ -1976,10 +1997,23 @@ struct EditableDayTrackMapView: UIViewRepresentable {
                 map.removeAnnotations(toRemove)
             }
             var toAdd: [StayAnnotation] = []
-            for stay in stays where stayAnnotations[stay.id] == nil {
-                let ann = StayAnnotation(stay: stay, displayCoordinate: parent.stayDisplayCoordinates[stay.id])
+            var toReplace: [StayAnnotation] = []
+            for stay in stays {
+                let display = parent.stayDisplayCoordinates[stay.id]
+                if let existing = stayAnnotations[stay.id] {
+                    // 落点变了（改了地点规则圆心 / 停留质心收敛）必须重画：标注的 coordinate 是 init 时定死的
+                    let expected = (display ?? stay.coordinate).onMap
+                    guard existing.coordinate.latitude != expected.latitude
+                        || existing.coordinate.longitude != expected.longitude else { continue }
+                    stayAnnotations.removeValue(forKey: stay.id)
+                    toReplace.append(existing)
+                }
+                let ann = StayAnnotation(stay: stay, displayCoordinate: display)
                 stayAnnotations[stay.id] = ann
                 toAdd.append(ann)
+            }
+            if !toReplace.isEmpty {
+                map.removeAnnotations(toReplace)
             }
             if !toAdd.isEmpty {
                 map.addAnnotations(toAdd)

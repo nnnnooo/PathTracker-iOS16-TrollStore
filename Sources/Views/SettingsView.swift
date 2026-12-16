@@ -453,14 +453,17 @@ struct SettingsView: View {
                 }
 
                 if carBluetoothEnabled {
-                    // 输入时不做任何判断（每敲一个字都去读音频路由会明显卡顿），回车或离开页面时再判断一次
-                    TextField("车机蓝牙名称（留空 = 任意蓝牙）", text: $carBluetoothName)
-                        .onSubmit { CarBluetoothWatcher.shared.evaluate() }
+                    // 名称输入用独立子视图 + 本地状态：直接绑 @AppStorage 时每敲一个字都会让整个设置页重算一遍（明显卡顿）
+                    CarBluetoothNameField(stored: carBluetoothName) { value in
+                        carBluetoothName = value
+                        CarBluetoothWatcher.shared.evaluate()
+                    }
 
                     ForEach(CarBluetoothWatcher.connectedBluetoothNames, id: \.self) { name in
                         Button {
                             Haptics.selection()
                             carBluetoothName = name
+                            CarBluetoothWatcher.shared.evaluate()
                         } label: {
                             HStack {
                                 Label("使用当前设备：\(name)", systemImage: "bluetooth")
@@ -836,7 +839,14 @@ struct SettingsView: View {
         }
         .sheet(isPresented: $showPhotoTimeSheet) {
             PhotoTimeCalibrationSheet(candidates: photoTimeCandidates, summary: photoTimeScanSummary) { picked in
-                applyPhotoTimeCalibration(picked)
+                // 先收掉 Sheet，等退场彻底完成再写库 + 弹结果提示：
+                // 写库广播 @Published 与退场动画同帧会锁死触摸（PresentationScheduler 的注释里就是这个坑），
+                // 而且结果 .alert 挂在被 Sheet 盖住的根 Form 上，退场没完成时提示会丢。
+                // 同文件的 tidy / photoFix / photoStayRepair 三条流程都是这个写法。
+                showPhotoTimeSheet = false
+                PresentationScheduler.afterDismiss {
+                    applyPhotoTimeCalibration(picked)
+                }
             }
         }
     }
@@ -2105,6 +2115,34 @@ struct SettingsView: View {
 }
 
 // MARK: - Profile Editor Sheet
+
+/// 车机蓝牙名称输入。
+///
+/// ⚠️ 不能直接绑设置页的 `@AppStorage`：每敲一个字都会让整个设置页重算一遍（页面很大，还有备份列表等重活），输入会明显卡顿。
+/// 这里用本地状态，输入过程中不碰 UserDefaults，回车或离开页面时才提交。
+private struct CarBluetoothNameField: View {
+    /// 设置页里已保存的名称。外部改动它（点「使用当前设备」）时同步进输入框。
+    ///
+    /// ⚠️ 不能用 `.id(carBluetoothName)` 强制重建来同步：id 一变旧视图被销毁，
+    /// `.onDisappear` 会把输入框里**还没提交的旧草稿**再提交一次，
+    /// 立刻把刚点「使用当前设备」写进去的名称覆盖回旧值。
+    let stored: String
+    @State private var draft: String
+    let onCommit: (String) -> Void
+
+    init(stored: String, onCommit: @escaping (String) -> Void) {
+        self.stored = stored
+        _draft = State(initialValue: stored)
+        self.onCommit = onCommit
+    }
+
+    var body: some View {
+        TextField("车机蓝牙名称（留空 = 任意蓝牙）", text: $draft)
+            .onSubmit { onCommit(draft) }
+            .onChange(of: stored) { draft = $0 }
+            .onDisappear { onCommit(draft) }
+    }
+}
 
 private struct ProfileEditorSheet: View {
     @Binding var name: String

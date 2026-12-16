@@ -357,7 +357,11 @@ enum GPXImporter {
                                 let pieces = Self.splitAtDwells(segment, dwells: splitFinder.finish())
                                 for piece in pieces where piece.count >= 2 {
                                 for idx in stride(from: 0, to: piece.count, by: 400) {
-                                    let slice = Array(piece[max(0, idx - 1)..<min(idx + 400, piece.count)])
+                                    // 相邻切片不再共用边界点：同一个点只写进一段轨迹，否则轨迹点列表里会出现两条相同的点
+                                    var end = min(idx + 400, piece.count)
+                                    // 末尾只剩 1 个点时并入本段：不足 2 个点的切片会被下面的 guard 丢掉，这个点不能凭空消失
+                                    if piece.count - end == 1 { end += 1 }
+                                    let slice = Array(piece[idx..<end])
                                     guard slice.count >= 2 else { continue }
                                     guard let sliceStart = slice.first?.timestamp,
                                           let sliceLast = slice.last?.timestamp else { continue }

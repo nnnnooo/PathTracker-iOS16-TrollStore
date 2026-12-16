@@ -167,16 +167,17 @@ final class PlaceTagger: ObservableObject {
 
         // 复用池按 ~50m 网格分桶：旧实现每条目标都全量线性扫 namedCache，同样是 O(n²)。
         // 判定条件（0.0006° 约 66m + 实际距离 ≤ 50m）不变，只是先按桶把候选集缩小到 9 格。
+        // ⚠️ 桶号走 SafeNumber：停留坐标万一是 NaN，`Int(Double)` 会直接崩（SIGTRAP）
         func bucketKey(_ lat: Double, _ lon: Double) -> String {
-            "\(Int(lat * 200))|\(Int(lon * 200))"
+            "\(SafeNumber.int(lat * 200, rounding: .towardZero))|\(SafeNumber.int(lon * 200, rounding: .towardZero))"
         }
         var namedBuckets: [String: [Stay]] = [:]
         for stay in store.stays where stay.tagState == .tagged && (stay.placeName?.isEmpty == false) {
             namedBuckets[bucketKey(stay.latitude, stay.longitude), default: []].append(stay)
         }
         func reuseCandidate(for stay: Stay) -> Stay? {
-            let latBucket = Int(stay.latitude * 200)
-            let lonBucket = Int(stay.longitude * 200)
+            let latBucket = SafeNumber.int(stay.latitude * 200, rounding: .towardZero)
+            let lonBucket = SafeNumber.int(stay.longitude * 200, rounding: .towardZero)
             for dLat in -1...1 {
                 for dLon in -1...1 {
                     guard let bucket = namedBuckets["\(latBucket + dLat)|\(lonBucket + dLon)"] else { continue }

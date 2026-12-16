@@ -13,7 +13,7 @@ if [ -z "${APP_NAME:-}" ]; then
         APP_NAME="漫迹16"
     fi
 fi
-APP_VERSION="${APP_VERSION:-1.9.41}"
+APP_VERSION="${APP_VERSION:-1.9.53}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(date +%y%m%d%H%M)}"
 if [ -z "${IPA_NAME:-}" ]; then
     if [[ "$BUNDLE_ID" == *.test ]]; then

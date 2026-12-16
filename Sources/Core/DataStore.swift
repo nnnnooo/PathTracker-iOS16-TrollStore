@@ -15,7 +15,10 @@ private func columnFiniteDouble(_ stmt: OpaquePointer?, _ idx: Int32) -> Double 
 @MainActor
 final class DataStore: ObservableObject {
     @Published private(set) var chunks: [TrackChunk] = [] {
-        didSet { cachedDayChunks.removeAll(keepingCapacity: true) }
+        didSet {
+            cachedDayChunks.removeAll(keepingCapacity: true)
+            chunksRevision &+= 1
+        }
     }
     @Published private(set) var stays: [Stay] = [] {
         didSet {
@@ -31,6 +34,8 @@ final class DataStore: ObservableObject {
     /// 视图已因 `trips` 自身发布而重算，再发布一次只会让 objectWillChange 多发一遍。
     /// 供 TripsView 把 `.task(id:)` 的签名从「遍历全部 trips 哈希」降为 O(1)。
     private(set) var tripsRevision: Int = 0
+    /// `chunks` 的变更计数（用法同 `tripsRevision`）：停留详情页用它判断「当天的交通段变了，照片归属要重算」。
+    private(set) var chunksRevision: Int = 0
 
     private var cachedDayChunks: [Date: [TrackChunk]] = [:]
     private var cachedDayStays: [Date: [Stay]] = [:]
@@ -1318,11 +1323,13 @@ final class DataStore: ObservableObject {
         // 1. Read & merge track_chunks
         var addedChunks: [TrackChunk] = []
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(srcDB, "SELECT id, start_date, end_date, distance, point_count, min_lat, max_lat, min_lon, max_lon, mode_raw, trip_id, points_data FROM track_chunks;", -1, &stmt, nil) == SQLITE_OK {
+        // 旧备份可能没有 source_raw 列（来源标记是后加的）：先补列再查，否则整段轨迹合并会被 prepare 失败整块跳过
+        sqlite3_exec(srcDB, "ALTER TABLE track_chunks ADD COLUMN source_raw TEXT;", nil, nil, nil)
+        if sqlite3_prepare_v2(srcDB, "SELECT id, start_date, end_date, distance, point_count, min_lat, max_lat, min_lon, max_lon, mode_raw, trip_id, source_raw, points_data FROM track_chunks;", -1, &stmt, nil) == SQLITE_OK {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let idStr = columnText(stmt, 0), let id = UUID(uuidString: idStr), !existingChunkIDs.contains(id) else { continue }
-                let bytes = sqlite3_column_blob(stmt, 11)
-                let length = Int(sqlite3_column_bytes(stmt, 11))
+                let bytes = sqlite3_column_blob(stmt, 12)
+                let length = Int(sqlite3_column_bytes(stmt, 12))
                 let data = bytes.map { Data(bytes: $0, count: length) } ?? Data()
                 addedChunks.append(TrackChunk(
                     id: id,
@@ -1336,7 +1343,9 @@ final class DataStore: ObservableObject {
                     maxLongitude: columnFiniteDouble(stmt, 8),
                     modeRaw: columnText(stmt, 9) ?? MovementMode.unknown.rawValue,
                     tripID: columnText(stmt, 10).flatMap(UUID.init),
-                    pointsData: data
+                    pointsData: data,
+                    // 来源标记必须一起带回来：漏读会让合并回来的轨迹全变成「来源未知」，不同来源不再互相隔离
+                    sourceRaw: columnText(stmt, 11)
                 ))
             }
         }
@@ -1453,9 +1462,10 @@ final class DataStore: ObservableObject {
         sqlite3_finalize(stmt)
 
         // 5. 用刚恢复的 PlaceRule / 常用地点，补全合并前本机刚记录但尚未命名的停留点
+        //    用户手动选过类型或改过名的停留（isUserLabeled）一律跳过：合并恢复不能把手动校对过的类型改回规则里的类型
         var retaggedLocal: [Stay] = []
         let namedIndex = NamedPlaceIndex(stays: stays, placeRules: placeRules)
-        for stay in stays where existingStayIDs.contains(stay.id) && stay.customName == nil {
+        for stay in stays where existingStayIDs.contains(stay.id) && stay.customName == nil && !stay.isUserLabeled {
             var copy = stay
             applyKnownName(to: &copy, namedIndex: namedIndex)
             if copy.customName != nil || copy.categoryRaw != stay.categoryRaw {
@@ -1487,7 +1497,12 @@ final class DataStore: ObservableObject {
                 // 两条都未闭合的停留互相截断/删除，接续结果直接丢失。
                 // 写入用 notify: false，跳过 sanitize，交给下面的全量 sanitize 统一处理。
                 guard deleteStay(id: localOpen.id) else { return (false, "合并恢复失败：无法移除本机进行中的停留记录。") }
-                guard upsertStay(backupOpen, notify: false) else { return (false, "合并恢复失败：无法写回接续后的停留记录。") }
+                guard upsertStay(backupOpen, notify: false) else {
+                    // 写回接续记录失败时，本机那条「进行中」停留已经被删掉了：
+                    // 必须原样写回，否则它会永久丢失（库里和内存里都没有了）。
+                    _ = upsertStay(localOpen, notify: false)
+                    return (false, "合并恢复失败：无法写回接续后的停留记录。")
+                }
                 continuedStayID = backupOpen.id
                 // 顺便清理夹在两段同一地点之间的极短（<100m）开机漂移轨迹
                 let jitterChunks = chunks.filter {
@@ -1900,7 +1915,8 @@ final class DataStore: ObservableObject {
         await Task.yield()
         var retaggedLocal: [Stay] = []
         let namedIndex = NamedPlaceIndex(stays: stays, placeRules: placeRules)
-        for stay in stays where existingStayIDs.contains(stay.id) && stay.customName == nil {
+        // 用户手动选过类型或改过名的停留（isUserLabeled）一律跳过：合并恢复不能把手动校对过的类型改回规则里的类型
+        for stay in stays where existingStayIDs.contains(stay.id) && stay.customName == nil && !stay.isUserLabeled {
             var copy = stay
             applyKnownName(to: &copy, namedIndex: namedIndex)
             if copy.customName != nil || copy.categoryRaw != stay.categoryRaw {
@@ -2102,11 +2118,13 @@ final class DataStore: ObservableObject {
         report(0.12, "正在读取轨迹切片…")
         var addedChunks: [TrackChunk] = []
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(srcDB, "SELECT id, start_date, end_date, distance, point_count, min_lat, max_lat, min_lon, max_lon, mode_raw, trip_id, points_data FROM track_chunks;", -1, &stmt, nil) == SQLITE_OK {
+        // 旧备份可能没有 source_raw 列（来源标记是后加的）：先补列再查，否则整段轨迹合并会被 prepare 失败整块跳过
+        sqlite3_exec(srcDB, "ALTER TABLE track_chunks ADD COLUMN source_raw TEXT;", nil, nil, nil)
+        if sqlite3_prepare_v2(srcDB, "SELECT id, start_date, end_date, distance, point_count, min_lat, max_lat, min_lon, max_lon, mode_raw, trip_id, source_raw, points_data FROM track_chunks;", -1, &stmt, nil) == SQLITE_OK {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let idStr = colText(stmt, 0), let id = UUID(uuidString: idStr), !existingChunkIDs.contains(id) else { continue }
-                let bytes = sqlite3_column_blob(stmt, 11)
-                let length = Int(sqlite3_column_bytes(stmt, 11))
+                let bytes = sqlite3_column_blob(stmt, 12)
+                let length = Int(sqlite3_column_bytes(stmt, 12))
                 let data = bytes.map { Data(bytes: $0, count: length) } ?? Data()
                 addedChunks.append(TrackChunk(
                     id: id,
@@ -2120,7 +2138,9 @@ final class DataStore: ObservableObject {
                     maxLongitude: columnFiniteDouble(stmt, 8),
                     modeRaw: colText(stmt, 9) ?? MovementMode.unknown.rawValue,
                     tripID: colText(stmt, 10).flatMap(UUID.init),
-                    pointsData: data
+                    pointsData: data,
+                    // 来源标记必须一起带回来：漏读会让合并回来的轨迹全变成「来源未知」，不同来源不再互相隔离
+                    sourceRaw: colText(stmt, 11)
                 ))
             }
         }

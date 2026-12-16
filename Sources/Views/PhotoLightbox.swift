@@ -242,7 +242,12 @@ private struct PhotoLightboxView: View {
         }
         takenAtTask = Task { @MainActor in
             let assets = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil)
-            guard !Task.isCancelled, let date = assets.firstObject?.creationDate else { return }
+            guard !Task.isCancelled else { return }
+            guard let date = assets.firstObject?.creationDate else {
+                // 查不到就清空：否则上一张的拍摄时间会留在界面上，被当成这一张的
+                takenAtText = nil
+                return
+            }
             takenAtText = Formatters.string(date, format: "M月d日 HH:mm")
         }
     }

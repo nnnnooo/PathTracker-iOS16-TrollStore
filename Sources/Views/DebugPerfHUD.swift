@@ -464,23 +464,35 @@ final class DebugPerfMonitor: ObservableObject {
 
     private static func describeHitView(_ view: UIView?) -> String {
         guard let view else { return "未知" }
+        // 命中视图在窗口里的位置：只记类名定位不了「到底点到了谁」
+        let rect = view.convert(view.bounds, to: nil)
+        let position = String(format: "(%.0f,%.0f %.0fx%.0f)", rect.minX, rect.minY, rect.width, rect.height)
         // 先尝试从自身、子视图或父视图提取可读文字或无障碍标签
         if let label = extractReadableLabel(from: view, maxDepth: 2) {
-            return label
+            return "\(label)\(position)"
         }
         var parent = view.superview
         for _ in 0..<3 {
             guard let p = parent else { break }
             if let acc = p.accessibilityLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !acc.isEmpty {
-                return shortText(acc)
+                return "\(shortText(acc))\(position)"
             }
             if let lbl = p as? UILabel, let t = lbl.text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
-                return shortText(t)
+                return "\(shortText(t))\(position)"
             }
             parent = p.superview
         }
         let cls = String(describing: type(of: view))
-        return cls.count > 22 ? String(cls.prefix(22)) : cls
+        let name = cls.count > 22 ? String(cls.prefix(22)) : cls
+        // 补上父视图链：渲染层（_UIGraphicsView 之类）本身没有文字，必须靠它上面几层判断是谁的
+        var chain: [String] = []
+        var ancestor = view.superview
+        for _ in 0..<4 {
+            guard let current = ancestor else { break }
+            chain.append(String(describing: type(of: current)))
+            ancestor = current.superview
+        }
+        return "\(name)\(position) <\(chain.joined(separator: "<"))>"
     }
 
     private static func extractReadableLabel(from view: UIView, maxDepth: Int) -> String? {
@@ -772,7 +784,7 @@ final class DebugPerfMonitor: ObservableObject {
 
     // MARK: - Low-Level Mach & UIKit Probes
 
-    private nonisolated static func readPhysFootprintMB() -> Double {
+    nonisolated static func readPhysFootprintMB() -> Double {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
         let kr = withUnsafeMutablePointer(to: &info) {
