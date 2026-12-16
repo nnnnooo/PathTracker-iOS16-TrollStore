@@ -209,7 +209,11 @@ enum TrackTidy {
                 var insertChunks: [TrackChunk] = []
                 for segment in cleaned.segments {
                     for start in stride(from: 0, to: segment.count, by: 400) {
-                        let slice = Array(segment[max(0, start - 1)..<min(start + 400, segment.count)])
+                        // 相邻切片不再共用边界点：同一个点只写进一段轨迹
+                        var end = min(start + 400, segment.count)
+                        // 末尾只剩 1 个点时并入本段：不足 2 个点的切片会被下面的 guard 丢掉，这个点不能凭空消失
+                        if segment.count - end == 1 { end += 1 }
+                        let slice = Array(segment[start..<end])
                         guard slice.count > 1 else { continue }
                         let mode = modes.last { $0.0 <= slice[0].timestamp }?.1 ?? modes[0].1
                         guard mode == .flying || TrackPoint.distance(of: slice) >= 15 else { continue }

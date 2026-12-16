@@ -427,6 +427,10 @@ final class LocationEngine: ObservableObject {
         static let fenceRadius = "wt16.tracking.fenceRadius"
         static let shortRangeWake = "wt16.tracking.shortRangeWake"
         static let pausedUntil = "wt16.tracking.pausedUntil"
+        /// 「这次暂停是车机蓝牙触发的」标记。必须跟着 pausedUntil 一起持久化：
+        /// 否则 App 被挂起/杀掉重启后标志回到 false，熄火断开时 `guard isPausedByCarBluetooth` 直接 return，
+        /// 记录会永远停在无限期暂停里，只能手动恢复。
+        static let pausedByCarBluetooth = "wt16.tracking.pausedByCarBluetooth"
         static let alwaysRequested = "wt16.location.alwaysRequested"
         static let activeTripID = "wt16.tracking.activeTripID"
         static let diagnostics = "wt16.diagnostics.daily"
@@ -477,7 +481,11 @@ final class LocationEngine: ObservableObject {
         self.defaultFenceRadius = UserDefaults.standard.double(forKey: Keys.fenceRadius)
         self.shortRangeWakeEnabled = UserDefaults.standard.bool(forKey: Keys.shortRangeWake)
         let paused = UserDefaults.standard.object(forKey: Keys.pausedUntil) as? Date
-        self.pausedUntil = paused.flatMap { $0 > Date() ? $0 : nil }
+        let restoredPause = paused.flatMap { $0 > Date() ? $0 : nil }
+        self.pausedUntil = restoredPause
+        // 只有暂停仍然有效时才认「车机触发」标记；过期暂停不恢复标记，避免残留标志误恢复用户的手动暂停
+        self.isPausedByCarBluetooth = restoredPause != nil
+            && UserDefaults.standard.bool(forKey: Keys.pausedByCarBluetooth)
         self.diagnostics = Self.loadDiagnostics()
         LocationEngine.shared = self
 
@@ -1235,6 +1243,8 @@ final class LocationEngine: ObservableObject {
 
     func persistNow() {
         PendingTrackStore.save(pendingPoints)
+        // 退后台时同步落一次盘：save 只是异步合并，进程被挂起/杀掉时最后一次快照会丢
+        PendingTrackStore.flushNow()
         commitRunningDurations()
         persistDiagnostics(force: true)
         #if DEBUG
@@ -1273,6 +1283,7 @@ final class LocationEngine: ObservableObject {
         pausedUntil = target
         isPausedByCarBluetooth = byCarBluetooth
         UserDefaults.standard.set(target, forKey: Keys.pausedUntil)
+        UserDefaults.standard.set(byCarBluetooth, forKey: Keys.pausedByCarBluetooth)
         if activeTripID == nil { stop() }
         schedulePauseEnd()
         // 车机蓝牙触发的暂停不提醒：人在车上，手机本来就不该记录
@@ -1286,6 +1297,7 @@ final class LocationEngine: ObservableObject {
         pausedUntil = nil
         isPausedByCarBluetooth = false
         UserDefaults.standard.removeObject(forKey: Keys.pausedUntil)
+        UserDefaults.standard.removeObject(forKey: Keys.pausedByCarBluetooth)
         if isRecording { start() }
         refreshWatch()
     }
@@ -1580,8 +1592,9 @@ final class LocationEngine: ObservableObject {
                 }
                 recordDiagnosticEvent(kind: "超出围栏", detail: "实测距停留点 \(Int(dist))m（精度 \(Int(last.horizontalAccuracy))m / 阈值 \(Int(activeRadius))m），唤醒 GPS", wake: true)
                 if pendingPoints.isEmpty {
+                    // 起点时间必须严格早于下面紧接着追加的实测点，否则两点的 timestamp 相同
                     pendingPoints = [TrackPoint(CLLocation(coordinate: stay.coordinate, altitude: 0, horizontalAccuracy: 10,
-                                                           verticalAccuracy: -1, timestamp: last.timestamp))]
+                                                           verticalAccuracy: -1, timestamp: last.timestamp.addingTimeInterval(-1)))]
                 }
                 lastSignificantMoveAt = last.timestamp
                 // 关闭失败（乱序/过期时间戳导致 date < arrival）时绝不能继续唤醒 GPS，
@@ -2045,14 +2058,17 @@ final class LocationEngine: ObservableObject {
             if let last = points.last, pt.timestamp < last.timestamp { continue }
             points.append(pt)
         }
-        pendingPoints = carryOver ? Array(points.suffix(1)) : []
+        let savable = points.count >= 2
+            && (points.last?.timestamp ?? .distantPast) > (points.first?.timestamp ?? .distantFuture)
+            && TrackPoint.distance(of: points) > 15
+        // 这一段已经落盘时**不再把末点带进下一段**：同一个定位点只写进一段轨迹，
+        // 否则轨迹点列表里会出现两条时间、坐标完全相同的点。
+        // 这一段没落盘（点数不足 / 距离太短）时仍然带上，避免丢掉这个点。
+        // 下一段的距离过滤继续用 `lastAcceptedLocation`，不受影响。
+        pendingPoints = (carryOver && !savable) ? Array(points.suffix(1)) : []
         if !carryOver { lastAcceptedLocation = nil }
         PendingTrackStore.save(pendingPoints)
-        guard points.count >= 2,
-              let firstTS = points.first?.timestamp,
-              let lastTS = points.last?.timestamp,
-              lastTS > firstTS,
-              TrackPoint.distance(of: points) > 15 else { return }
+        guard savable else { return }
 
         let tripID = activeTripID
         let initialMode = MotionClassifier.mode(forSpeeds: points.map(\.speed))
@@ -2102,8 +2118,12 @@ final class LocationEngine: ObservableObject {
         guard elapsed > 0, distance / elapsed > Tuning.flightSpeed else { return false }
 
         let landing = max(takeoff.addingTimeInterval(flightTime), location.timestamp.addingTimeInterval(-15 * 60))
+        // 首尾各让出 1 秒：飞行段不与起飞前的真实轨迹点、以及落地后立刻记录的那个点共用时间戳
+        let flightStart = takeoff.addingTimeInterval(1)
+        let flightEnd = min(landing, location.timestamp.addingTimeInterval(-1))
+        guard flightEnd > flightStart else { return false }
         let path = FlightPath.points(from: from.coordinate, to: location.coordinate,
-                                     start: takeoff, end: min(landing, location.timestamp))
+                                     start: flightStart, end: flightEnd)
         flushChunk(carryOver: false)
         if let stay = openStay { close(stay, at: takeoff) }
         store.insertChunk(TrackChunk(points: path, mode: .flying, tripID: activeTripID, sourceRaw: TrackChunkSource.recording))
@@ -2145,6 +2165,11 @@ final class LocationEngine: ObservableObject {
                 start = known
                 end = location.timestamp
             }
+            // 两端各让出 1 秒：补线段的首尾点不与前后真实轨迹点共用时间戳，
+            // 否则轨迹点列表里会出现两条时间相同的点。
+            start = max(start, from.timestamp.addingTimeInterval(1))
+            end = min(end, location.timestamp.addingTimeInterval(-1))
+            guard end > start else { return }
             let speed = distance / max(end.timeIntervalSince(start), 1)
             let mode: MovementMode
             if let said = journey?.mode, [.walking, .running, .cycling, .automotive].contains(said) {
@@ -3508,6 +3533,13 @@ enum PendingTrackStore {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             try? TrackCodec.encode(snapshot).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
+    }
+
+    /// 立即同步落盘（退到后台 / 即将被系统挂起时用）。
+    /// `save` 只是把快照挂到 utility 队列异步合并，进程被挂起或杀掉时那次写盘可能根本没发生：
+    /// 磁盘上留着旧快照，重启后 `load()` 会把**已经写进轨迹段**的点再当成待写点补一遍，产生重复点。
+    static func flushNow() {
+        flushPending()
     }
 
     static func load() -> [TrackPoint] {

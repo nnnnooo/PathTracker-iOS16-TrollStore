@@ -237,7 +237,12 @@ struct DayRouteMapView: UIViewRepresentable {
         let chunksSig = chunks.map {
             "\($0.id.uuidString):\($0.pointCount):\(SafeNumber.int($0.distance, rounding: .toNearestOrAwayFromZero)):\($0.modeRaw)"
         }.joined(separator: ",")
-        let staysSig = stays.map { "\($0.id.uuidString):\($0.displayName):\($0.categoryRaw ?? ""):\($0.isLandmark)" }.joined(separator: ",") + "|\(activeSleepID?.uuidString ?? "")"
+        // 标注的实际落点（命中规则时是规则圆心）也要进签名：改了地点规则圆心后图钉要跟着挪过去
+        let stayCoordSig = stays.map { stay -> String in
+            let c = stayDisplayCoordinates[stay.id] ?? stay.coordinate
+            return "\(stay.id.uuidString):\(c.latitude),\(c.longitude)"
+        }.joined(separator: ";")
+        let staysSig = stays.map { "\($0.id.uuidString):\($0.displayName):\($0.categoryRaw ?? ""):\($0.isLandmark)" }.joined(separator: ",") + "|\(activeSleepID?.uuidString ?? "")" + "|\(stayCoordSig)"
         let visiblePendingPoints: [TrackPoint]
         if let dayKey {
             let dayStart = Calendar.current.startOfDay(for: dayKey)

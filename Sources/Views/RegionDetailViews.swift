@@ -1955,6 +1955,10 @@ actor StintPhotoFetcher {
     /// A photo with GPS belongs to a stay only when within 500 m of the stay (prevents 1+ km photos from bleeding in).
     static let placeRadius: CLLocationDistance = 500
 
+    /// 一张带定位的照片只有离某段交通的轨迹点不超过这个距离，才算「沿途拍的」。
+    /// 用来把照片挂到正确的那条轨迹上：同一时间两段行程重叠时，离哪条轨迹近就归哪条。
+    static let trackRadius: CLLocationDistance = 300
+
     static func hasValidLocation(_ location: CLLocation?) -> Bool {
         guard let location else { return false }
         let c = location.coordinate
@@ -2041,7 +2045,7 @@ actor StintPhotoFetcher {
     ///
     /// ⚠️ 原来是一天一天**串行** await：一趟 7 天的旅程就是 7 次首尾相接的 PhotoKit 查询，
     /// 大相册里每次 100~1000ms，一张卡片的照片要等好几秒。多张卡片同时出现时更糟。
-    /// 现在按 4 天一批并发查询（同一天仍然由 `dayAssetInflight` 合并成一次），再按日期顺序拼接。
+    /// 现在先把「还没缓存的天」合并成一次查询（`prefetchDays`），再按天从缓存里取。
     func assets(from start: Date, to end: Date, limit: Int) async -> [PHAsset] {
         guard end >= start else { return [] }
         let cal = Calendar.current
@@ -2054,25 +2058,7 @@ actor StintPhotoFetcher {
         }
         guard !days.isEmpty else { return [] }
 
-        var perDay: [Int: [PHAsset]] = [:]
-        var base = 0
-        let batchSize = 4
-        while base < days.count {
-            if Task.isCancelled { break }
-            let upper = min(base + batchSize, days.count)
-            let slice = Array(days[base..<upper])
-            let offset = base
-            let fetched = await withTaskGroup(of: (Int, [PHAsset]).self) { group -> [Int: [PHAsset]] in
-                for (idx, day) in slice.enumerated() {
-                    group.addTask { (offset + idx, await self.dayAssets(for: day)) }
-                }
-                var out: [Int: [PHAsset]] = [:]
-                for await (idx, assets) in group { out[idx] = assets }
-                return out
-            }
-            for (idx, assets) in fetched { perDay[idx] = assets }
-            base = upper
-        }
+        await prefetchDays(days)
         // ⚠️ 被取消时必须返回空，绝不能把「只扫了一半天」的截断结果交给调用方：
         // 调用方会把它写进会话级 stayCache/moveCache，该停留点本次会话永久只显示部分照片。
         if Task.isCancelled { return [] }
@@ -2081,8 +2067,9 @@ actor StintPhotoFetcher {
         out.reserveCapacity(min(limit, 256))
         // 按天 fetch 的上界放宽了 3 小时，相邻两天的缓存会有重叠；按 localIdentifier 去重。
         var seen = Set<String>()
-        for idx in 0..<days.count {
-            guard let assets = perDay[idx] else { continue }
+        for day in days {
+            if Task.isCancelled { return [] }
+            let assets = await dayAssets(for: day)
             for asset in assets {
                 guard Self.candidateDates(of: asset).contains(where: { $0 >= start && $0 <= end }) else { continue }
                 guard seen.insert(asset.localIdentifier).inserted else { continue }
@@ -2091,6 +2078,99 @@ actor StintPhotoFetcher {
             }
         }
         return out
+    }
+
+    private static func dayKey(_ day: Date) -> Int {
+        SafeNumber.int(Calendar.current.startOfDay(for: day).timeIntervalSince1970)
+    }
+
+    /// 把还没缓存、也没有在查的天合并成尽量少的相册查询。
+    ///
+    /// PhotoKit 每次 `fetchAssets` 都有约 1 秒的固定开销（实测查 0 张也要 1 秒），
+    /// 按天各发一次查询会让 7 天旅程变成 7 次、60 天变成 60 次，互相排队后每张卡片都要等很久。
+    /// 这里把连续缺的天合成一次查询，结果按天分桶写回 `dayAssetCache`，
+    /// 查询期间这些天登记在 `dayAssetInflight` 上，并发请求照样合并成一次。
+    private func prefetchDays(_ days: [Date]) async {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return }
+        let cal = Calendar.current
+        var runs: [[Date]] = []
+        var current: [Date] = []
+        for day in days {
+            let key = Self.dayKey(day)
+            guard dayAssetCache[key] == nil, dayAssetInflight[key] == nil else {
+                if !current.isEmpty { runs.append(current); current = [] }
+                continue
+            }
+            if let last = current.last,
+               let next = cal.date(byAdding: .day, value: 1, to: last),
+               cal.isDate(next, inSameDayAs: day) {
+                current.append(day)
+            } else {
+                if !current.isEmpty { runs.append(current) }
+                current = [day]
+            }
+        }
+        if !current.isEmpty { runs.append(current) }
+
+        for run in runs {
+            if Task.isCancelled { return }
+            await prefetchRun(run)
+        }
+    }
+
+    private func prefetchRun(_ run: [Date]) async {
+        let cal = Calendar.current
+        let dayStarts = run.map { cal.startOfDay(for: $0) }
+        let keys = dayStarts.map { SafeNumber.int($0.timeIntervalSince1970) }
+        guard let firstStart = dayStarts.first, let lastStart = dayStarts.last else { return }
+        let upper = lastStart.addingTimeInterval(86_400).addingTimeInterval(PhotoFootprints.gpsTimestampAdoptWindow)
+        // 与按天查询一致的量级：每天最多 800 张，整段不超过 48000 张
+        let fetchLimit = min(800 * run.count, 48_000)
+        let runTask = Task.detached(priority: .userInitiated) { () -> [Int: [PHAsset]] in
+            let options = PHFetchOptions()
+            options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@", firstStart as NSDate, upper as NSDate)
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+            options.fetchLimit = fetchLimit
+            let result = PHAsset.fetchAssets(with: .image, options: options)
+            var buckets: [Int: [PHAsset]] = [:]
+            let adoptWindow = PhotoFootprints.gpsTimestampAdoptWindow
+            for i in 0..<result.count {
+                let asset = result.object(at: i)
+                guard let created = asset.creationDate else { continue }
+                let ownStart = Calendar.current.startOfDay(for: created)
+                buckets[SafeNumber.int(ownStart.timeIntervalSince1970), default: []].append(asset)
+                // 落在当天 00:00~03:00 的照片同时属于前一天的桶（按天查询的上界放宽了 3 小时）
+                if created.timeIntervalSince(ownStart) < adoptWindow,
+                   let previousStart = Calendar.current.date(byAdding: .day, value: -1, to: ownStart) {
+                    buckets[SafeNumber.int(previousStart.timeIntervalSince1970), default: []].append(asset)
+                }
+            }
+            return buckets
+        }
+        // 先同步登记 in-flight 再 await：并发的其它请求会直接等这一次查询，而不是各发一次
+        for key in keys {
+            dayAssetInflight[key] = Task { [runTask] in
+                let buckets = await runTask.value
+                return buckets[key] ?? []
+            }
+        }
+        let buckets = await runTask.value
+        for key in keys { dayAssetInflight.removeValue(forKey: key) }
+        if Task.isCancelled { return }
+
+        for key in keys where buckets[key] == nil {
+            if dayAssetCache[key] == nil { dayAssetOrder.append(key) }
+            dayAssetCache[key] = []
+        }
+        for (key, assets) in buckets {
+            if dayAssetCache[key] == nil { dayAssetOrder.append(key) }
+            dayAssetCache[key] = assets
+        }
+        while dayAssetOrder.count > dayAssetCacheLimit {
+            let oldest = dayAssetOrder.removeFirst()
+            dayAssetCache.removeValue(forKey: oldest)
+        }
     }
 
     func invalidateCaches() {
@@ -2695,9 +2775,13 @@ actor StintPhotoFetcher {
     func stayPhotoItems(
         for stay: Stay,
         among dayStays: [Stay] = [],
+        moves: [MoveSpan] = [],
         onPartial: (@Sendable ([PhotoPreviewItem]) -> Void)? = nil
     ) async -> [PhotoPreviewItem] {
-        let cacheKey = "\(stay.id.uuidString)|\(Int(stay.arrival.timeIntervalSince1970))|\(Int((stay.departure ?? stay.arrival).timeIntervalSince1970))|\(dayStays.count)"
+        let peers = Self.peerStays(of: stay, among: dayStays)
+        // 缓存键必须带上当天所有停留与交通段的时间：改过某条停留的时间后照片归属会变，
+        // 只按「停留数量」做键会直接命中旧结果（表现就是改完时间照片不刷新）。
+        let cacheKey = "\(stay.id.uuidString)|\(Self.staysKey(peers))|\(Self.movesKey(moves))"
         if let cached = stayCache[cacheKey] { return cached }
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized || status == .limited else { return [] }
@@ -2711,18 +2795,13 @@ actor StintPhotoFetcher {
         let assets = await self.assets(from: start, to: end, limit: 80)
         let tFetch = CFAbsoluteTimeGetCurrent()
         let requireLocation = Self.locatedOnly
-        let place = stay.location
-        let peers = dayStays.count > 1 ? dayStays : []
         let cap = "\(stay.displayName) · \(Formatters.dayTitle(stay.arrival))"
         // 先把过滤做完挑出候选，再并发取缩略图。
         // 旧实现是在循环里一张一张 `await requestThumb`，36 张就是 36 次串行 IPC，时间线要等很久才出图。
         var candidates: [PHAsset] = []
         for asset in assets {
             guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
-            guard Self.belongs(photoAt: asset.location, to: place, locatedOnly: requireLocation) else { continue }
-            if !peers.isEmpty, let bestID = Self.bestMatchingStayID(for: asset, among: peers, locatedOnly: requireLocation), bestID != stay.id {
-                continue
-            }
+            guard Self.owner(of: asset, stays: peers, moves: moves, locatedOnly: requireLocation) == .stay(stay.id) else { continue }
             candidates.append(asset)
             if candidates.count >= 36 { break }
         }
@@ -2791,13 +2870,17 @@ actor StintPhotoFetcher {
         return 0
     }
 
-    /// Assigns each photo exclusively to the single closest stay (by GPS distance first, then time) so the same photo never duplicates across nearby stays.
-    private static func bestMatchingStayID(for asset: PHAsset, among stays: [Stay], locatedOnly: Bool) -> UUID? {
+    /// 把一张照片唯一归属给最合适的那条停留（先比 GPS 距离，再比时间），避免同一张照片在相邻停留重复出现。
+    /// - Parameter insideOnly: 只认「候选时间确实落在停留的到达~离开区间内」的停留；
+    ///   为 false 时放宽到「离停留不超过 120 秒」，用于落在所有条目空隙里的照片。
+    private static func bestMatchingStayID(for asset: PHAsset, among stays: [Stay], locatedOnly: Bool, insideOnly: Bool = false) -> UUID? {
         let dates = Self.candidateDates(of: asset)
         guard !dates.isEmpty else { return nil }
         let candidates = stays.filter { s in
-            minTimeDistance(from: dates, to: s) <= 120
-                && belongs(photoAt: asset.location, to: s.location, locatedOnly: locatedOnly)
+            let inTime = insideOnly
+                ? dates.contains { $0 >= s.arrival && $0 <= effectiveEnd(of: s) }
+                : minTimeDistance(from: dates, to: s) <= 120
+            return inTime && belongs(photoAt: asset.location, to: s.location, locatedOnly: locatedOnly)
         }
         guard !candidates.isEmpty else { return nil }
         if let loc = asset.location {
@@ -2819,16 +2902,107 @@ actor StintPhotoFetcher {
         }?.id
     }
 
+    /// 当天参与归属判定的停留：调用方没传就只用这一条；传了但里面没有这一条就补上。
+    private static func peerStays(of stay: Stay, among dayStays: [Stay]) -> [Stay] {
+        guard !dayStays.isEmpty else { return [stay] }
+        return dayStays.contains(where: { $0.id == stay.id }) ? dayStays : dayStays + [stay]
+    }
+
+    /// 停留时间签名（缓存键与视图 `.task(id:)` 共用）：停留时间一变，照片归属要重算。
+    static func staysKey(_ stays: [Stay]) -> String {
+        stays.map { stay in
+            let arrival = SafeNumber.int(stay.arrival.timeIntervalSince1970)
+            let departure = stay.departure.map { String(SafeNumber.int($0.timeIntervalSince1970)) } ?? "open"
+            return "\(stay.id.uuidString):\(arrival)-\(departure)"
+        }.joined(separator: ",")
+    }
+
+    /// 交通段时间签名（缓存键与视图 `.task(id:)` 共用）。
+    static func movesKey(_ moves: [MoveSpan]) -> String {
+        moves.map { move in
+            "\(move.id):\(SafeNumber.int(move.start.timeIntervalSince1970))-\(SafeNumber.int(move.end.timeIntervalSince1970))"
+        }.joined(separator: ",")
+    }
+
+    /// 一张照片归谁。
+    enum PhotoOwner: Equatable {
+        case stay(UUID)
+        case move(String)
+        case none
+    }
+
+    /// 照片是否在这段交通的轨迹线附近（按「点到折线」的最近距离算，不是只比顶点）。
+    /// 照片没有定位、或这段交通本身没有轨迹点（地铁 / 仅停留模式）时不做判断，沿用按时间归属。
+    private static func isNearTrack(_ location: CLLocation?, points: [TrackPoint]) -> Bool {
+        guard let location, hasValidLocation(location), !points.isEmpty else { return true }
+        let lat = location.coordinate.latitude
+        let lon = location.coordinate.longitude
+        let metersPerDegree = 111_320.0
+        let lonScale = metersPerDegree * cos(lat * .pi / 180)
+        let limit = trackRadius * trackRadius
+        var previous: (x: Double, y: Double)?
+        for point in points {
+            let x = (point.longitude - lon) * lonScale
+            let y = (point.latitude - lat) * metersPerDegree
+            if x * x + y * y <= limit { return true }
+            if let prev = previous {
+                // 点到线段的最近距离：补线 / 飞行这类只有几个点、点之间隔得很远的轨迹，
+                // 照片落在两个点中间时不能因为离顶点远就被判成「不在沿途」。
+                let dx = x - prev.x
+                let dy = y - prev.y
+                let lengthSquared = dx * dx + dy * dy
+                if lengthSquared > 0 {
+                    let t = max(0, min(1, -(prev.x * dx + prev.y * dy) / lengthSquared))
+                    let px = prev.x + t * dx
+                    let py = prev.y + t * dy
+                    if px * px + py * py <= limit { return true }
+                }
+            }
+            previous = (x, y)
+        }
+        return false
+    }
+
+    /// 一张照片的归属：**时间区间优先**。
+    /// 1) 候选时间（有效时间 / 相册创建时间）落在某条停留的到达~离开区间内，且照片在停留点 500 米内 → 停留；
+    /// 2) 否则落在某段交通的时间段内，且离这段交通的轨迹点不超过 `trackRadius` → 交通；
+    /// 3) 两边都不落在（条目之间的空隙）才按旧的「±120 秒 + 500 米」就近归停留。
+    ///
+    /// 停留与交通共用这一个函数，两边不会同时认领同一张照片。
+    /// 旧实现里停留按「±120 秒」认领、交通再把「离停留 180 秒内」的照片让给停留，
+    /// 于是步行途中（到停留前 2 分钟）和乘车途中（离开停留后 1 分钟）拍的照片都被停留抢走。
+    private static func owner(of asset: PHAsset, stays: [Stay], moves: [MoveSpan], locatedOnly: Bool) -> PhotoOwner {
+        let dates = Self.candidateDates(of: asset)
+        guard !dates.isEmpty else { return .none }
+        if let stayID = bestMatchingStayID(for: asset, among: stays, locatedOnly: locatedOnly, insideOnly: true) {
+            return .stay(stayID)
+        }
+        for date in dates {
+            if let moveID = bestMatchingMoveID(for: date, among: moves, location: asset.location) {
+                return .move(moveID)
+            }
+        }
+        if let stayID = bestMatchingStayID(for: asset, among: stays, locatedOnly: locatedOnly) {
+            return .stay(stayID)
+        }
+        return .none
+    }
+
     struct MoveSpan: Sendable, Hashable {
         let id: String
         let start: Date
         let end: Date
         let distance: Double
+        /// 这段交通的轨迹点：照片带定位时必须离轨迹点足够近才算「沿途拍的」，否则同一时间的两段行程会挂错。
+        var points: [TrackPoint] = []
     }
 
     /// 当多段移动行程在起止边界重合或时间重叠时，把每张照片唯一归属给最匹配的一段（优先严格落入区间内、其次距离更长），避免同一张照片在相邻行程重复出现
-    private static func bestMatchingMoveID(for created: Date, among moves: [MoveSpan]) -> String? {
-        let candidates = moves.filter { created >= $0.start && created <= $0.end }
+    private static func bestMatchingMoveID(for created: Date, among moves: [MoveSpan], location: CLLocation? = nil) -> String? {
+        let candidates = moves.filter { move in
+            guard created >= move.start && created <= move.end else { return false }
+            return isNearTrack(location, points: move.points)
+        }
         guard !candidates.isEmpty else { return nil }
         return candidates.min { a, b in
             let aStrict = created > a.start && created < a.end
@@ -2853,7 +3027,19 @@ actor StintPhotoFetcher {
         among peerMoves: [MoveSpan] = [],
         onPartial: (@Sendable ([PhotoPreviewItem]) -> Void)? = nil
     ) async -> [PhotoPreviewItem] {
-        let key = "\(moveID ?? "")-\(Int(start.timeIntervalSince1970))-\(Int(end.timeIntervalSince1970))-\(dayStays.count)-\(peerMoves.count)"
+        let selfID = moveID ?? "self"
+        let selfSpan = MoveSpan(id: selfID, start: start, end: end, distance: 0)
+        // 参与归属判定的交通段：调用方没传就只看自己；传了但里面没有自己就补上。
+        let spans: [MoveSpan]
+        if peerMoves.isEmpty {
+            spans = [selfSpan]
+        } else if peerMoves.contains(where: { $0.id == selfID }) {
+            spans = peerMoves
+        } else {
+            spans = peerMoves + [selfSpan]
+        }
+        // 缓存键带上停留与交通段的时间签名：停留时间改过之后，这段交通该显示哪些照片会变。
+        let key = "\(selfID)|\(Self.staysKey(dayStays))|\(Self.movesKey(spans))"
         if let cached = moveCache[key] { return cached }
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized || status == .limited else { return [] }
@@ -2863,7 +3049,6 @@ actor StintPhotoFetcher {
         let assets = await self.assets(from: start, to: end, limit: 40)
         let tFetch = CFAbsoluteTimeGetCurrent()
         let requireLocation = Self.locatedOnly
-        let peers = peerMoves.count > 1 ? peerMoves : []
         let cap = "\(title) · 沿途照片"
         // 同样改成「先过滤出候选，再并发取图」，避免 24 张缩略图串行等待
         var candidates: [PHAsset] = []
@@ -2871,22 +3056,8 @@ actor StintPhotoFetcher {
             guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
             // [第一轮修复] 开启「只显示带定位照片」时同步过滤 (0, 0) 等无效坐标图片
             if requireLocation && !Self.hasValidLocation(asset.location) { continue }
-            // 如果这张照片已经归属到当天某个停留点，不再在移动段里重复显示
-            let dates = Self.candidateDates(of: asset)
-            if !dates.isEmpty {
-                let ownedByStay = dates.contains { created in
-                    dayStays.contains { stay in
-                        Self.timeDistance(from: created, to: stay) <= 180
-                            && Self.belongs(photoAt: asset.location, to: stay.location, locatedOnly: requireLocation)
-                    }
-                }
-                if ownedByStay { continue }
-                if let moveID, !peers.isEmpty {
-                    // 有效时间 / creationDate 任一落进别的行程段就跳过；两个都落进本段才保留
-                    let owners = dates.compactMap { Self.bestMatchingMoveID(for: $0, among: peers) }
-                    if !owners.isEmpty, !owners.contains(moveID) { continue }
-                }
-            }
+            // 归属判定与停留点共用同一个函数：落在停留时间段内的归停留，落在别的交通段的归别的交通段
+            guard Self.owner(of: asset, stays: dayStays, moves: spans, locatedOnly: requireLocation) == .move(selfID) else { continue }
             candidates.append(asset)
             if candidates.count >= 24 { break }
         }

@@ -200,6 +200,9 @@ struct StatsView: View {
                 let metrics = await Task.detached(priority: .userInitiated) {
                     Self.computePeriodMetrics(chunks: chunksSnap, period: selectedPeriod)
                 }.value
+                // ⚠️ detached 任务不可取消：切换周期 / 数据变化会重启本 task，但不会中止在飞的后台计算，
+                // 旧一轮慢计算晚落地会把过期数据盖到统计页上（下面那个 task 已经有同样的闸门）。
+                guard !Task.isCancelled else { return }
                 cachedPeriodFlightKm = metrics.flightKm
                 cachedPeriodTotalKm = metrics.totalKm
                 cachedPeriodModeStats = metrics.modeStats

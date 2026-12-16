@@ -402,9 +402,11 @@ struct StayDetailSheet: View {
             } message: {
                 Text(calendarExportMessage ?? "")
             }
-            .task(id: "\(current.id.uuidString)|\(store.placesRevision)") {
+            .task(id: "\(current.id.uuidString)|\(store.placesRevision)|\(store.chunksRevision)") {
                 let dayStays = store.stays(on: current.arrival)
-                photos = await StintPhotoFetcher.shared.stayPhotoItems(for: current, among: dayStays)
+                // 与今天页时间线同一口径：照片时间落在某段交通里就归交通，落在停留的到达~离开区间内才归停留
+                let dayMoves = TimelineBuilder.moveSpans(chunks: store.chunks(on: current.arrival), stays: dayStays)
+                photos = await StintPhotoFetcher.shared.stayPhotoItems(for: current, among: dayStays, moves: dayMoves)
             }
         }
     }

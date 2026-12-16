@@ -203,10 +203,26 @@ final class MotionClassifier {
         var runs = runs(of: labels)
         runs = merged(runs, points: points)
         runs = checked(runs, said: said, speeds: speeds)
-        return runs.enumerated().map { index, run in
-            let end = index + 1 < runs.count ? runs[index + 1].range.lowerBound : points.count - 1
-            return Leg(points: Array(points[run.range.lowerBound...max(end, run.range.lowerBound)]), mode: run.mode)
+        // 每段只取自己的区间，**不再把下一段的首点并进来**。
+        // 旧实现让相邻两段共用边界点，于是同一个定位点被写进两段轨迹，
+        // 轨迹点列表里会出现两条时间、坐标完全相同、只有交通方式颜色不同的点。
+        var segments = runs.map { (lower: $0.range.lowerBound, upper: $0.range.upperBound, mode: $0.mode) }
+        // 不足 2 个点、或首尾时间相同的碎片段并入相邻段：调用方会过滤掉这种段，不合并就会丢点。
+        var index = 0
+        while segments.count > 1, index < segments.count {
+            let segment = segments[index]
+            let tooSmall = segment.upper - segment.lower < 1
+            let flat = points[segment.upper].timestamp <= points[segment.lower].timestamp
+            guard tooSmall || flat else { index += 1; continue }
+            if index > 0 {
+                segments[index - 1].upper = segment.upper
+                segments.remove(at: index)
+            } else {
+                segments[1].lower = segment.lower
+                segments.remove(at: 0)
+            }
         }
+        return segments.map { Leg(points: Array(points[$0.lower...$0.upper]), mode: $0.mode) }
     }
 
     static func labels(for points: [TrackPoint], said: [MovementMode?], speeds: [Double]) -> [MovementMode] {

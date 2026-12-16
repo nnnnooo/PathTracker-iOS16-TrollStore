@@ -3,6 +3,106 @@ import CoreLocation
 import CoreMotion
 import UniformTypeIdentifiers
 
+/// 时间线上的一条：停留，或一段交通（可能由多段同方式切片合并而来）。
+enum TimelineEntry: Identifiable {
+    case stay(Stay)
+    case move([TrackChunk])
+
+    var id: String {
+        switch self {
+        case .stay(let s): return "s-\(s.id.uuidString)"
+        case .move(let cs):
+            let firstID = cs.first?.id.uuidString ?? "empty"
+            return "c-\(firstID)-\(cs.count)"
+        }
+    }
+
+    var sortDate: Date {
+        switch self {
+        case .stay(let s): return s.arrival
+        case .move(let cs): return cs.first?.startDate ?? Date.distantPast
+        }
+    }
+
+    var endDate: Date {
+        switch self {
+        case .stay(let s): return s.departure ?? Date.distantFuture
+        case .move(let cs): return cs.last?.endDate ?? Date.distantPast
+        }
+    }
+
+    var isMove: Bool {
+        if case .move = self { return true }
+        return false
+    }
+}
+
+/// 时间线条目的拼装。今天页时间线与停留详情页共用同一套口径，
+/// 保证「照片挂在哪条停留 / 哪段交通上」两边判定一致。
+enum TimelineBuilder {
+    static func isEarlier(_ lhs: TimelineEntry, _ rhs: TimelineEntry) -> Bool {
+        let lEnd = lhs.endDate
+        let rEnd = rhs.endDate
+        if abs(lEnd.timeIntervalSince(rEnd)) > 90 {
+            return lEnd < rEnd
+        }
+        switch (lhs, rhs) {
+        case (.stay(let s), .move(let cs)):
+            let end = cs.last?.endDate ?? s.arrival
+            let dep = s.departure ?? Date.distantFuture
+            return abs(end.timeIntervalSince(dep)) <= abs(end.timeIntervalSince(s.arrival))
+        case (.move(let cs), .stay(let s)):
+            let end = cs.last?.endDate ?? s.arrival
+            let dep = s.departure ?? Date.distantFuture
+            return abs(end.timeIntervalSince(s.arrival)) < abs(end.timeIntervalSince(dep))
+        default:
+            return lhs.sortDate < rhs.sortDate
+        }
+    }
+
+    /// 按时间升序的时间线条目：看不见的碎片轨迹不展示，同方式、同来源且首尾相接的切片合并成一条。
+    static func entries(chunks: [TrackChunk], stays: [Stay]) -> [TimelineEntry] {
+        let visibleChunks = chunks.filter {
+            $0.endDate >= $0.startDate
+                && ($0.mode == .flying || $0.distance >= 15 || (!$0.hasTrack && $0.duration >= 60))
+        }
+        let sorted = (stays.map { TimelineEntry.stay($0) } + visibleChunks.map { TimelineEntry.move([$0]) })
+            .sorted(by: isEarlier)
+        var merged: [TimelineEntry] = []
+        for entry in sorted {
+            if case .move(let chunks) = entry,
+               let last = merged.last,
+               case .move(let previous) = last,
+               let previousMode = previous.first?.mode,
+               let currentMode = chunks.first?.mode,
+               previousMode == currentMode,
+               // 不同来源的轨迹不自动连成一段（导入的行车记录仪 ≠ app 自己记录的），
+               // 历史数据来源为空时按原逻辑合并
+               TrackChunkSource.isSame(previous.first?.sourceRaw, chunks.first?.sourceRaw),
+               let prevEnd = previous.last?.endDate,
+               let currStart = chunks.first?.startDate,
+               currStart.timeIntervalSince(prevEnd) >= -60,
+               currStart.timeIntervalSince(prevEnd) <= 15 * 60 {
+                merged[merged.count - 1] = .move(previous + chunks)
+            } else {
+                merged.append(entry)
+            }
+        }
+        return merged
+    }
+
+    /// 时间线上每条交通段的时间范围与轨迹点（照片归属用：照片要离这段交通的轨迹点足够近才算沿途拍的）。
+    static func moveSpans(chunks: [TrackChunk], stays: [Stay]) -> [StintPhotoFetcher.MoveSpan] {
+        entries(chunks: chunks, stays: stays).compactMap { entry in
+            guard case .move(let cs) = entry,
+                  let s = cs.map(\.startDate).min(),
+                  let e = cs.map(\.endDate).max() else { return nil }
+            let dist = cs.reduce(0) { $0 + $1.distance }
+            return StintPhotoFetcher.MoveSpan(id: entry.id, start: s, end: e, distance: dist, points: cs.flatMap(\.points))
+        }
+    }
+}
+
 struct TodayView: View {
     @Binding var showingSettings: Bool
     var isTabActive: Bool = true
@@ -302,7 +402,11 @@ struct TodayView: View {
                 Button("删除", role: .destructive) { deleteSelectedItems() }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("将删除 \(selectedCounts.stays) 个停留与 \(selectedCounts.moves) 条交通记录。删除前会自动留一份本地快照，可在设置里恢复。")
+                // 只选 1 条时 deleteSelectedItems() 不会建快照，文案不能照旧承诺「自动留一份本地快照」
+                let willBackup = selectedCounts.stays + selectedCounts.moves >= 2
+                Text(willBackup
+                     ? "将删除 \(selectedCounts.stays) 个停留与 \(selectedCounts.moves) 条交通记录。删除前会自动留一份本地快照，可在设置里恢复。"
+                     : "将删除 \(selectedCounts.stays) 个停留与 \(selectedCounts.moves) 条交通记录。删除后无法恢复。")
             }
             .fullScreenCover(isPresented: $showFullScreenMap) {
                 FullScreenDayMapView(
@@ -995,95 +1099,15 @@ struct TodayView: View {
 
     // MARK: - Upstream Rail Timeline
 
-    private enum TimelineEntry: Identifiable {
-        case stay(Stay)
-        case move([TrackChunk])
-
-        var id: String {
-            switch self {
-            case .stay(let s): return "s-\(s.id.uuidString)"
-            case .move(let cs):
-                let firstID = cs.first?.id.uuidString ?? "empty"
-                return "c-\(firstID)-\(cs.count)"
-            }
-        }
-
-        var sortDate: Date {
-            switch self {
-            case .stay(let s): return s.arrival
-            case .move(let cs): return cs.first?.startDate ?? Date.distantPast
-            }
-        }
-
-        var endDate: Date {
-            switch self {
-            case .stay(let s): return s.departure ?? Date.distantFuture
-            case .move(let cs): return cs.last?.endDate ?? Date.distantPast
-            }
-        }
-
-        var isMove: Bool {
-            if case .move = self { return true }
-            return false
-        }
-    }
-
-    private static func isEarlier(_ lhs: TimelineEntry, _ rhs: TimelineEntry) -> Bool {
-        let lEnd = lhs.endDate
-        let rEnd = rhs.endDate
-        if abs(lEnd.timeIntervalSince(rEnd)) > 90 {
-            return lEnd < rEnd
-        }
-        switch (lhs, rhs) {
-        case (.stay(let s), .move(let cs)):
-            let end = cs.last?.endDate ?? s.arrival
-            let dep = s.departure ?? Date.distantFuture
-            return abs(end.timeIntervalSince(dep)) <= abs(end.timeIntervalSince(s.arrival))
-        case (.move(let cs), .stay(let s)):
-            let end = cs.last?.endDate ?? s.arrival
-            let dep = s.departure ?? Date.distantFuture
-            return abs(end.timeIntervalSince(s.arrival)) < abs(end.timeIntervalSince(dep))
-        default:
-            return lhs.sortDate < rhs.sortDate
-        }
-    }
-
     private var timelineEntries: [TimelineEntry] {
-        let visibleChunks = dayChunks.filter { $0.mode == .flying || $0.distance >= 15 || (!$0.hasTrack && $0.duration >= 60) }
-        let sorted = (dayStays.map { TimelineEntry.stay($0) } + visibleChunks.map { TimelineEntry.move([$0]) })
-            .sorted(by: Self.isEarlier)
-        var merged: [TimelineEntry] = []
-        for entry in sorted {
-            if case .move(let chunks) = entry,
-               let last = merged.last,
-               case .move(let previous) = last,
-               let previousMode = previous.first?.mode,
-               let currentMode = chunks.first?.mode,
-               previousMode == currentMode,
-               // 不同来源的轨迹不自动连成一段（导入的行车记录仪 ≠ app 自己记录的），
-               // 历史数据来源为空时按原逻辑合并
-               TrackChunkSource.isSame(previous.first?.sourceRaw, chunks.first?.sourceRaw),
-               let prevEnd = previous.last?.endDate,
-               let currStart = chunks.first?.startDate,
-               currStart.timeIntervalSince(prevEnd) >= -60,
-               currStart.timeIntervalSince(prevEnd) <= 15 * 60 {
-                merged[merged.count - 1] = .move(previous + chunks)
-            } else {
-                merged.append(entry)
-            }
-        }
+        let merged = TimelineBuilder.entries(chunks: dayChunks, stays: dayStays)
         return newestFirst ? Array(merged.reversed()) : merged
     }
 
     private var timelineSection: some View {
         let entries = timelineEntries
-        let dayMoveSpans: [StintPhotoFetcher.MoveSpan] = entries.compactMap { entry in
-            guard case .move(let cs) = entry,
-                  let s = cs.map(\.startDate).min(),
-                  let e = cs.map(\.endDate).max() else { return nil }
-            let dist = cs.reduce(0) { $0 + $1.distance }
-            return StintPhotoFetcher.MoveSpan(id: entry.id, start: s, end: e, distance: dist)
-        }
+        // 带轨迹点：照片要离这段交通的轨迹点足够近才算「沿途拍的」，同一时间两段行程重叠时不会挂错
+        let dayMoveSpans = TimelineBuilder.moveSpans(chunks: dayChunks, stays: dayStays)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 if isSelecting {
@@ -1177,9 +1201,10 @@ struct TodayView: View {
                                 if case .move = entries[index + 1] { return true }
                                 return false
                             }()
-                            TimelineStayRow(
+                            let row = TimelineStayRow(
                                 stay: stay,
                                 dayStays: dayStays,
+                                dayMoves: dayMoveSpans,
                                 showsCity: (stay.cityDistrictText ?? stay.city) != (prevStay?.cityDistrictText ?? prevStay?.city),
                                 day: selectedDate,
                                 isFirst: isFirst,
@@ -1202,10 +1227,16 @@ struct TodayView: View {
                                     RootModalRouter.shared.presentStay(stay)
                                 }
                             }
+                            if isSelecting {
+                                row
+                            } else {
+                                // 长按停留：改类型（多选模式下不挂菜单，避免和勾选冲突）
+                                row.contextMenu { stayTypeMenu(for: stay) }
+                            }
                         case .move(let chunks):
                             let prevIsMove = index > 0 && entries[index - 1].isMove
                             let nextIsMove = index + 1 < entries.count && entries[index + 1].isMove
-                            Button {
+                            let row = Button {
                                 if isSelecting {
                                     Haptics.selection()
                                     toggleMoveSelection(chunks)
@@ -1227,6 +1258,20 @@ struct TodayView: View {
                                 )
                             }
                             .buttonStyle(PressableStyle())
+                            if isSelecting {
+                                row
+                            } else {
+                                // 长按交通段：改交通方式（多选模式下不挂菜单，避免和勾选冲突）
+                                row.contextMenu {
+                                    ForEach(MovementMode.allCases, id: \.rawValue) { mode in
+                                        Button {
+                                            applyMoveMode(mode, to: chunks)
+                                        } label: {
+                                            Label(mode.title, systemImage: mode.symbol)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1403,6 +1448,88 @@ struct TodayView: View {
             store.updateChunkMode(id: id, mode: mode)
         }
         exitSelectionMode()
+    }
+
+    // MARK: - 时间线长按改类型
+
+    /// 长按交通段：把这条记录里的所有切片改成同一种交通方式
+    private func applyMoveMode(_ mode: MovementMode, to chunks: [TrackChunk]) {
+        guard !chunks.isEmpty else { return }
+        let changed = chunks.filter { $0.mode != mode }
+        if changed.isEmpty {
+            Haptics.selection()
+            return
+        }
+        Haptics.success()
+        for chunk in changed {
+            store.updateChunkMode(id: chunk.id, mode: mode)
+        }
+    }
+
+    /// 长按停留：类型菜单（常用类型 + 更多类型 + 清除类型），只改这一条记录
+    @ViewBuilder
+    private func stayTypeMenu(for stay: Stay) -> some View {
+        let prefs = PlaceCategoryPreferences.shared
+        let hasType = stay.categoryRaw != nil || stay.isLandmark
+        ForEach(prefs.pinnedEntries) { entry in
+            Button {
+                applyStayType(entry.kindRawValue.map(PlaceTypeSelection.kind) ?? .raw(entry.id), to: stay)
+            } label: {
+                HStack {
+                    Label(entry.title, systemImage: entry.symbol)
+                    if stay.categoryRaw == entry.id {
+                        Image(systemName: "checkmark")
+                    }
+                }
+            }
+        }
+        PlaceCategoryMoreMenu(currentRaw: stay.categoryRaw) { selection in
+            applyStayType(selection, to: stay)
+        }
+        Divider()
+        Button(role: hasType ? .destructive : nil) {
+            applyStayType(.kind(StayDetailSheet.PlaceKind.none.rawValue), to: stay)
+        } label: {
+            HStack {
+                Label(hasType ? "清除类型" : "无类型", systemImage: "minus.circle")
+                if !hasType {
+                    Image(systemName: "checkmark")
+                }
+            }
+        }
+    }
+
+    /// 只改这一条停留的类型（与详情页「仅修改这一次」同一口径）：
+    /// 内置类型沿用详情页的顺带改名规则，原生类型只改类型不改名；附近历史记录不动。
+    private func applyStayType(_ selection: PlaceTypeSelection, to stay: Stay) {
+        let latest = store.stays.first(where: { $0.id == stay.id }) ?? stay
+        switch selection {
+        case .kind(let rawValue):
+            guard let kind = StayDetailSheet.PlaceKind(rawValue: rawValue) else { return }
+            let prevKind = Self.resolveStayKind(latest)
+            var cleanedName = (latest.customName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if kind != prevKind && !prevKind.defaultName.isEmpty && cleanedName == prevKind.defaultName {
+                cleanedName = ""
+            }
+            let finalName = cleanedName.isEmpty ? (kind.defaultName.nilIfEmpty ?? nil) : cleanedName
+            store.updateSingleStay(
+                latest,
+                to: finalName,
+                categoryRaw: kind == .none ? nil : kind.rawValue,
+                updateCategory: true,
+                note: latest.note
+            )
+        case .raw(let rawValue):
+            store.updateSingleStay(latest, to: latest.customName, categoryRaw: rawValue, updateCategory: true, note: latest.note)
+        }
+        Haptics.success()
+    }
+
+    private static func resolveStayKind(_ stay: Stay) -> StayDetailSheet.PlaceKind {
+        if let raw = stay.categoryRaw, let matched = StayDetailSheet.PlaceKind(rawValue: raw) {
+            return matched
+        }
+        return stay.isLandmark ? .sight : .none
     }
 
     /// 批量删除选中的停留与轨迹段（删除前留一份本地快照）
@@ -1634,6 +1761,8 @@ private final class TaskCancelFlag: @unchecked Sendable {
 private struct TimelineStayRow: View {
     let stay: Stay
     let dayStays: [Stay]
+    /// 当天时间线上的交通段（带轨迹点）：照片时间落在某段交通里就归交通，不再被停留的 ±120 秒抢走
+    var dayMoves: [StintPhotoFetcher.MoveSpan] = []
     var showsCity: Bool = true
     let day: Date
     let isFirst: Bool
@@ -1821,14 +1950,14 @@ private struct TimelineStayRow: View {
             .padding(.leading, TimelineRail.beforeCard)
             .padding(.bottom, nextIsMove ? 0 : 10)
         }
-        .task(id: stay.id) {
+        .task(id: "\(stay.id.uuidString)|\(StintPhotoFetcher.staysKey(dayStays))|\(StintPhotoFetcher.movesKey(dayMoves))") {
             photos = []
             try? await Task.sleep(nanoseconds: 140_000_000)
             guard !Task.isCancelled else { return }
             // 分批渐进：每批缩略图出来就先显示，不用等 36 张全部拉完
             let cancelFlag = TaskCancelFlag()
             await withTaskCancellationHandler {
-                photos = await StintPhotoFetcher.shared.stayPhotoItems(for: stay, among: dayStays) { partial in
+                photos = await StintPhotoFetcher.shared.stayPhotoItems(for: stay, among: dayStays, moves: dayMoves) { partial in
                     guard !cancelFlag.isCancelled else { return }
                     Task { @MainActor in
                         guard !cancelFlag.isCancelled else { return }
@@ -1879,7 +2008,8 @@ private struct TimelineMoveRow: View {
     private var moveStart: Date? { chunks.map(\.startDate).min() }
     private var moveEnd: Date? { chunks.map(\.endDate).max() }
     private var photoTaskKey: String {
-        "\(moveID)|\(chunks.map(\.id.uuidString).joined())|\(dayStays.count)|\(peerMoves.count)"
+        // 带上停留与交通段的时间签名：停留时间改过之后，这段交通该显示哪些照片会变
+        "\(moveID)|\(chunks.map(\.id.uuidString).joined())|\(StintPhotoFetcher.staysKey(dayStays))|\(StintPhotoFetcher.movesKey(peerMoves))"
     }
 
     var body: some View {
@@ -1950,18 +2080,26 @@ private struct TimelineMoveRow: View {
             guard let s = moveStart, let e = moveEnd else { return }
             try? await Task.sleep(nanoseconds: 140_000_000)
             guard !Task.isCancelled else { return }
-            photos = await StintPhotoFetcher.shared.movePhotoItems(
-                from: s,
-                to: e,
-                title: mode.title,
-                excluding: dayStays,
-                moveID: moveID,
-                among: peerMoves
-            ) { partial in
-                Task { @MainActor in
-                    guard !Task.isCancelled else { return }
-                    photos = partial
+            // 分批渐进：每批缩略图出来就先显示；取消后旧批次回调不能再写回 photos。
+            // ⚠️ 不能在 `Task { @MainActor in }` 里读 Task.isCancelled：那属于这个新建任务，恒为 false。
+            let cancelFlag = TaskCancelFlag()
+            await withTaskCancellationHandler {
+                photos = await StintPhotoFetcher.shared.movePhotoItems(
+                    from: s,
+                    to: e,
+                    title: mode.title,
+                    excluding: dayStays,
+                    moveID: moveID,
+                    among: peerMoves
+                ) { partial in
+                    guard !cancelFlag.isCancelled else { return }
+                    Task { @MainActor in
+                        guard !cancelFlag.isCancelled else { return }
+                        photos = partial
+                    }
                 }
+            } onCancel: {
+                cancelFlag.cancel()
             }
         }
     }
@@ -2124,6 +2262,7 @@ private struct MoveDetailSheet: View {
     @State private var showDeleteConfirm = false
     @State private var movePhotos: [PhotoPreviewItem] = []
     @State private var showMoveFullScreen = false
+    @State private var showModePicker = false
 
     init(chunks: [TrackChunk]) {
         self.chunks = chunks
@@ -2335,8 +2474,12 @@ private struct MoveDetailSheet: View {
 
                     // 4. 出行方式卡片（带图标跳转二级页）
                     VStack(alignment: .leading, spacing: 6) {
-                        NavigationLink {
-                            MovementModePickerView(selectedMode: $selectedMode)
+                        // 用普通按钮 + navigationDestination 代替 NavigationLink：
+                        // 实测 NavigationLink 那一行的命中区域和视觉位置对不上（要往下偏才点得到），
+                        // 普通按钮配合显式 contentShape 可以保证整行都是命中区域。
+                        Button {
+                            Haptics.selection()
+                            showModePicker = true
                         } label: {
                             HStack(spacing: 10) {
                                 Text("出行方式")
@@ -2355,9 +2498,12 @@ private struct MoveDetailSheet: View {
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 14)
+                            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
                             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .contentShape(Rectangle())
 
                         Text("如果识别错了，可以在这里改正。")
                             .font(.caption)
@@ -2423,17 +2569,30 @@ private struct MoveDetailSheet: View {
                 .padding(.bottom, 28)
             }
             .background(Color(.systemGroupedBackground))
-            .task(id: chunks.map(\.id.uuidString).joined()) {
+            .task(id: "\(chunks.map(\.id.uuidString).joined())|\(StintPhotoFetcher.staysKey(store.stays(on: startDate)))") {
                 let dayStays = store.stays(on: startDate)
+                // 带轨迹点：照片要离这段轨迹足够近才算沿途拍的，避免挂到同一时间的另一段行程上
+                let selfSpan = StintPhotoFetcher.MoveSpan(
+                    id: "self",
+                    start: startDate,
+                    end: endDate,
+                    distance: totalDistance,
+                    points: orderedChunks.flatMap(\.points)
+                )
                 movePhotos = await StintPhotoFetcher.shared.movePhotoItems(
                     from: startDate,
                     to: endDate,
                     title: selectedMode.title,
-                    excluding: dayStays
+                    excluding: dayStays,
+                    moveID: "self",
+                    among: [selfSpan]
                 )
             }
             .navigationTitle(hasTrack ? "\(selectedMode.title) · \(Self.cnDistance(totalDistance))" : "\(selectedMode.title) · \(Self.cnDuration(totalDuration))")
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(isPresented: $showModePicker) {
+                MovementModePickerView(selectedMode: $selectedMode)
+            }
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
@@ -2544,9 +2703,13 @@ private struct MovementModePickerView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 14)
+                        // 整行都可点：显式给满宽和最小高度，并让按钮本身的命中区域也是整行，
+                        // 避免出现"要点到下一行边缘才生效"的命中偏移
+                        .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .contentShape(Rectangle())
 
                     if idx < Self.selectableModes.count - 1 {
                         Divider().padding(.leading, 58)
