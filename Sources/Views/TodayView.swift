@@ -358,20 +358,24 @@ struct TodayView: View {
                         Button {
                             activeSheet = .addVisit
                         } label: {
-                            // 与旅程页共用同一个组件、同一个 22pt semibold（两处实测字形都是 27×27）。
-                            // 这里传 `hitSize: nil`：点击区域交给导航栏工具项本身，
-                            // 显式 44×44 会把右侧三项撑宽、把日期标题挤掉。
-                            WayToolbarPlusLabel(hitSize: nil)
+                            // 字号 17：与右边默认 `.body` 的日历字形对齐。
+                            // ⚠️ 不能用共享默认的 22pt —— 那是配旅程页 22pt 日历的；
+                            // 今天页日历是 `.body`（实测字形 21.3pt），22pt 的加号字形有 28.7pt，明显大一圈。
+                            // 点击区域仍是共享的 44×44。
+                            WayToolbarPlusLabel(size: 17)
                         }
                         Button {
                             activeSheet = .datePicker
                         } label: {
                             Image(systemName: "calendar")
+                                // 与加号同为 44×44 固定框：两者视觉大小与占位一致，间距才均匀。
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
-                        // 同旅程页：头像的圆与日历的方块之间视觉留白偏窄
-                        // （实测中心距 48.8pt，加号→日历 56.5pt），补 8pt 让两处视觉间距一致。
+                        // 头像的圆与日历的方块之间视觉留白偏窄，补 14pt 让两处视觉间距一致
+                        // （实测补后加号→日历 63.8pt、日历→头像 57.0pt，与旅程页同一量级）。
                         ProfileToolbarButton(showingSettings: $showingSettings)
-                            .padding(.leading, 8)
+                            .padding(.leading, 14)
                     }
                 }
             }
