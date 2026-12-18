@@ -379,7 +379,7 @@ final class LocationEngine: ObservableObject {
     private var lastFenceRadius: CLLocationDistance?
     /// 省电模式下后台围栏触发单次定位的冷却时间戳，避免室内漂移连续拉起定位耗电
     private var lastBackgroundSingleLocationAt: Date = .distantPast
-    /// 省电模式下收到活跃围栏进入回调后的待复核记录（防止 Wi-Fi/基站漂移隔夜误建公司停留）
+    /// 收到活跃围栏进入回调后的待复核记录（防止 Wi-Fi/基站漂移隔夜误建公司停留）
     private var pendingRuleEntry: (ruleID: UUID, enteredAt: Date)?
     /// 省电模式下用户手动触发单次位置复核的时间戳（60 秒内返回的精准静止点可直接建/切停留）
     private var pendingManualCoarseCheckAt: Date?
@@ -396,10 +396,14 @@ final class LocationEngine: ObservableObject {
     private var lastFixAt: Date?
 
     private var diagnostics: LocationDiagnostics
+    /// 跨天保留的完整状态流转流水（最新在前）。今日统计仍按天重置，流水不再每天清空。
+    private var diagnosticsHistory: [LocationDiagnosticEvent] = []
     private var gpsSessionStartedAt: Date?
     private var gpsSessionModeKey: String?
     private var settledSessionStartedAt: Date?
     private var lastDiagnosticsPersistAt: Date = .distantPast
+    private var lastHistoryPersistAt: Date = .distantPast
+    private var historyFlushTask: Task<Void, Never>?
     private var lastLocationPublishAt: Date = .distantPast
     private var hasLoggedInitialChargingLock = false
     /// 「仅停留监听」上一次写诊断日志的时间。start() 会被围栏唤醒/显著位置变化/回前台反复调用，
@@ -429,6 +433,12 @@ final class LocationEngine: ObservableObject {
     private static let fenceID = "waytrace16.stay.fence"
     private static let placeFencePrefix = "waytrace16.place."
     private static let lockReminderNotificationID = "wt16.antidrift.lockReminder"
+    /// 跨天历史流水的条数上限。约 2000 条足够覆盖数周正常日志，
+    /// 又不会让 UserDefaults 里的 JSON 无限膨胀拖慢冷启动。
+    private static let diagnosticsHistoryLimit = 2000
+    /// 历史流水的最小落盘间隔。全量编码两千条事件不适合每条都写，
+    /// 但 1 秒窗口配合延迟补落盘任务，足以保证后台唤醒那几秒内的事件不会只留在内存里。
+    private static let diagnosticsHistoryPersistInterval: TimeInterval = 1
     static let lockReminderCategoryID = "WT16_LOCK_REMINDER"
     static let lockReminderResumeActionID = "WT16_RESUME_TRACKING"
 
@@ -450,6 +460,10 @@ final class LocationEngine: ObservableObject {
         static let alwaysRequested = "wt16.location.alwaysRequested"
         static let activeTripID = "wt16.tracking.activeTripID"
         static let diagnostics = "wt16.diagnostics.daily"
+        /// 跨天保留的状态流转流水。**绝不能**跟着 dayKey 一起清空：
+        /// 旧实现只有 `diagnostics` 一个 key，跨天时 `ensureDiagnosticsDay()` 整份换成空对象，
+        /// 冷启动时 `loadDiagnostics()` 又要求 `dayKey == today`，于是昨天的日志每天被自动清掉。
+        static let diagnosticsHistory = "wt16.diagnostics.history"
     }
 
     private enum Tuning {
@@ -504,6 +518,9 @@ final class LocationEngine: ObservableObject {
         self.isPausedByCarBluetooth = restoredPause != nil
             && UserDefaults.standard.bool(forKey: Keys.pausedByCarBluetooth)
         self.diagnostics = Self.loadDiagnostics()
+        self.diagnosticsHistory = Self.loadDiagnosticsHistory()
+        // 迁移：旧版本把当天流水只存在 daily 快照里，升级后并入历史流水，避免升级当天丢日志
+        mergeLegacyEventsIntoHistory(self.diagnostics.recentEvents)
         LocationEngine.shared = self
 
         UIDevice.current.isBatteryMonitoringEnabled = true
@@ -652,6 +669,7 @@ final class LocationEngine: ObservableObject {
     private func willTerminate() {
         guard RecordingWatch.isOn, isRecording else { return }
         recordDiagnosticEvent(kind: "应用终止", detail: "记录进行中被关闭，3 秒后发送中断提醒")
+        persistDiagnosticsHistory(force: true)
         persistDiagnostics(force: true)
         RecordingWatch.arm(after: 3)
     }
@@ -694,6 +712,11 @@ final class LocationEngine: ObservableObject {
             settledSessionStartedAt = now
         }
         persistDiagnostics(force: true)
+    }
+
+    /// 跨天保留的完整状态流转流水（最新在前）。今日统计仍按天重置，流水不会每天清空。
+    func diagnosticsHistorySnapshot() -> [LocationDiagnosticEvent] {
+        diagnosticsHistory
     }
 
     private var currentModeKey: String {
@@ -753,6 +776,29 @@ final class LocationEngine: ObservableObject {
         return decoded
     }
 
+    private static func loadDiagnosticsHistory() -> [LocationDiagnosticEvent] {
+        guard let data = UserDefaults.standard.data(forKey: Keys.diagnosticsHistory),
+              let decoded = try? JSONDecoder().decode([LocationDiagnosticEvent].self, from: data) else {
+            return []
+        }
+        return decoded.sorted { $0.timestamp > $1.timestamp }
+    }
+
+    private func mergeLegacyEventsIntoHistory(_ events: [LocationDiagnosticEvent]) {
+        guard !events.isEmpty else { return }
+        var seen = Set(diagnosticsHistory.map { $0.id })
+        var merged = diagnosticsHistory
+        for event in events where !seen.contains(event.id) {
+            seen.insert(event.id)
+            merged.append(event)
+        }
+        merged.sort { $0.timestamp > $1.timestamp }
+        if merged.count > Self.diagnosticsHistoryLimit {
+            merged.removeLast(merged.count - Self.diagnosticsHistoryLimit)
+        }
+        diagnosticsHistory = merged
+    }
+
     private func ensureDiagnosticsDay(_ now: Date = Date()) {
         let key = LocationDiagnostics.currentDayKey(now)
         if diagnostics.dayKey != key {
@@ -810,7 +856,40 @@ final class LocationEngine: ObservableObject {
         if diagnostics.recentEvents.count > 200 {
             diagnostics.recentEvents.removeLast(diagnostics.recentEvents.count - 200)
         }
+        diagnosticsHistory.insert(event, at: 0)
+        if diagnosticsHistory.count > Self.diagnosticsHistoryLimit {
+            diagnosticsHistory.removeLast(diagnosticsHistory.count - Self.diagnosticsHistoryLimit)
+        }
+        // 流水不能走 15 秒节流：后台围栏/显著位置唤醒只有几秒执行时间，
+        // 15 秒窗口会让最后几条只留在内存里，进程被挂起或杀掉后冷启动读回旧快照就全丢了。
+        persistDiagnosticsHistory(force: wake)
         persistDiagnostics(force: false)
+    }
+
+    /// 历史流水落盘。默认 1 秒节流 + 延迟补落盘；唤醒类事件与退后台强制立即写，
+    /// 避免后台被系统挂起前最后几条只留在内存里。
+    private func persistDiagnosticsHistory(force: Bool = false) {
+        let now = Date()
+        guard force || now.timeIntervalSince(lastHistoryPersistAt) >= Self.diagnosticsHistoryPersistInterval else {
+            scheduleHistoryFlush()
+            return
+        }
+        historyFlushTask?.cancel()
+        historyFlushTask = nil
+        lastHistoryPersistAt = now
+        if let data = try? JSONEncoder().encode(diagnosticsHistory) {
+            UserDefaults.standard.set(data, forKey: Keys.diagnosticsHistory)
+        }
+    }
+
+    private func scheduleHistoryFlush() {
+        guard historyFlushTask == nil else { return }
+        historyFlushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.diagnosticsHistoryPersistInterval * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.historyFlushTask = nil
+            self.persistDiagnosticsHistory(force: true)
+        }
     }
 
     private func persistDiagnostics(force: Bool) {
@@ -952,10 +1031,15 @@ final class LocationEngine: ObservableObject {
             return
         }
         #endif
-        // 省电模式后台自动触发时增加 60 秒冷却防抖，防止 60m 小围栏抖动反复唤醒搜星耗电
-        if !isManual && !usesContinuousGPS {
+        // 后台自动触发时增加 60 秒冷却防抖，防止小围栏抖动反复唤醒搜星耗电。
+        // ⚠️ 冷却必须对省电模式同样生效：围栏进入复核现在会真正发起单次定位，
+        // 若只在「仅停留」模式下限流，40m 小围栏在省电模式下抖动会反复烧 GPS。
+        if !isManual {
             let now = Date()
-            guard now.timeIntervalSince(lastBackgroundSingleLocationAt) >= 60 else { return }
+            guard now.timeIntervalSince(lastBackgroundSingleLocationAt) >= 60 else {
+                recordDiagnosticEvent(kind: "复核冷却", detail: "距上次后台单次定位不足 60 秒，跳过本次复核")
+                return
+            }
             lastBackgroundSingleLocationAt = now
         }
         manager.desiredAccuracy = accuracy
@@ -1293,6 +1377,7 @@ final class LocationEngine: ObservableObject {
         // 旧快照晚完成时会把较新的快照覆盖回去。
         PendingTrackStore.requestFlushInBackground()
         commitRunningDurations()
+        persistDiagnosticsHistory(force: true)
         persistDiagnostics(force: true)
         #if DEBUG
         if debugJoystickActive {
@@ -1739,6 +1824,53 @@ final class LocationEngine: ObservableObject {
             }
             let activeRadius = effectiveFenceRadius(for: stay.location)
             let dist = last.distance(from: stay.location)
+            // 围栏进入复核：休眠期收到「进入活跃地点围栏」后发起的那次单次定位回到这里。
+            // ⚠️ 旧实现这段复核逻辑只存在于 `handleCoarse`（仅停留模式），而休眠态在它之前
+            // 就整块 return，于是 `pendingRuleEntry` 在省电/均衡/精细模式下永远无人消费——
+            // 表现为「日志说进入围栏了，实际停留没变，要手动打开 App 才变」。
+            if let pending = pendingRuleEntry {
+                if Date().timeIntervalSince(pending.enteredAt) > 120 {
+                    pendingRuleEntry = nil
+                    recordDiagnosticEvent(kind: "复核超时", detail: "围栏进入复核超过 120 秒未获准确定位，已放弃")
+                } else if let rule = store.placeRules.first(where: { $0.id == pending.ruleID && $0.isActive }) {
+                    let ruleTolerance = min(last.horizontalAccuracy, 20)
+                    let distToRule = last.distance(from: rule.location)
+                    // ⚠️ 无论精度够不够、复核过没过，都绝不能在这里 return：
+                    // 下面常规的超出围栏判定仍要照常执行，否则这条定位会被整段吞掉，
+                    // 人真的已经离开当前停留时反而不会唤醒 GPS。
+                    if last.horizontalAccuracy > 80 {
+                        // 精度不足：保留 pending，等 120 秒窗口内下一条更准的定位再复核
+                    } else if distToRule <= rule.radius + ruleTolerance {
+                        pendingRuleEntry = nil
+                        guard !isLocationLocked else {
+                            recordDiagnosticEvent(kind: "位置锁定", detail: "当前停留点已被锁定，忽略进入「\(rule.name)」围栏")
+                            setActivityIfChanged(.stationary)
+                            persistDiagnostics(force: false)
+                            return
+                        }
+                        guard close(stay, at: last.timestamp) else {
+                            setActivityIfChanged(.stationary)
+                            persistDiagnostics(force: false)
+                            return
+                        }
+                        clearStayFence()
+                        beginStay(from: (last, last.timestamp, last.coordinate.latitude, last.coordinate.longitude, 1), matchedRule: rule)
+                        setStayFence(around: last.coordinate)
+                        // 休眠态下已直接换成新停留，必须同步刷新手表/灵动岛与运行计时，
+                        // 否则它们会一直停在新停留建立之前的旧状态上。
+                        refreshWatch()
+                        activity = .stationary
+                        recordDiagnosticEvent(kind: "围栏复核", detail: "实测进入 \(rule.name)（距中心 \(Int(distToRule))m，精度 \(Int(last.horizontalAccuracy.rounded()))m），已切换停留", wake: true)
+                        persistDiagnostics(force: false)
+                        return
+                    } else {
+                        pendingRuleEntry = nil
+                        recordDiagnosticEvent(kind: "忽略漂移", detail: "围栏 \(rule.name) 复核未通过（实测距中心 \(Int(distToRule))m，精度 \(Int(last.horizontalAccuracy.rounded()))m）")
+                    }
+                } else {
+                    pendingRuleEntry = nil
+                }
+            }
             // 常规唤醒要求精度 <= 300m 且超出围栏；若为高速/跨区显著位置变化（位移 > max(3倍围栏, 600m) 且精度 <= 1500m）也立即唤醒避免漏掉整段高速
             let normalExit = last.horizontalAccuracy > 0 && last.horizontalAccuracy <= 300 && dist > activeRadius + min(last.horizontalAccuracy, 80)
             let slcHighwayExit = last.horizontalAccuracy > 0 && last.horizontalAccuracy <= 1500 && dist > max(activeRadius * 3, 600)
@@ -2771,18 +2903,45 @@ final class LocationEngine: ObservableObject {
     private func enteredPlaceRuleFence(id: UUID) {
         guard isRecording, let rule = store.placeRules.first(where: { $0.id == id && $0.isActive }) else { return }
         recordDiagnosticEvent(kind: "进入地点", detail: "触发活跃围栏：\(rule.name)（\(Int(rule.radius))m）", wake: true)
-        guard !usesContinuousGPS else { return }
         // 若当前 openStay 已属于该规则则无需重复复核；若是不同地点（例如近距离两地先触发进入新围栏、后触发离开旧围栏），必须照常拉取单次定位复核并切换
         if let stay = openStay {
             let distToRule = rule.location.distance(from: stay.location)
             let nameMatches = (stay.customName == rule.name || stay.placeName == rule.name)
             if distToRule <= rule.radius + 15 || (nameMatches && distToRule <= max(rule.radius * 2, 120)) {
+                recordDiagnosticEvent(kind: "围栏已属当前停留", detail: "「\(rule.name)」就是当前停留，无需复核")
                 return
             }
         }
-        // 省电模式下用百米级低功耗单次复核（带 60 秒冷却），确认确实进入活跃地点围栏且不额外烧 GPS 电量
+        // ⚠️ 旧实现在这里 `guard !usesContinuousGPS else { return }`，
+        // 于是省电/均衡/精细等所有连续 GPS 模式下「进入活跃围栏」只打一条日志就返回：
+        // 不设 pendingRuleEntry、不拉定位、不碰 openStay。用户看到的现象就是
+        // 「日志说进入围栏了，实际停留没变，要手动打开 App 才变」。
+        guard !usesContinuousGPS || isSettled else {
+            // 连续 GPS 正在跑：定位本就会持续回来，由常规的 detectStay / 离开围栏判定处理，
+            // 这里既不需要额外拉一次定位，`pendingRuleEntry` 在那条路径上也没有消费者。
+            return
+        }
+        // 只有「仅停留模式」与「围栏休眠态」需要这次低功耗复核（带 60 秒冷却），由实测定位裁决是否切换停留。
         pendingRuleEntry = (rule.id, Date())
-        requestSingleLocation(accuracy: kCLLocationAccuracyHundredMeters, isManual: false)
+        // 切换停留等价于「离开当前停留」，所以直接复用离开事件的防漂移门禁：
+        // 位置锁定 / 充电锁定 / 夜间静默 / 传感器步数校验全部照常生效，
+        // 绝不会因为围栏抖动在夜里或充电时静默改写停留。
+        runWithBackgroundTask(named: "waytrace16.antidrift.placefence.entry") { [weak self] in
+            guard let self else { return }
+            let decision = await self.driftGuard.evaluateDepartureEvent(
+                config: self.effectiveAntiDriftConfig,
+                isLockedByShortcut: self.isLocationLocked,
+                hasOpenStay: self.openStay != nil,
+                classifier: self.classifier,
+                eventLabel: "进入「\(rule.name)」围栏"
+            )
+            if case .block(let kind, let reason) = decision {
+                self.pendingRuleEntry = nil
+                self.recordDiagnosticEvent(kind: kind, detail: reason)
+                return
+            }
+            self.requestSingleLocation(accuracy: kCLLocationAccuracyHundredMeters, isManual: false)
+        }
     }
 
     private func exitedPlaceRuleFence(id: UUID) {
