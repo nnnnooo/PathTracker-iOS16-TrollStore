@@ -6,6 +6,16 @@ import UIKit
 /// 3. DEBUG 模式下提供一键抓取当前所有 `UIWindow` / `presentedViewController` 链 / `transitionCoordinator` / `UITransitionView` / `UIDimmingView` 现场快照。
 @MainActor
 enum PresentationScheduler {
+    /// 单个 VC 自身是否正在转场（弹出 / 退场 / push / pop）。
+    private static func isTransitioning(_ vc: UIViewController) -> Bool {
+        if vc.isBeingDismissed || vc.isBeingPresented { return true }
+        if vc.transitionCoordinator != nil { return true }
+        // ⚠️ push/pop 的转场挂在 UINavigationController 上，子 VC 的 transitionCoordinator
+        // 可能已为 nil。只查模态链会漏掉「日历点某天 → push 详情」这类导航转场。
+        if let nav = vc as? UINavigationController, nav.transitionCoordinator != nil { return true }
+        return false
+    }
+
     /// 检查前台活跃场景中所有窗口的呈现链是否均已处于静止态（无正在弹出/退场/转场中的 VC）
     static func isPresentationStackIdle() -> Bool {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
@@ -13,13 +23,23 @@ enum PresentationScheduler {
         guard let windows = activeScene?.windows, !windows.isEmpty else { return true }
 
         for window in windows where !window.isHidden {
+            var stack: [UIViewController] = []
             var current: UIViewController? = window.rootViewController
             while let vc = current {
-                if vc is UIDocumentPickerViewController { return false }
-                if vc.isBeingDismissed || vc.isBeingPresented || vc.transitionCoordinator != nil {
-                    return false
-                }
+                stack.append(vc)
                 current = vc.presentedViewController
+            }
+            // ⚠️ 必须递归进 children：SwiftUI 的 NavigationStack / TabView 宿主都在 children 里，
+            // 只沿 presentedViewController 走会完全看不到 push/pop 转场，
+            // 于是「sheet 刚退场 + 导航 push 动画进行中」会被误判为空闲，
+            // 紧接着再 present 带 `.presentationDetents` 的 sheet 就会从上方掉落。
+            while let vc = stack.popLast() {
+                if vc is UIDocumentPickerViewController { return false }
+                if isTransitioning(vc) { return false }
+                stack.append(contentsOf: vc.children)
+                if let nav = vc as? UINavigationController {
+                    stack.append(contentsOf: nav.viewControllers)
+                }
             }
         }
         return true

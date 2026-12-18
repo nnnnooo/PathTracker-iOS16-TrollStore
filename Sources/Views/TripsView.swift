@@ -74,6 +74,10 @@ struct TripsView: View {
     @State private var tab = 0 // 0 = 旅程, 1 = 记录
     @State private var selectedYear: Int = 0 // 0 = 全部
     @State private var activeSheet: ActiveSheet?
+    /// 加号下拉菜单是否展开。必须走全局 router：菜单展开时要吞掉下层一切手势
+    /// （旅程卡片 / 滚动 / 底部标签栏），否则点旅程卡片会「既关菜单又进详情页」。
+    /// 标签栏那一层的遮罩挂在 RootTabView，见 `TripsPlusMenuRouter`。
+    @ObservedObject private var plusMenu = TripsPlusMenuRouter.shared
     private enum CalendarNavTarget: Hashable {
         case trip(Trip)
         case day(Date)
@@ -118,6 +122,7 @@ struct TripsView: View {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     AppStoreHeaderBar(title: "旅程") {
                         TripsPlusMenuButton(
+                            isMenuOpen: $plusMenu.isOpen,
                             discoveredCount: discovered.count,
                             canMergeTrips: savedTripsCount >= 2,
                             onNewTrip: { activeSheet = .newTrip },
@@ -128,7 +133,13 @@ struct TripsView: View {
 
                         Button {
                             Haptics.selection()
-                            activeSheet = .tripsCalendar
+                            // ⚠️ 必须等 UIKit 呈现栈空闲再弹：`.presentationDetents` 在 iOS 16 上
+                            // 遇到上一个转场还没彻底结束时，detent 的起始位置会算错，
+                            // 表现为日历弹窗「从上面往下掉」而不是从底部滑入。
+                            // 快速连点、或刚关掉上一个 sheet 立刻再点时最容易命中。
+                            PresentationScheduler.whenReady {
+                                activeSheet = .tripsCalendar
+                            }
                         } label: {
                             Image(systemName: "calendar")
                                 .font(.system(size: 22, weight: .semibold))
@@ -393,6 +404,36 @@ struct TripsView: View {
                 for card in all.prefix(6) {
                     if Task.isCancelled { return }
                     await OriginalTripCardView.prewarmMap(for: card, isDark: isDark)
+                }
+            }
+            // 加号菜单展开时的全屏遮罩：吞掉下层一切手势（卡片 / 滚动 / 顶栏其它按钮），
+            // 点击遮罩只关闭菜单。面板叠在遮罩之上，所以菜单本身仍可点。
+            // ⚠️ 遮罩必须挂在 NavigationStack 内、ScrollView 外：挂在 ScrollView 内会跟着滚动，
+            // 挂在 NavigationStack 外则盖不住 push 出来的详情页。
+            .overlay {
+                if plusMenu.isOpen {
+                    ZStack(alignment: .topTrailing) {
+                        Color.black.opacity(0.001)
+                            .ignoresSafeArea()
+                            .onTapGesture {
+                                Haptics.selection()
+                                plusMenu.close()
+                            }
+                        TripsPlusMenuPanel(
+                            discoveredCount: discovered.count,
+                            canMergeTrips: savedTripsCount >= 2,
+                            onNewTrip: { activeSheet = .newTrip },
+                            onOpenDiscovered: { activeSheet = .allDiscovered },
+                            onMergeTrips: { activeSheet = .mergeTrips },
+                            onNewRecording: { activeSheet = .newRecording },
+                            onClose: {
+                                plusMenu.close()
+                            }
+                        )
+                        .padding(.top, 58)
+                        .padding(.trailing, 16)
+                        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .topTrailing)))
+                    }
                 }
             }
         }
@@ -4643,6 +4684,7 @@ private struct TripsCalendarSheet: View {
 
 private struct TripsPlusMenuButton: View {
     @EnvironmentObject private var engine: LocationEngine
+    @Binding var isMenuOpen: Bool
     let discoveredCount: Int
     let canMergeTrips: Bool
     let onNewTrip: () -> Void
@@ -4651,30 +4693,80 @@ private struct TripsPlusMenuButton: View {
     let onNewRecording: () -> Void
 
     var body: some View {
-        Menu {
-            Button(action: onNewTrip) {
-                Label("新旅程", systemImage: "suitcase")
+        // ⚠️ 旧实现是系统 `Menu`：它打开时点到旅程卡片会**同时**响应卡片的 NavigationLink，
+        // 用户想「点别处关闭菜单」结果直接进了详情页。系统 Menu 的遮罩无法吞掉下层手势，
+        // 要满足「点卡片外都只关闭菜单」，只能换成自定义下拉 + 全屏遮罩（见 TripsView 的 scrim）。
+        // 菜单面板本身不放在这里：它必须渲染在全屏遮罩**之上**，否则会被遮罩盖住。
+        Button {
+            Haptics.selection()
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                isMenuOpen.toggle()
             }
-            Button(action: onOpenDiscovered) {
-                Label(
-                    discoveredCount > 0 ? "系统发现的旅程（\(discoveredCount)）" : "系统发现的旅程",
-                    systemImage: "sparkles"
-                )
-            }
-            if canMergeTrips {
-                Button(action: onMergeTrips) {
-                    Label("合并旅程", systemImage: "arrow.triangle.merge")
-                }
-            }
-            Divider()
-            Button(action: onNewRecording) {
-                Label("开始记录", systemImage: "record.circle")
-            }
-            .disabled(engine.activeTripID != nil)
         } label: {
             WayToolbarPlusLabel()
         }
         .accessibilityLabel("新建、发现或合并旅程")
+    }
+}
+
+/// 加号下拉菜单面板。必须叠在全屏遮罩之上渲染（遮罩负责吞掉下层手势）。
+private struct TripsPlusMenuPanel: View {
+    @EnvironmentObject private var engine: LocationEngine
+    let discoveredCount: Int
+    let canMergeTrips: Bool
+    let onNewTrip: () -> Void
+    let onOpenDiscovered: () -> Void
+    let onMergeTrips: () -> Void
+    let onNewRecording: () -> Void
+    let onClose: () -> Void
+
+    private var menuItems: [(title: String, symbol: String, enabled: Bool, action: () -> Void)] {
+        var items: [(String, String, Bool, () -> Void)] = [
+            ("新旅程", "suitcase", true, onNewTrip),
+            (discoveredCount > 0 ? "系统发现的旅程（\(discoveredCount)）" : "系统发现的旅程", "sparkles", true, onOpenDiscovered)
+        ]
+        if canMergeTrips {
+            items.append(("合并旅程", "arrow.triangle.merge", true, onMergeTrips))
+        }
+        items.append(("开始记录", "record.circle", engine.activeTripID == nil, onNewRecording))
+        return items
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(menuItems.enumerated()), id: \.offset) { index, item in
+                if index == menuItems.count - 1 && menuItems.count > 2 {
+                    Divider().padding(.vertical, 4)
+                }
+                Button {
+                    Haptics.selection()
+                    onClose()
+                    item.action()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: item.symbol)
+                            .font(.system(size: 16, weight: .medium))
+                            .frame(width: 22)
+                        Text(item.title)
+                            .font(.body)
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundColor(item.enabled ? .primary : .secondary)
+                    .padding(.horizontal, 14)
+                    .frame(height: 44)
+                    .contentShape(Rectangle())
+                }
+                .disabled(!item.enabled)
+            }
+        }
+        .frame(minWidth: 232)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(.regularMaterial)
+                .shadow(color: .black.opacity(0.18), radius: 16, x: 0, y: 8)
+        )
+        .fixedSize(horizontal: true, vertical: true)
     }
 }
 

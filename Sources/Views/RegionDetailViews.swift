@@ -3246,4 +3246,245 @@ actor StintPhotoFetcher {
             }
         }
     }
+
+    #if DEBUG
+    // MARK: - 停留点照片诊断探针（仅 DEBUG）
+    //
+    // 用来定位「卡片上有照片徽章、下面却没有缩略图」。
+    // 徽章读的是持久化的 `stay.isFromPhotos`（永远为真），缩略图读的是每次重算的 `stayPhotoItems`，
+    // 两者不同源 —— 中间任何一步把候选清空，UI 上就是「有标记没照片」。
+    // 这里把每一步的张数与判定理由都打出来，并且**完全绕过 stayCache**，
+    // 否则排查到的是上一轮缓存下来的旧结果。
+
+    /// 单个停留的诊断结果。纯值类型，方便在 actor 外拼装报告。
+    struct StayPhotoProbe: Sendable {
+        struct AssetProbe: Sendable {
+            /// 相册本地标识符的后 8 位（完整标识符含设备信息，只留尾部足以对上号）。
+            let assetTail: String
+            /// 候选时间（有效时间优先，其次相册创建时间），已格式化为 HH:mm:ss。
+            let candidateTimes: [String]
+            /// 照片到该停留的距离（米）；照片没有定位时为 nil。
+            let distanceToStay: Double?
+            /// 照片到当天最近一段交通轨迹的距离（米）；无法判断时为 nil。
+            let distanceToTrack: Double?
+            /// `owner()` 的判定结果：停留 / 交通 / 无主。
+            let owner: String
+            /// 被 `stayPhotoItems` 采纳为候选（true）还是被某条 guard 拦掉（false）。
+            let accepted: Bool
+            /// 被拦掉的原因；被采纳时为 nil。
+            let rejectReason: String?
+            /// 是否截图（截图一律不进时间线）。
+            let isScreenshot: Bool
+        }
+
+        let stayID: UUID
+        let displayName: String
+        let arrival: Date
+        let departure: Date?
+        let effectiveEnd: Date
+        /// `stay.duration`（未离开的停留按「到现在」算）。
+        let duration: TimeInterval
+        /// `effectiveEnd` − `arrival`：这才是 `owner()` 真正使用的窗口长度。
+        let effectiveWindow: TimeInterval
+        let isFromPhotos: Bool
+        let latitude: Double
+        let longitude: Double
+        /// 参与归属判定的当天停留（含自己）。
+        let peerStayCount: Int
+        /// 参与归属判定的当天交通段。
+        let moveSpanCount: Int
+        /// 时间窗口内 `assets()` 返回的原始张数（未过 owner / 截图过滤）。
+        let rawAssetCount: Int
+        /// 被截图过滤拦掉的张数。
+        let screenshotCount: Int
+        /// `owner() == .stay(自己)` 的张数。
+        let ownedByThisStay: Int
+        /// 实际进入 `loadThumbItems` 的候选数（上限 36）。
+        let candidateCount: Int
+        /// `loadThumbItems` 最终产出的条目数（取图失败的会被丢掉）。
+        let itemCount: Int
+        let assets: [AssetProbe]
+        /// 正式路径 `stayPhotoItems` 当前是否已为该停留缓存了结果，以及缓存里有几条。
+        /// 本探针**不读**这个缓存（全部重算），这里只是把「线上正在显示什么」如实记下来，
+        /// 用来区分「缓存里是旧的空结果」与「重算也确实没有照片」。
+        let cachedItemCount: Int?
+        /// 正式路径的缓存键（截断后仅供对照）。
+        let cacheKeyPrefix: String
+        /// `assets()` 期间任务是否被取消（被取消时 `assets()` 会返回空数组，
+        /// 这时「窗口内 0 张」是取消造成的，不能当成归属问题）。
+        let fetchWasCancelled: Bool
+    }
+
+    /// 授权状态与开关等全局前提。
+    struct PhotoProbeEnvironment: Sendable {
+        let authorizationStatus: String
+        let isAuthorized: Bool
+        let locatedOnly: Bool
+        let placeRadius: CLLocationDistance
+        let trackRadius: CLLocationDistance
+        let cachedStayKeys: Int
+    }
+
+    static func probeEnvironment() -> PhotoProbeEnvironment {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        return PhotoProbeEnvironment(
+            authorizationStatus: authorizationLabel(status),
+            isAuthorized: status == .authorized || status == .limited,
+            locatedOnly: locatedOnly,
+            placeRadius: placeRadius,
+            trackRadius: trackRadius,
+            cachedStayKeys: 0
+        )
+    }
+
+    private static func authorizationLabel(_ status: PHAuthorizationStatus) -> String {
+        switch status {
+        case .notDetermined: return "notDetermined（未询问）"
+        case .restricted: return "restricted（受限）"
+        case .denied: return "denied（已拒绝）"
+        case .authorized: return "authorized（完全授权）"
+        case .limited: return "limited（有限授权）"
+        @unknown default: return "unknown(\(status.rawValue))"
+        }
+    }
+
+    func probeEnvironmentWithCacheCount() -> PhotoProbeEnvironment {
+        let base = Self.probeEnvironment()
+        return PhotoProbeEnvironment(
+            authorizationStatus: base.authorizationStatus,
+            isAuthorized: base.isAuthorized,
+            locatedOnly: base.locatedOnly,
+            placeRadius: base.placeRadius,
+            trackRadius: base.trackRadius,
+            cachedStayKeys: stayCache.count
+        )
+    }
+
+    /// 诊断用：清空「按天相册索引」缓存，强制重新向 PhotoKit 查询。
+    /// 只清按天索引，不动 stayCache / moveCache 等正式路径的归属缓存，避免干扰正在显示的界面。
+    func probeResetDayAssetCache() {
+        dayAssetCache.removeAll()
+        dayAssetOrder.removeAll()
+    }
+
+    /// 诊断单个停留。**不走 stayCache**，与 `stayPhotoItems` 的过滤口径逐行一致，
+    /// 区别只在把每一步的中间结果留下来。
+    func probeStayPhotos(
+        for stay: Stay,
+        among dayStays: [Stay] = [],
+        moves: [MoveSpan] = []
+    ) async -> StayPhotoProbe {
+        let peers = Self.peerStays(of: stay, among: dayStays)
+        let cacheKey = "\(stay.id.uuidString)|\(Self.staysKey(peers))|\(Self.movesKey(moves))"
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        let rawEnd = Self.effectiveEnd(of: stay)
+
+        let pad: TimeInterval = 120
+        let start = stay.arrival.addingTimeInterval(-pad)
+        let end = rawEnd.addingTimeInterval(pad)
+        // 授权被拒时 assets() 会直接返回空数组：这时「窗口内 0 张」是权限问题，不是归属问题，
+        // 报告里必须能一眼区分，所以这里照常调用并把张数记为 0。
+        let assets = await self.assets(from: start, to: end, limit: 80)
+        let fetchWasCancelled = Task.isCancelled
+        // 只读 peek：正式路径此刻会直接返回这个缓存里的结果。
+        let cachedItemCount = stayCache[cacheKey]?.count
+        let requireLocation = Self.locatedOnly
+        let cap = "\(stay.displayName) · \(Formatters.dayTitle(stay.arrival))"
+
+        var assetProbes: [StayPhotoProbe.AssetProbe] = []
+        var screenshotCount = 0
+        var ownedCount = 0
+        var candidates: [PHAsset] = []
+
+        for asset in assets {
+            let isShot = asset.mediaSubtypes.contains(.photoScreenshot)
+            let owner = Self.owner(of: asset, stays: peers, moves: moves, locatedOnly: requireLocation)
+            let ownerLabel = Self.ownerLabel(owner, stayID: stay.id)
+            let distToStay = asset.location.map { $0.distance(from: stay.location) }
+            let distToTrack = Self.minDistanceToTracks(asset.location, moves: moves)
+            let times = Self.candidateDates(of: asset).map { Formatters.string($0, format: "HH:mm:ss", localeID: "en_US_POSIX") }
+
+            var rejectReason: String?
+            var accepted = false
+            if isShot {
+                screenshotCount += 1
+                rejectReason = "截图（mediaSubtypes 含 photoScreenshot）"
+            } else if owner != .stay(stay.id) {
+                rejectReason = "owner() 判给了 \(ownerLabel)"
+            } else if candidates.count >= 36 {
+                // 与 stayPhotoItems 一致：候选到 36 张就不再取图。
+                // 这里不 break —— 窗口里剩下的照片照样逐张记录，方便看清「到底有多少张本该属于这个停留」。
+                ownedCount += 1
+                rejectReason = "归属正确，但候选已满 36 张上限（不再取图）"
+            } else {
+                accepted = true
+                ownedCount += 1
+                candidates.append(asset)
+            }
+
+            assetProbes.append(
+                StayPhotoProbe.AssetProbe(
+                    assetTail: String(asset.localIdentifier.suffix(8)),
+                    candidateTimes: times,
+                    distanceToStay: distToStay,
+                    distanceToTrack: distToTrack,
+                    owner: ownerLabel,
+                    accepted: accepted,
+                    rejectReason: rejectReason,
+                    isScreenshot: isShot
+                )
+            )
+        }
+
+        let items = await loadThumbItems(candidates, size: CGSize(width: 200, height: 200), caption: cap)
+
+        return StayPhotoProbe(
+            stayID: stay.id,
+            displayName: stay.displayName,
+            arrival: stay.arrival,
+            departure: stay.departure,
+            effectiveEnd: rawEnd,
+            duration: stay.duration,
+            effectiveWindow: rawEnd.timeIntervalSince(stay.arrival),
+            isFromPhotos: stay.isFromPhotos,
+            latitude: stay.latitude,
+            longitude: stay.longitude,
+            peerStayCount: peers.count,
+            moveSpanCount: moves.count,
+            rawAssetCount: assets.count,
+            screenshotCount: screenshotCount,
+            ownedByThisStay: ownedCount,
+            candidateCount: candidates.count,
+            itemCount: items.count,
+            assets: assetProbes,
+            cachedItemCount: cachedItemCount,
+            cacheKeyPrefix: String(cacheKey.prefix(48)),
+            fetchWasCancelled: fetchWasCancelled
+        )
+    }
+
+    private static func ownerLabel(_ owner: PhotoOwner, stayID: UUID) -> String {
+        switch owner {
+        case .stay(let id):
+            return id == stayID ? "本停留" : "其它停留(\(id.uuidString.prefix(8)))"
+        case .move(let id):
+            return "交通段(\(id.prefix(12)))"
+        case .none:
+            return "无主（被丢弃）"
+        }
+    }
+
+    /// 照片到当天所有交通段轨迹的最近距离（只用于报告，不参与归属判定）。
+    private static func minDistanceToTracks(_ location: CLLocation?, moves: [MoveSpan]) -> Double? {
+        guard let location, hasValidLocation(location) else { return nil }
+        var best = Double.greatestFiniteMagnitude
+        for move in moves where !move.points.isEmpty {
+            for point in move.points {
+                let d = location.distance(from: point.location)
+                if d < best { best = d }
+            }
+        }
+        return best == Double.greatestFiniteMagnitude ? nil : best
+    }
+    #endif
 }

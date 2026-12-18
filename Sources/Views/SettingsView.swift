@@ -3703,6 +3703,12 @@ struct LocationDiagnosticsView: View {
 
     private var debugSimulatorSection: some View {
         Section {
+            NavigationLink {
+                StayPhotoProbeView()
+            } label: {
+                Label("停留点照片诊断（查「有徽章没照片」）", systemImage: "photo.badge.exclamationmark")
+            }
+
             Toggle(isOn: $debugPerfHUDEnabled) {
                 Label("性能监控悬浮窗（FPS / CPU / 内存 / 卡顿日志）", systemImage: "gauge.with.dots.needle.67percent")
             }
@@ -5738,3 +5744,228 @@ private struct AmapPOISettingsView: View {
         }
     }
 }
+
+#if DEBUG
+// MARK: - 停留点照片诊断探针（仅 DEBUG，正式包整段不编译）
+//
+// 排查「停留卡片有照片徽章、下面却没有缩略图」。
+// 徽章读持久化的 `stay.isFromPhotos`（永远为真），缩略图读每次重算的 `stayPhotoItems`，
+// 两者不同源 —— 中间任何一步把候选清空，UI 上就是「有标记没照片」。
+// 这个页面把每一步的张数与判定理由都打出来，并且**绕过 stayCache 直接重算**。
+//
+// 隐私口径：报告只保留诊断必需的经纬度，以及相册本地标识符的**后 8 位**
+// （完整 localIdentifier 含设备/相册信息）。不输出设备型号、系统版本、电量等任何设备信息。
+
+private struct StayPhotoProbeView: View {
+    @EnvironmentObject private var store: DataStore
+    @State private var selectedDay: Date = Calendar.current.startOfDay(for: Date())
+    @State private var isRunning = false
+    @State private var report: String = ""
+    @State private var copied = false
+    @State private var exportURL: URL?
+    @State private var showShare = false
+    @State private var errorText: String?
+
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    private static let stampFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    private var dayStays: [Stay] { store.stays(on: selectedDay) }
+    private var dayChunks: [TrackChunk] {
+        store.chunks(on: selectedDay).filter { $0.endDate >= $0.startDate }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                DatePicker(
+                    "诊断日期",
+                    selection: $selectedDay,
+                    displayedComponents: .date
+                )
+                LabeledContent("当天停留", value: "\(dayStays.count) 个")
+                LabeledContent("当天轨迹段", value: "\(dayChunks.count) 段")
+            } header: {
+                Text("范围")
+            } footer: {
+                Text("选择出现「有照片徽章但没有缩略图」的那一天。探针会绕过 stayCache 逐个停留重算照片归属。")
+            }
+
+            Section {
+                Button {
+                    Task { await runProbe() }
+                } label: {
+                    HStack {
+                        Label(isRunning ? "正在重算…" : "开始诊断", systemImage: isRunning ? "hourglass" : "stethoscope")
+                        Spacer()
+                        if isRunning { ProgressView() }
+                    }
+                }
+                .disabled(isRunning || dayStays.isEmpty)
+
+                if let errorText {
+                    Text(errorText)
+                        .font(.caption)
+                        .foregroundColor(.red)
+                }
+
+                if !report.isEmpty {
+                    Button {
+                        UIPasteboard.general.string = report
+                        Haptics.success()
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { copied = false }
+                    } label: {
+                        Label(copied ? "已复制到剪贴板" : "复制报告", systemImage: copied ? "checkmark.circle.fill" : "doc.on.doc")
+                    }
+
+                    Button {
+                        if let url = writeReportToFile(report) {
+                            exportURL = url
+                            showShare = true
+                        } else {
+                            errorText = "写文件失败，无法导出。"
+                        }
+                    } label: {
+                        Label("导出为文件", systemImage: "square.and.arrow.up")
+                    }
+                }
+            } header: {
+                Text("操作")
+            } footer: {
+                Text("报告含停留经纬度与相册标识符后 8 位，属诊断必需；不含设备信息。复制或导出后请自行保管。")
+            }
+
+            if !report.isEmpty {
+                Section("报告预览") {
+                    ScrollView(.horizontal) {
+                        Text(report)
+                            .font(.system(size: 10, design: .monospaced))
+                            .textSelection(.enabled)
+                            .padding(.vertical, 4)
+                    }
+                }
+            }
+        }
+        .navigationTitle("停留点照片诊断")
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showShare) {
+            if let exportURL {
+                SystemShareSheet(items: [exportURL])
+            }
+        }
+    }
+
+    // MARK: - 报告生成
+
+    @MainActor
+    private func runProbe() async {
+        isRunning = true
+        errorText = nil
+        defer { isRunning = false }
+
+        let stays = dayStays
+        guard !stays.isEmpty else {
+            errorText = "当天没有停留点，换一天再试。"
+            return
+        }
+        let moves = TimelineBuilder.moveSpans(chunks: dayChunks, stays: stays)
+        let fetcher = StintPhotoFetcher.shared
+        // 按天相册索引也要清掉：否则 assets() 拿到的仍是上一轮缓存的按天结果，
+        // 「窗口内原始张数」就不是此刻相册的真实状态。
+        await fetcher.probeResetDayAssetCache()
+        let env = await fetcher.probeEnvironmentWithCacheCount()
+
+        var probes: [StintPhotoFetcher.StayPhotoProbe] = []
+        for stay in stays {
+            if Task.isCancelled { break }
+            let probe = await fetcher.probeStayPhotos(for: stay, among: stays, moves: moves)
+            probes.append(probe)
+        }
+        report = Self.makeReport(day: selectedDay, env: env, probes: probes)
+    }
+
+    private static func makeReport(
+        day: Date,
+        env: StintPhotoFetcher.PhotoProbeEnvironment,
+        probes: [StintPhotoFetcher.StayPhotoProbe]
+    ) -> String {
+        var lines: [String] = []
+        lines.append("=== 漫迹 停留点照片诊断报告 ===")
+        lines.append("生成时间: \(stampFormatter.string(from: Date()))")
+        lines.append("诊断日期: \(dayFormatter.string(from: day))")
+        lines.append("")
+        lines.append("--- 全局前提 ---")
+        lines.append("相册授权: \(env.authorizationStatus)\(env.isAuthorized ? "" : "  ⚠️ 授权不足时 assets() 直接返回空数组")")
+        lines.append("locatedOnly（仅带定位的照片）: \(env.locatedOnly ? "开" : "关")")
+        lines.append("停留认领半径: \(Int(env.placeRadius))m · 交通认领半径: \(Int(env.trackRadius))m")
+        lines.append("正式路径当前已缓存的停留键数: \(env.cachedStayKeys)")
+        lines.append("")
+        lines.append("--- 逐停留明细（\(probes.count) 个） ---")
+
+        for (index, probe) in probes.enumerated() {
+            lines.append("")
+            lines.append("[\(index + 1)] \(probe.displayName)  id=\(probe.stayID.uuidString.prefix(8))")
+            lines.append("  坐标: \(String(format: "%.5f", probe.latitude)), \(String(format: "%.5f", probe.longitude))")
+            lines.append("  arrival: \(stampFormatter.string(from: probe.arrival))")
+            lines.append("  departure: \(probe.departure.map { stampFormatter.string(from: $0) } ?? "nil（未离开）")")
+            lines.append("  effectiveEnd: \(stampFormatter.string(from: probe.effectiveEnd))  ← owner() 实际用的窗口右端")
+            lines.append("  duration: \(Int(probe.duration))s · 归属窗口长度: \(Int(probe.effectiveWindow))s")
+            if probe.effectiveWindow <= 0 {
+                lines.append("  ⚠️ 归属窗口长度为 0：严格内含判定（insideOnly）会退化成时间点，窗口内照片一律不算本停留")
+            }
+            lines.append("  isFromPhotos（徽章依据）: \(probe.isFromPhotos ? "是" : "否")")
+            lines.append("  参与归属: 同日停留 \(probe.peerStayCount) 个 · 交通段 \(probe.moveSpanCount) 段")
+            lines.append("  窗口内 assets() 原始张数: \(probe.rawAssetCount)\(probe.fetchWasCancelled ? "  ⚠️ 查询被取消，返回值可能不完整" : "")")
+            lines.append("  截图被拦: \(probe.screenshotCount) 张")
+            lines.append("  owner() 判给本停留: \(probe.ownedByThisStay) 张")
+            lines.append("  候选 candidates: \(probe.candidateCount) 张（上限 36）")
+            lines.append("  最终 items: \(probe.itemCount) 条")
+            lines.append("  正式路径缓存: \(probe.cachedItemCount.map { "已缓存 \($0) 条" } ?? "未缓存")")
+            if probe.isFromPhotos && probe.itemCount == 0 {
+                lines.append("  ❗ 徽章为真但最终 0 张 —— 这就是「有标记没照片」")
+            }
+            if !probe.assets.isEmpty {
+                lines.append("  窗口内候选照片明细（assets() 返回的每一张）:")
+                for asset in probe.assets {
+                    let times = asset.candidateTimes.joined(separator: " / ")
+                    let dist = asset.distanceToStay.map { "\(Int($0.rounded()))m" } ?? "无定位"
+                    let track = asset.distanceToTrack.map { "\(Int($0.rounded()))m" } ?? "—"
+                    let verdict = asset.accepted ? "✔ 入选候选" : "✘ \(asset.rejectReason ?? "未入选")"
+                    lines.append("    #\(asset.assetTail) 时间[\(times)] 距停留\(dist) 距轨迹\(track) owner=\(asset.owner) → \(verdict)")
+                }
+            }
+            lines.append("  缓存键前缀: \(probe.cacheKeyPrefix)…")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func writeReportToFile(_ text: String) -> URL? {
+        let name = "Waytrace-StayPhotoProbe-\(Self.dayFormatter.string(from: selectedDay)).txt"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            return nil
+        }
+    }
+}
+#endif

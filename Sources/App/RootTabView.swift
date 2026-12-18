@@ -53,9 +53,28 @@ final class RootModalRouter: ObservableObject {
     }
 }
 
+/// 旅程页「加号」下拉菜单的全局开关。
+/// ⚠️ 必须放在根层级而不是 TripsView 内部：菜单展开时不仅要吞掉旅程页内部的手势
+/// （旅程卡片 / 滚动），还要吞掉**底部标签栏**的点击。TripsView 自己的遮罩在标签栏之下，
+/// 盖不住 UITabBar，用户「点别处关闭菜单」会直接把页面切走。
+@MainActor
+final class TripsPlusMenuRouter: ObservableObject {
+    static let shared = TripsPlusMenuRouter()
+
+    @Published var isOpen = false
+
+    func close() {
+        guard isOpen else { return }
+        withAnimation(.spring(response: 0.2, dampingFraction: 0.9)) {
+            isOpen = false
+        }
+    }
+}
+
 struct RootTabView: View {
     @EnvironmentObject private var store: DataStore
     @ObservedObject private var modalRouter = RootModalRouter.shared
+    @ObservedObject private var plusMenu = TripsPlusMenuRouter.shared
     @State private var selectedTab: RootTab = .today
     @State private var tripsReplayToken = 0
 
@@ -135,6 +154,8 @@ struct RootTabView: View {
         }
         .onChange(of: selectedTab) { newTab in
             Haptics.selection()
+            // 切页必须兜底收起加号菜单，避免遮罩残留在别的 tab 上。
+            plusMenu.close()
             let name = tabDisplayName(newTab)
             CrashBlackbox.shared.setCurrentPage(name)
             #if DEBUG
@@ -146,6 +167,20 @@ struct RootTabView: View {
         }
         .onOpenURL { url in
             handleDeepLink(url)
+        }
+        // 加号菜单展开时盖住底部标签栏：点标签栏只关闭菜单，不能切页。
+        // 只覆盖底部一条（标签栏 + Home 指示条），上方区域交给 TripsView 自己的遮罩，
+        // 否则会把下拉面板一起盖住。
+        .overlay(alignment: .bottom) {
+            if plusMenu.isOpen {
+                Color.black.opacity(0.001)
+                    .frame(height: 120)
+                    .ignoresSafeArea(edges: .bottom)
+                    .onTapGesture {
+                        Haptics.selection()
+                        plusMenu.close()
+                    }
+            }
         }
         .sheet(item: $modalRouter.presented, onDismiss: {
             modalRouter.presented = nil
