@@ -358,6 +358,9 @@ private enum PlacesEntityCache {
 private let placesToolbarButtonSize: CGFloat = 30
 private let placesToolbarSpacing: CGFloat = 5
 private let placesToolbarButtonCount = 7
+/// 竖屏右侧浮动按钮列的避让宽度（按钮 36pt + 右边距 12pt + 余量）。
+/// 取景时右侧边距至少留这么多，否则最右边的图钉会被按钮列压住。
+private let placesToolbarRightClearance: CGFloat = 64
 
 private struct RondPlacesMapContent: View {
     @Binding var sharedRegion: MKCoordinateRegion?
@@ -921,20 +924,36 @@ private protocol DiffablePlaceAnnotation: MKAnnotation {
     var diffKey: String { get }
 }
 
-/// 散开档标题碰撞布局的几何估算常量（pt）。
-/// MKMarkerAnnotationView 的真实尺寸与标题字号无法从外部读取，只能按经验估算；
-/// 真机若仍有轻微压盖，调大 `pinSize` / `titleGap` / `titleHorizontalPadding` 即可。
+/// 散开档标题碰撞布局的几何常量（pt）。
+/// ⚠️ 全部是**模拟器实测值**，不是估算：`MKMarkerAnnotationView` 的标题由 MapKit 自己绘制、
+/// 不在视图层级里（`view.subviews` 只有气球与 glyph），拿不到 label frame，只能实测。
+/// 实测方法：DEBUG 下打印 `view.frame` / `centerOffset` / 子视图 frame，再对截图量标题墨迹。
+/// 改 iOS 版本或换 Marker 样式后必须重新实测 —— 用估算值会让碰撞检测整体错位 20pt+，
+/// 表现为「标题被旁边图钉压住半个字却没被隐藏」。
 private enum PlaceTitleLayout {
-    /// 图钉气球本身的估算尺寸（标题位于图钉正下方）
-    static let pinSize = CGSize(width: 34, height: 44)
-    /// 标题文本估算字号（MKMarkerAnnotationView 标题约 12pt）
-    static let titleFont = UIFont.systemFont(ofSize: 12)
-    /// 标题行高
-    static let titleHeight: CGFloat = 16
-    /// 标题与图钉底部的间距
-    static let titleGap: CGFloat = 2
-    /// 标题左右额外留白，避免相邻标题贴边
-    static let titleHorizontalPadding: CGFloat = 6
+    /// 图钉气球的真实尺寸。实测：视图 bounds 28×28、`centerOffset=(0,-14)`，
+    /// 气球图片子视图 frame=(0,-5,28,33) → **尖端正好落在锚点上，主体在锚点上方 33pt**。
+    static let pinSize = CGSize(width: 28, height: 33)
+    /// 标题字号。实测 7 个汉字墨迹宽 67.7pt（居中于锚点）→ 约 10pt，不是 12pt。
+    static let titleFont = UIFont.systemFont(ofSize: 10)
+    /// 标题墨迹顶端到锚点的距离。实测 +2.1pt（医院）/ +1.9pt（某某路）/ +1.8pt（某某路）。
+    static let titleTopOffset: CGFloat = 1.5
+    /// 标题行高。实测墨迹高 8~8.3pt，加描边留白取 11pt。
+    static let titleHeight: CGFloat = 11
+    /// 标题左右额外留白（MapKit 给标题画了白色描边），避免相邻标题贴边
+    static let titleHorizontalPadding: CGFloat = 4
+    /// 标题与屏幕边缘的最小留白（pt）。标题放不下这条边就整条隐藏，绝不半个字出屏。
+    static let titleEdgeMargin: CGFloat = 6
+    /// 取景时按标题半宽预留的边距上限。超长地名（半宽超过这个值）不靠压缩地图来迁就，
+    /// 交给 `resolveVisibleTitles` 的出屏保护隐藏标题（图钉仍保留可点）。
+    static let framingHalfTitleCap: CGFloat = 56
+    /// 取景边距的下限（pt），地名都很短时也不比原来的 28pt 更紧。
+    static let framingMinSideInset: CGFloat = 28
+
+    /// 标题占位总宽（文本宽 + 左右留白）
+    static func titleWidth(for name: String) -> CGFloat {
+        (name as NSString).size(withAttributes: [.font: titleFont]).width + titleHorizontalPadding * 2
+    }
 }
 
 private final class PlaceEntityAnnotation: NSObject, DiffablePlaceAnnotation {
@@ -1051,9 +1070,36 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         context.coordinator.onRegionChanged = onRegionChanged
         context.coordinator.onSelectEntity = onSelectEntity
 
-        let overviewPadding = isLandscape
-            ? UIEdgeInsets(top: 76, left: 60, bottom: 24, right: 60)
-            : UIEdgeInsets(top: 156, left: 28, bottom: 28, right: 64)
+        // ⚠️ 取景边距必须按「标题半宽」预留，不是按图钉半径；而且要用闭包延迟到 setEntities 之后再取
+        // （最宽地名在 setEntities 里才知道）。
+        // 原先竖屏是 left 28 / right 64：左侧图钉中心离边只有 28pt，而 MapKit 的标题以图钉为中心
+        // 绘制、**不做贴边夹紧** —— 稍长一点的地名（半宽 40pt+）直接被屏幕裁掉半个字，
+        // 这就是「左边标题超出屏幕」；右侧那 64pt 则是给浮动按钮列留的，不是算错。
+        // 现在左侧按包围盒内最宽地名的半宽（封顶 56pt）预留，右侧在标题之外再让开按钮列；
+        // 仍然放不下的超长名字由 `resolveVisibleTitles` 的出屏保护整条隐藏，绝不半个字出屏。
+        let overviewPadding: () -> UIEdgeInsets = {
+            let leftInset = max(
+                PlaceTitleLayout.framingMinSideInset,
+                context.coordinator.framingLeftHalfTitle + PlaceTitleLayout.titleEdgeMargin
+            )
+            let rightInset = max(
+                PlaceTitleLayout.framingMinSideInset,
+                context.coordinator.framingRightHalfTitle + PlaceTitleLayout.titleEdgeMargin
+            )
+            return isLandscape
+                ? UIEdgeInsets(
+                    top: 76,
+                    left: max(60, leftInset),
+                    bottom: 24,
+                    right: max(60, rightInset)
+                )
+                : UIEdgeInsets(
+                    top: 156,
+                    left: leftInset,
+                    bottom: 28,
+                    right: max(placesToolbarRightClearance, rightInset)
+                )
+        }
 
         // 1. Pre-project entities once per data signature and cluster only visible viewport (O(N), zero flicker diff)
         // ⚠️ 签名必须覆盖「名称 / 分类」：只带坐标与 isMarked 时，把地点从一个已标记类型改成另一个
@@ -1079,7 +1125,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 sharedHost.hasFramedInitial = true
                 map.setVisibleMapRect(
                     context.coordinator.allBoundingRect,
-                    edgePadding: overviewPadding,
+                    edgePadding: overviewPadding(),
                     animated: false
                 )
             } else {
@@ -1132,7 +1178,7 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             context.coordinator.pendingAutoFrame = false
             map.setVisibleMapRect(
                 context.coordinator.allBoundingRect,
-                edgePadding: overviewPadding,
+                edgePadding: overviewPadding(),
                 animated: true
             )
         }
@@ -1187,6 +1233,11 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
 
         private(set) var projectedEntities: [ProjectedEntity] = []
         private(set) var allBoundingRect: MKMapRect = .null
+        /// 取景后落在最左 / 最右边缘的那两个地点，其标题半宽（封顶 `PlaceTitleLayout.framingHalfTitleCap`）。
+        /// 取景边距按它预留：标题以图钉为中心绘制、不做贴边夹紧，边距不够就会被屏幕裁掉半个字。
+        /// 只取边缘那两个点的宽度（而不是全局最宽），避免一个不在边缘的长地名白白把地图缩小。
+        private(set) var framingLeftHalfTitle: CGFloat = 0
+        private(set) var framingRightHalfTitle: CGFloat = 0
         private var trackLines: [PlacesTrackLine] = []
         private var lastClusterKey = ""
         private var lastTrackViewKey = ""
@@ -1230,6 +1281,8 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
 
             guard !validForFraming.isEmpty else {
                 allBoundingRect = .null
+                framingLeftHalfTitle = 0
+                framingRightHalfTitle = 0
                 return
             }
 
@@ -1267,6 +1320,19 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 y: minY,
                 width: max(2_000, maxX - minX),
                 height: max(2_000, maxY - minY)
+            )
+
+            // 标题以图钉为中心绘制，取景必须按边缘那两个点的标题半宽留边，
+            // 否则贴边的地名会被屏幕裁掉半个字。左右各自取自己的边缘点，不混用。
+            let leftMost = framingPool.min { $0.mapPoint.x < $1.mapPoint.x }
+            let rightMost = framingPool.max { $0.mapPoint.x < $1.mapPoint.x }
+            framingLeftHalfTitle = min(
+                (leftMost.map { PlaceTitleLayout.titleWidth(for: $0.entity.name) / 2 }) ?? 0,
+                PlaceTitleLayout.framingHalfTitleCap
+            )
+            framingRightHalfTitle = min(
+                (rightMost.map { PlaceTitleLayout.titleWidth(for: $0.entity.name) / 2 }) ?? 0,
+                PlaceTitleLayout.framingHalfTitleCap
             )
         }
 
@@ -1353,7 +1419,8 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
                 let p = mapView.convert(item.coordinate, toPointTo: mapView)
                 let rect = CGRect(
                     x: p.x - pinW / 2 - margin,
-                    y: p.y - pinH / 2 - margin,
+                    // 图钉尖端在锚点上、主体在锚点上方（实测），不是以锚点为中心
+                    y: p.y - pinH - margin,
                     width: pinW + margin * 2,
                     height: pinH + margin * 2
                 )
@@ -1404,7 +1471,6 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
         static func resolveVisibleTitles(on mapView: MKMapView, items: [ProjectedEntity]) -> Set<String> {
             guard !items.isEmpty else { return [] }
             let bounds = mapView.bounds
-            let attrs: [NSAttributedString.Key: Any] = [.font: PlaceTitleLayout.titleFont]
 
             struct Candidate {
                 let id: String
@@ -1420,23 +1486,32 @@ private struct RondPlacesClusterMKMapView: UIViewRepresentable {
             for item in items {
                 let p = mapView.convert(item.coordinate, toPointTo: mapView)
                 guard p.x.isFinite, p.y.isFinite else { continue }
+                // ⚠️ 图钉的**尖端落在锚点上**，主体在锚点上方 —— 不是以锚点为中心。
+                // 实测 centerOffset=(0,-14)、气球 frame=(0,-5,28,33)：
+                // 按「以锚点为中心」算会让矩形整体下移半个图钉高度，碰撞检测全部错位。
                 let pinRect = CGRect(
                     x: p.x - PlaceTitleLayout.pinSize.width / 2,
-                    y: p.y - PlaceTitleLayout.pinSize.height / 2,
+                    y: p.y - PlaceTitleLayout.pinSize.height,
                     width: PlaceTitleLayout.pinSize.width,
                     height: PlaceTitleLayout.pinSize.height
                 )
                 guard pinRect.intersects(bounds) else { continue }
                 pinRects.append(pinRect)
 
-                let textWidth = (item.entity.name as NSString).size(withAttributes: attrs).width
-                let titleWidth = textWidth + PlaceTitleLayout.titleHorizontalPadding * 2
+                let titleWidth = PlaceTitleLayout.titleWidth(for: item.entity.name)
                 let titleRect = CGRect(
                     x: p.x - titleWidth / 2,
-                    y: pinRect.maxY + PlaceTitleLayout.titleGap,
+                    // 标题紧贴锚点（尖端）下方，实测 +1.5~2.1pt
+                    y: p.y + PlaceTitleLayout.titleTopOffset,
                     width: titleWidth,
                     height: PlaceTitleLayout.titleHeight
                 )
+                // ⚠️ 出屏保护：标题以图钉为中心绘制，MapKit 不会把它夹回屏幕内，
+                // 贴边的标题只会被裁掉半个字（这正是「左边标题超出屏幕」的现象）。
+                // 放不下就整条隐藏，图钉仍然保留且可点。
+                guard titleRect.minX >= bounds.minX + PlaceTitleLayout.titleEdgeMargin,
+                      titleRect.maxX <= bounds.maxX - PlaceTitleLayout.titleEdgeMargin,
+                      titleRect.maxY <= bounds.maxY - PlaceTitleLayout.titleEdgeMargin else { continue }
                 candidates.append(
                     Candidate(id: item.entity.id, visitCount: item.entity.visitCount, titleRect: titleRect)
                 )
