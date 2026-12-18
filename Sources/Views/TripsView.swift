@@ -1321,7 +1321,7 @@ private enum TripPhotoFetcher {
                 guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
                 let hasLoc = StintPhotoFetcher.hasValidLocation(asset.location)
                 if requireLocation && !hasLoc { continue }
-                // 若照片带有有效 GPS 坐标且该旅程有地点坐标，则校验距离，防止把异地拍摄的照片（如某某县）误归入杭州旅程
+                // 若照片带有有效 GPS 坐标且该旅程有地点坐标，则校验距离，防止把异地拍摄的照片误归入本旅程
                 if hasLoc, let loc = asset.location, !anchors.isEmpty {
                     let nearTrip = anchors.contains { loc.distance(from: $0) <= maxDistanceMeters }
                     guard nearTrip else { continue }
@@ -4403,7 +4403,7 @@ private struct TripsCalendarSheet: View {
         }
 
         // 非常住地优先：把常住城市挪到列表末尾（标签行只显示第一个城市 + 其余数量），
-        // 这样周末出门没生成旅程的那天显示的是「某某市+1」而不是「某某市+1」
+        // 这样周末出门没生成旅程的那天显示的是「非常住地+1」而不是「常住地+1」
         let home = Self.shortCityName(homeCity)
         if !home.isEmpty {
             for (day, var entry) in map {
