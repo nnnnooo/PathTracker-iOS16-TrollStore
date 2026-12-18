@@ -3521,6 +3521,8 @@ struct LocationDiagnosticsView: View {
     @EnvironmentObject private var tagger: PlaceTagger
     @ObservedObject private var blackbox = CrashBlackbox.shared
     @State private var snapshot: LocationDiagnostics = LocationDiagnostics.empty()
+    /// 跨天保留的完整状态流转流水（最新在前）。今日统计仍按天重置，流水不再每天清空。
+    @State private var history: [LocationDiagnosticEvent] = []
     @State private var showResetConfirm = false
     @State private var copiedLogs = false
     @State private var copiedCrashLog = false
@@ -3530,6 +3532,16 @@ struct LocationDiagnosticsView: View {
         f.dateFormat = "HH:mm:ss"
         return f
     }()
+
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm:ss"
+        return f
+    }()
+
+    /// 列表渲染上限。历史流水最多保留 2000 条，全量塞进 Form 会明显卡顿；
+    /// 「复制诊断日志」仍导出全部流水。
+    private static let historyDisplayLimit = 200
 
     private static let fullDateFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -3580,6 +3592,8 @@ struct LocationDiagnosticsView: View {
                 refresh()
             }
             Button("取消", role: .cancel) {}
+        } message: {
+            Text("只清空今天的耗电统计与今日流水，历史状态流转流水会保留。")
         }
         .onAppear { refresh() }
     }
@@ -3832,16 +3846,16 @@ struct LocationDiagnosticsView: View {
                     Label(copiedLogs ? "已复制诊断日志到剪贴板" : "复制诊断日志（含版本与设备信息）", systemImage: copiedLogs ? "checkmark.circle.fill" : "doc.on.doc")
                         .foregroundColor(copiedLogs ? .green : .accentColor)
                     Spacer()
-                    Text("\(snapshot.recentEvents.count) 条")
+                    Text("\(history.count) 条")
                         .font(.caption.monospacedDigit())
                         .foregroundColor(.secondary)
                 }
             }
-            if snapshot.recentEvents.isEmpty {
-                Text("今日暂无定位状态流转记录")
+            if history.isEmpty {
+                Text("暂无定位状态流转记录")
                     .foregroundColor(.secondary)
             } else {
-                ForEach(snapshot.recentEvents) { event in
+                ForEach(history.prefix(Self.historyDisplayLimit)) { event in
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
                             Text(event.kind)
@@ -3853,7 +3867,7 @@ struct LocationDiagnosticsView: View {
                                     .font(.caption2.monospacedDigit())
                                     .foregroundColor(.secondary)
                             }
-                            Text(Self.timeFormatter.string(from: event.timestamp))
+                            Text(Self.dayFormatter.string(from: event.timestamp))
                                 .font(.caption2.monospacedDigit())
                                 .foregroundColor(.secondary)
                         }
@@ -3865,12 +3879,17 @@ struct LocationDiagnosticsView: View {
                 }
             }
         } header: {
-            Text("最近状态流转（\(snapshot.recentEvents.count)/200 条）")
+            Text(history.count > Self.historyDisplayLimit
+                  ? "最近状态流转（显示最新 \(Self.historyDisplayLimit) / 共 \(history.count) 条，含历史）"
+                  : "最近状态流转（\(history.count) 条，含历史）")
+        } footer: {
+            Text("流水跨天保留，不再每天自动清空；「今日耗电代理指标」仍按天重置。复制诊断日志可导出全部 \(history.count) 条。")
         }
     }
 
     private func refresh() {
         snapshot = engine.diagnosticsSnapshot()
+        history = engine.diagnosticsHistorySnapshot()
     }
 
     private func copyDiagnosticLogs() {
@@ -3914,12 +3933,12 @@ struct LocationDiagnosticsView: View {
         lines.append("围栏配置: \(engine.currentActiveFenceRadiusLabel) | 监听围栏=\(engine.activeFenceCount) | 显著位置=\(engine.isMonitoringSignificant ? "开" : "关") | 到访=\(engine.isMonitoringVisits ? "开" : "关")")
         lines.append("当前停留: \(engine.openStay?.displayName ?? "无")")
         lines.append("今日统计 (\(snapshot.dayKey)): GPS \(formatDuration(snapshot.gpsActiveSeconds)) | 休眠 \(formatDuration(snapshot.settledSeconds)) | 回调 \(snapshot.totalLocationCallbacks) | 存点 \(snapshot.totalSavedPoints) | 暂停 \(snapshot.systemPauseCount) | 出围栏 \(snapshot.fenceExitCount) | 到访 \(snapshot.visitCallbackCount)")
-        lines.append("--- 最近状态流转 (\(snapshot.recentEvents.count) 条，最新在前) ---")
-        if snapshot.recentEvents.isEmpty {
+        lines.append("--- 状态流转流水 (\(history.count) 条，含历史，最新在前) ---")
+        if history.isEmpty {
             lines.append("(无记录)")
         } else {
-            for event in snapshot.recentEvents {
-                let ts = Self.timeFormatter.string(from: event.timestamp)
+            for event in history {
+                let ts = Self.fullDateFormatter.string(from: event.timestamp)
                 let pct = event.batteryPercent.map { "\($0)%" } ?? "--"
                 lines.append("[\(ts)] [\(pct)] [\(event.kind)] \(event.detail)")
             }
