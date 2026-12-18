@@ -110,9 +110,9 @@ struct WorldView: View {
                             activeSheet = .photoImport
                         } label: {
                             Image(systemName: "photo.on.rectangle.angled")
-                                .font(.system(size: 18, weight: .medium))
+                                .font(.system(size: 20, weight: .medium))
                                 .foregroundColor(.accentColor)
-                                .frame(width: 36, height: 36)
+                                .frame(width: 44, height: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)

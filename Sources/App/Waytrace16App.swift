@@ -238,11 +238,18 @@ struct Waytrace16App: App {
             engineRef?.setCarBluetoothConnected(connected)
         }
         CarBluetoothWatcher.shared.start()
+        // Wi-Fi 锁定：连上指定名字的 Wi-Fi 就锁定当前位置（关 GPS，仅留基站级唤醒），断开自动恢复。
+        // 断开检测靠三个时机：NWPathMonitor 路径变化（App 未被挂起时）/ 显著位置变化唤醒 / 回到前台。
+        WiFiLockWatcher.shared.onChange = { [weak engineRef] connected in
+            engineRef?.setWiFiLockConnected(connected)
+        }
+        WiFiLockWatcher.shared.start()
         #if DEBUG
         DebugPerfMonitor.shared.engineStateProvider = { [weak engineRef] in
             guard let engine = engineRef else { return "—" }
             if engine.debugJoystickActive { return "摇杆(\(engine.debugJoystickMoving ? "移动" : "静止"))" }
             if engine.isLockedByShortcut { return "已锁定(0耗电)" }
+            if engine.isLockedByWiFi { return "Wi-Fi锁定" }
             if engine.isPaused { return "已暂停" }
             if !engine.isEnabled && engine.activeTripID == nil { return "未开启" }
             if engine.isShortRangePatrol { return "短距巡检" }

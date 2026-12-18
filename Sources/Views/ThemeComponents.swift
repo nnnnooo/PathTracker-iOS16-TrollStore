@@ -60,6 +60,140 @@ enum Haptics {
     }
 }
 
+// MARK: - iOS 16 Half-Sheet Detent Enforcer (Prevents Occasional Full-Screen Sheet Bug)
+
+/// 真正的毛玻璃背景。iOS 16.0/16.1 没有 `.presentationBackground`，SwiftUI 的 `.thinMaterial`
+/// 在 sheet 里经常被系统实色底盖住看不出来，所以直接塞一个 `UIVisualEffectView`。
+struct WayFrostedSheetBackground: UIViewRepresentable {
+    var style: UIBlurEffect.Style = .systemThinMaterial
+
+    func makeUIView(context: Context) -> UIVisualEffectView {
+        let view = UIVisualEffectView(effect: UIBlurEffect(style: style))
+        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        return view
+    }
+
+    func updateUIView(_ uiView: UIVisualEffectView, context: Context) {
+        if context.coordinator.style != style {
+            context.coordinator.style = style
+            uiView.effect = UIBlurEffect(style: style)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(style: style) }
+
+    final class Coordinator {
+        var style: UIBlurEffect.Style
+        init(style: UIBlurEffect.Style) { self.style = style }
+    }
+}
+
+/// ⚠️ 会把 sheet 的 detents **强制**成 `[.medium()]`。只想清空容器实色底（保留自己的
+/// `.presentationDetents`）时不要用它 —— 例如固定 340pt 高的弹窗一旦挂上它就会变成半屏。
+struct WaySheetMediumEnforcer: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> EnforcerVC {
+        EnforcerVC()
+    }
+
+    func updateUIViewController(_ uiViewController: EnforcerVC, context: Context) {
+        uiViewController.enforceMediumDetent()
+    }
+
+    final class EnforcerVC: UIViewController {
+        private var hasConfiguredSheet = false
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            enforceMediumDetent()
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            enforceMediumDetent()
+        }
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            enforceMediumDetent()
+        }
+
+        func enforceMediumDetent() {
+            var current: UIViewController? = self
+            while let vc = current {
+                // 背景要每次布局都清：sheet 容器在转场和旋转时会重建实色底，
+                // 只在首次清一次的话毛玻璃会时有时无。
+                vc.view.backgroundColor = .clear
+                if let sheet = vc.sheetPresentationController {
+                    if sheet.selectedDetentIdentifier != .medium {
+                        sheet.detents = [.medium()]
+                        sheet.selectedDetentIdentifier = .medium
+                    }
+                    if !hasConfiguredSheet {
+                        hasConfiguredSheet = true
+                        if !sheet.prefersGrabberVisible {
+                            sheet.prefersGrabberVisible = true
+                        }
+                        if sheet.prefersScrollingExpandsWhenScrolledToEdge {
+                            sheet.prefersScrollingExpandsWhenScrolledToEdge = false
+                        }
+                    }
+                    // iOS 16.0/16.1 没有 .presentationBackground，只能手动清空 sheet 容器实色背景，
+                    // 让自己的 UIVisualEffectView 能透出下方页面
+                    sheet.presentedView?.backgroundColor = .clear
+                    sheet.presentedViewController.view.backgroundColor = .clear
+                    break
+                }
+                current = vc.parent
+            }
+        }
+    }
+}
+
+/// 只清空 sheet 容器实色底，**不改** detents。
+/// iOS 16.0/16.1 没有 `.presentationBackground`：系统会给 sheet 容器铺一层实色底，
+/// 不清掉的话自己的 `WayFrostedSheetBackground` 会被盖住，模糊完全看不出来。
+/// 需要保留自定义高度（例如固定 340pt）时用这个，而不是 `WaySheetMediumEnforcer`。
+struct WaySheetClearBackgroundEnforcer: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> EnforcerVC {
+        EnforcerVC()
+    }
+
+    func updateUIViewController(_ uiViewController: EnforcerVC, context: Context) {
+        uiViewController.clearContainerBackground()
+    }
+
+    final class EnforcerVC: UIViewController {
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            clearContainerBackground()
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            clearContainerBackground()
+        }
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            clearContainerBackground()
+        }
+
+        func clearContainerBackground() {
+            var current: UIViewController? = self
+            while let vc = current {
+                // 每次布局都要清：sheet 容器在转场和旋转时会重建实色底，只清一次会时有时无。
+                vc.view.backgroundColor = .clear
+                if let sheet = vc.sheetPresentationController {
+                    sheet.presentedView?.backgroundColor = .clear
+                    sheet.presentedViewController.view.backgroundColor = .clear
+                    break
+                }
+                current = vc.parent
+            }
+        }
+    }
+}
+
 /// Upstream Waytrace visual components adapted for iOS 16.0+.
 
 struct WaytraceCard<Content: View>: View {
@@ -477,3 +611,24 @@ struct SettingsRowLabel: View {
     }
 }
 
+/// 顶栏「加号」按钮：今天页的补录、旅程页的新建菜单共用同一个符号、字重和视觉尺寸，
+/// 只有点击行为不同。两处的视觉大小都由这里统一，避免各写各的。
+struct WayToolbarPlusLabel: View {
+    /// 视觉字号。
+    var size: CGFloat = 22
+    /// 强制点击区域边长；`nil` 表示交给外层（导航栏工具项本身已有标准点击区域）。
+    var hitSize: CGFloat? = 44
+
+    var body: some View {
+        let icon = Image(systemName: "plus.circle")
+            .font(.system(size: size, weight: .semibold))
+            .foregroundColor(.accentColor)
+        if let hitSize {
+            icon
+                .frame(width: hitSize, height: hitSize)
+                .contentShape(Rectangle())
+        } else {
+            icon
+        }
+    }
+}

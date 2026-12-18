@@ -26,6 +26,10 @@ struct SettingsView: View {
     @AppStorage(RecordingWatch.settingKey) private var notifyInterruptions: Bool = false
     @AppStorage(CarBluetoothWatcher.enabledKey) private var carBluetoothEnabled: Bool = false
     @AppStorage(CarBluetoothWatcher.deviceNameKey) private var carBluetoothName: String = ""
+    @AppStorage(WiFiLockWatcher.enabledKey) private var wifiLockEnabled: Bool = false
+    @AppStorage(WiFiLockWatcher.networkNameKey) private var wifiLockName: String = ""
+    /// 「使用当前 Wi-Fi」读不到 SSID 时的提示（挂在 wifiLockPage 自己身上，根 Form 的 alert 够不到 push 出来的子页）
+    @State private var wifiLockReadFailed = false
     @AppStorage(PhotoFootprints.autoImportEnabledKey) private var autoImportPhotos: Bool = false
     @AppStorage(StintPhotoFetcher.locatedOnlyKey) private var photosLocatedOnly: Bool = false
     @AppStorage("wt16.onThisDay.enabled") private var showOnThisDay: Bool = true
@@ -392,10 +396,16 @@ struct SettingsView: View {
                 SettingsRowLabel(title: "当前状态", symbol: "waveform.path.ecg", color: .cyan)
             }
 
-            if engine.isLockedByShortcut {
+            if engine.isLocationLocked {
                 Button {
                     Haptics.medium()
-                    engine.resumeFromShortcutLock()
+                    if engine.isLockedByShortcut {
+                        engine.resumeFromShortcutLock()
+                    } else {
+                        // 同 Wi-Fi 锁定页的解除按钮：先记下手动解除，避免被下一次判断立刻重锁。
+                        WiFiLockWatcher.shared.noteManualUnlock()
+                        engine.resumeFromWiFiLock()
+                    }
                 } label: {
                     SettingsRowLabel(title: "解除停留锁定（恢复记录）", symbol: "lock.open.fill", color: .indigo, titleColor: .accentColor)
                 }
@@ -433,6 +443,19 @@ struct SettingsView: View {
                     SettingsRowLabel(title: "车机蓝牙自动暂停", symbol: "car.fill", color: .teal)
                     Spacer(minLength: 8)
                     Text(carBluetoothEnabled ? (carBluetoothName.isEmpty ? "任意蓝牙" : carBluetoothName) : "关闭")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            NavigationLink {
+                wifiLockPage
+            } label: {
+                HStack(spacing: 12) {
+                    SettingsRowLabel(title: "连接 Wi-Fi 时锁定位置", symbol: "wifi", color: .blue)
+                    Spacer(minLength: 8)
+                    Text(wifiLockEnabled ? (wifiLockName.isEmpty ? "任意 Wi-Fi" : wifiLockName) : "关闭")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                         .lineLimit(1)
@@ -482,6 +505,80 @@ struct SettingsView: View {
         .onDisappear { CarBluetoothWatcher.shared.evaluate() }
     }
 
+    private var wifiLockPage: some View {
+        Form {
+            Section {
+                Toggle(isOn: $wifiLockEnabled) {
+                    SettingsRowLabel(title: "连上指定 Wi-Fi 时锁定位置", symbol: "wifi", color: .blue)
+                }
+                .onChange(of: wifiLockEnabled) { _ in
+                    Haptics.selection()
+                    WiFiLockWatcher.shared.refreshPathThenEvaluate()
+                }
+
+                if wifiLockEnabled {
+                    // 名称输入用独立子视图 + 本地状态：直接绑 @AppStorage 时每敲一个字都会让整个设置页重算一遍（明显卡顿）
+                    WiFiLockNameField(stored: wifiLockName) { value in
+                        wifiLockName = value
+                        WiFiLockWatcher.shared.refreshPathThenEvaluate()
+                    }
+
+                    Button {
+                        Haptics.selection()
+                        WiFiLockWatcher.shared.readCurrentSSID { ssid in
+                            guard let ssid, !ssid.isEmpty else {
+                                wifiLockReadFailed = true
+                                return
+                            }
+                            wifiLockName = ssid
+                            WiFiLockWatcher.shared.refreshPathThenEvaluate()
+                        }
+                    } label: {
+                        Label("使用当前 Wi-Fi", systemImage: "wifi.router")
+                    }
+
+                    if let current = WiFiLockWatcher.currentSSID {
+                        LabeledContent("当前 Wi-Fi", value: current)
+                            .font(.subheadline)
+                    }
+                }
+            } footer: {
+                Text("""
+                连上指定名字的 Wi-Fi 后，冻结当前停留点并彻底关闭 GPS 与全部定位监听（家里/公司这类固定地点本来也不需要记录轨迹）；断开后自动恢复记录。
+
+                ⚠️ 断开不是即时的：iOS 没有「Wi-Fi 连上/断开」的系统通知，App 被系统挂起后任何回调都收不到。为了能发现断开，锁定后仍保留一个基站级的低功耗唤醒源，因此耗电不是绝对为零，只是极低。离开后通常要走出几百米才会被唤醒并解除锁定；App 在前台时则能立刻检测到断开。
+
+                ⚠️ 匹配名字需要读取当前 Wi-Fi 的 SSID，要求「始终」定位 + 精确位置，以及 com.apple.developer.networking.wifi-info entitlement。读不到名字时不会误判为「已断开」，锁定会保持（此时手动解除即可）。
+                """)
+            }
+
+            if engine.isLockedByWiFi {
+                Section {
+                    Button {
+                        Haptics.medium()
+                        // 必须先记下「手动解除」，再解除：否则离开本页时 onDisappear、
+                        // 回到前台、路径变化、显著位置变化唤醒任意一次重新判断都会立刻把锁定加回来。
+                        WiFiLockWatcher.shared.noteManualUnlock()
+                        engine.resumeFromWiFiLock()
+                    } label: {
+                        SettingsRowLabel(title: "解除 Wi-Fi 锁定（恢复记录）", symbol: "lock.open.fill", color: .blue, titleColor: .accentColor)
+                    }
+                } footer: {
+                    Text("当前已被 Wi-Fi 锁定在「\(engine.openStay?.displayName ?? "当前位置")」。")
+                }
+            }
+        }
+        .navigationTitle("Wi-Fi 锁定")
+        .navigationBarTitleDisplayMode(.inline)
+        // 本页是 push 出来的子视图，设置页根 Form 上的 alert 不会在这里弹出，必须自己挂一个
+        .alert("读不到当前 Wi-Fi 名称", isPresented: $wifiLockReadFailed) {
+            Button("好的", role: .cancel) {}
+        } message: {
+            Text("系统要求：① 定位权限为「始终」且开启「精确位置」；② App 带有 com.apple.developer.networking.wifi-info entitlement。\n\n本 App 是 Ad-Hoc 自签名安装，entitlement 只能写进 plist，是否被系统接受取决于签名。\n\n也可以直接在输入框手动填写 Wi-Fi 名字。")
+        }
+        .onDisappear { WiFiLockWatcher.shared.refreshPathThenEvaluate() }
+    }
+
     private var trackingAdvancedPage: some View {
         Form {
             if engine.isEnabled {
@@ -503,9 +600,9 @@ struct SettingsView: View {
                         HStack(spacing: 12) {
                             SettingsRowLabel(title: "防漂移与静默保护", symbol: "moon.stars.fill", color: .indigo)
                             Spacer()
-                            Text(engine.isLockedByShortcut ? "已锁定" : engine.antiDriftConfig.enabledSummary)
+                            Text(engine.isLocationLocked ? "已锁定" : engine.antiDriftConfig.enabledSummary)
                                 .font(.subheadline)
-                                .foregroundColor(engine.isLockedByShortcut ? .indigo : .secondary)
+                                .foregroundColor(engine.isLocationLocked ? .indigo : .secondary)
                                 .lineLimit(1)
                         }
                     }
@@ -1736,6 +1833,7 @@ struct SettingsView: View {
 
     private var statusText: String {
         if engine.isLockedByShortcut && engine.activeTrip == nil { return "已锁定（零耗电）" }
+        if engine.isLockedByWiFi && engine.activeTrip == nil { return "已锁定（Wi-Fi）" }
         if engine.isPaused && engine.activeTrip == nil { return "已暂停" }
         guard engine.isEnabled || engine.activeTrip != nil else { return "未在记录" }
         switch engine.activity {
@@ -2138,6 +2236,29 @@ private struct CarBluetoothNameField: View {
 
     var body: some View {
         TextField("车机蓝牙名称（留空 = 任意蓝牙）", text: $draft)
+            .onSubmit { onCommit(draft) }
+            .onChange(of: stored) { draft = $0 }
+            .onDisappear { onCommit(draft) }
+    }
+}
+
+/// Wi-Fi 名称输入。
+///
+/// ⚠️ 与 `CarBluetoothNameField` 同理，不能直接绑设置页的 `@AppStorage`：
+/// 每敲一个字都会让整个设置页重算一遍（页面很大，还有备份列表等重活），输入会明显卡顿。
+private struct WiFiLockNameField: View {
+    let stored: String
+    @State private var draft: String
+    let onCommit: (String) -> Void
+
+    init(stored: String, onCommit: @escaping (String) -> Void) {
+        self.stored = stored
+        _draft = State(initialValue: stored)
+        self.onCommit = onCommit
+    }
+
+    var body: some View {
+        TextField("Wi-Fi 名称（留空 = 任意 Wi-Fi）", text: $draft)
             .onSubmit { onCommit(draft) }
             .onChange(of: stored) { draft = $0 }
             .onDisappear { onCommit(draft) }
@@ -3787,7 +3908,7 @@ struct LocationDiagnosticsView: View {
         lines.append("应用版本: \(appName) \(ver) (\(build)) [\(buildType)]")
         lines.append("Bundle ID: \(bundleID)")
         lines.append("系统设备: iOS \(UIDevice.current.systemVersion) / \(deviceModel) / 电量 \(batteryStr)")
-        lines.append("当前模式: \(engine.precision.title) | 记录: \(engine.isRecording ? "开" : "关") | 锁定: \(engine.isLockedByShortcut ? "快捷指令锁定" : "否") | 活动: \(engine.activity.title)")
+        lines.append("当前模式: \(engine.precision.title) | 记录: \(engine.isRecording ? "开" : "关") | 锁定: \(engine.isLockedByShortcut ? "快捷指令锁定" : (engine.isLockedByWiFi ? "Wi-Fi 锁定" : "否")) | 活动: \(engine.activity.title)")
         lines.append("防漂移: \(engine.antiDriftConfig.enabledSummary) | 夜间静默: \(engine.antiDriftConfig.enableNightSilence ? engine.antiDriftConfig.nightRangeLabel : "关")")
         lines.append("芯片状态: GPS=\(engine.isUpdatingGPS ? "开" : "关") | 休眠=\(engine.isSettled ? "是" : "否") | 短距巡检=\(engine.isShortRangePatrol ? "开" : "关") | 自动暂停=\(engine.pausesAutomaticallyEnabled ? "开" : "关")")
         lines.append("围栏配置: \(engine.currentActiveFenceRadiusLabel) | 监听围栏=\(engine.activeFenceCount) | 显著位置=\(engine.isMonitoringSignificant ? "开" : "关") | 到访=\(engine.isMonitoringVisits ? "开" : "关")")
