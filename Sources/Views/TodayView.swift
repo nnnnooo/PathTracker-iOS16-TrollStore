@@ -368,14 +368,8 @@ struct TodayView: View {
                             activeSheet = .datePicker
                         } label: {
                             Image(systemName: "calendar")
-                                // 与加号同为 44×44 固定框：两者视觉大小与占位一致，间距才均匀。
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
                         }
-                        // 头像的圆与日历的方块之间视觉留白偏窄，补 14pt 让两处视觉间距一致
-                        // （实测补后加号→日历 63.8pt、日历→头像 57.0pt，与旅程页同一量级）。
                         ProfileToolbarButton(showingSettings: $showingSettings)
-                            .padding(.leading, 14)
                     }
                 }
             }
