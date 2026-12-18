@@ -368,7 +368,10 @@ struct TodayView: View {
                         } label: {
                             Image(systemName: "calendar")
                         }
+                        // 同旅程页：头像的圆与日历的方块之间视觉留白偏窄
+                        // （实测中心距 48.8pt，加号→日历 56.5pt），补 8pt 让两处视觉间距一致。
                         ProfileToolbarButton(showingSettings: $showingSettings)
+                            .padding(.leading, 8)
                     }
                 }
             }
