@@ -315,7 +315,7 @@ struct TodayView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    HStack(spacing: 14) {
+                    HStack(spacing: 12) {
                         Button {
                             shift(by: -1)
                         } label: {
@@ -354,21 +354,31 @@ struct TodayView: View {
                 }
 
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    HStack(spacing: 12) {
-                        Button {
-                            activeSheet = .addVisit
-                        } label: {
-                            // 字号 17：与右边默认 `.body` 的日历字形对齐。
-                            // ⚠️ 不能用共享默认的 22pt —— 那是配旅程页 22pt 日历的；
-                            // 今天页日历是 `.body`（实测字形 21.3pt），22pt 的加号字形有 28.7pt，明显大一圈。
-                            // 点击区域仍是共享的 44×44。
-                            WayToolbarPlusLabel(size: 17)
-                        }
-                        Button {
-                            activeSheet = .datePicker
-                        } label: {
-                            Image(systemName: "calendar")
-                        }
+                    // ⚠️ 这里不能用 `Button`：SwiftUI 的 Button 在导航栏工具项里会自带内边距，
+                    // 实测加号→日历空隙 25~27pt、日历→头像 14~17pt（差 70%，肉眼明显）。
+                    // 试过 label padding / offset / contentShape / 改 HStack spacing / 合成单个 HStack，
+                    // 全部被工具项重排覆盖。改用 `onTapGesture` + 裸图标后，布局才完全由 HStack 决定。
+                    HStack(spacing: 14) {
+                        Image(systemName: "plus.circle")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundColor(.accentColor)
+                            .contentShape(Rectangle().inset(by: -12))
+                            .onTapGesture {
+                                Haptics.selection()
+                                activeSheet = .addVisit
+                            }
+                            .accessibilityLabel("补录")
+                            .accessibilityAddTraits(.isButton)
+                        Image(systemName: "calendar")
+                            // 脱离 Button 后不再自动继承 accentColor，会变成黑色，必须显式指定。
+                            .foregroundColor(.accentColor)
+                            .contentShape(Rectangle().inset(by: -12))
+                            .onTapGesture {
+                                Haptics.selection()
+                                activeSheet = .datePicker
+                            }
+                            .accessibilityLabel("选择日期")
+                            .accessibilityAddTraits(.isButton)
                         ProfileToolbarButton(showingSettings: $showingSettings)
                     }
                 }
