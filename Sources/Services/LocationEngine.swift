@@ -2128,8 +2128,8 @@ final class LocationEngine: ObservableObject {
                     // 把名字和坐标补上。
                     // ⚠️ 绝不允许改写一条**已经有名字**的停留 —— 那等于把一次真实到访原地改成另一个地点。
                     // 旧实现只用 `activePlaceRule(containing: stay.location)`（容差 0）判断"无名"，
-                    // 停留点稍微漂出规则半径（某某路某号半径仅 40m，实测距中心 43m）就会被误判为无名，
-                    // 随后被改名改坐标成 某某单位，3.5 小时的某某路某号记录就此消失。
+                    // 停留点稍微漂出规则半径（例如 40m 规则实测距中心 43m）就会被误判为无名，
+                    // 随后被改名改坐标成另一个邻近地点，数小时的停留记录就此消失。
                     // 现在：规则判断带 20m 容差，且停留已有 customName 时一律不吸附。
                     // 真正的换地点交给「围栏复核 / 离开停留」路径处理（它们会关闭旧停留并新建，保留两条记录）。
                     let snapRule = location.horizontalAccuracy <= 65
@@ -2575,10 +2575,10 @@ final class LocationEngine: ObservableObject {
             let mergeRadius = max(Tuning.stayRadius, prevRule?.radius ?? 0, currRule?.radius ?? 0)
             let samePlace = sameRule || previous.location.distance(from: centerLoc) < mergeRadius
             // ⚠️ 合并（复活上一条已关闭停留）只允许在「同一个地点身份」内发生。
-            // 旧实现只比距离（mergeRadius 至少 100m），于是「某某路某号」(40m) 与「某某单位」(50m)
-            // 这类相距不足 120m 的两个**不同具名地点**会互相合并：到达某某单位时，刚关闭的
-            // 某某路某号 停留被重新打开、且 matchedRule 被整个丢弃；紧接着「二次吸附」又把这条
-            // 停留原地改名改坐标 —— 3.5 小时的某某路某号记录被彻底改写成某某单位（真实数据丢失）。
+            // 旧实现只比距离（mergeRadius 至少 100m），于是相距不足 120m 的两个**不同具名地点**
+            // （例如 40m 与 50m 两条规则）会互相合并：到达后者时，刚关闭的前者停留被重新打开、
+            // 且 matchedRule 被整个丢弃；紧接着「二次吸附」又把这条停留原地改名改坐标 ——
+            // 前者数小时的记录被彻底改写成后者（真实数据丢失）。
             // 规则：两边都无名（都没匹配到规则）→ 可按距离合并；同一条规则 → 可合并；
             //       一边有规则一边没有、或两条不同规则 → 一律不合并，宁可多一条记录也绝不改写历史。
             let sameIdentity: Bool = {

@@ -936,7 +936,7 @@ private enum PlaceTitleLayout {
     static let pinSize = CGSize(width: 28, height: 33)
     /// 标题字号。实测 7 个汉字墨迹宽 67.7pt（居中于锚点）→ 约 10pt，不是 12pt。
     static let titleFont = UIFont.systemFont(ofSize: 10)
-    /// 标题墨迹顶端到锚点的距离。实测 +2.1pt（医院）/ +1.9pt（某某路）/ +1.8pt（某某路）。
+    /// 标题墨迹顶端到锚点的距离。实测 +1.8~+2.1pt（多个不同宽度的标题）。
     static let titleTopOffset: CGFloat = 1.5
     /// 标题行高。实测墨迹高 8~8.3pt，加描边留白取 11pt。
     static let titleHeight: CGFloat = 11

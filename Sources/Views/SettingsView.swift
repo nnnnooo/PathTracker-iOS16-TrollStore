@@ -16,7 +16,7 @@ struct SettingsView: View {
     @AppStorage("wt16.profile.name") private var profileName: String = "漫迹旅人"
     @AppStorage("wt16.profile.subtitle") private var profileSubtitle: String = "记录走过的每一步"
     @AppStorage("wt16.profile.nationality") private var nationalityCode: String = ""
-    /// 常住城市（留空则不区分）。旅程日历把非常住地排在前面显示，例如「某某市+1」而不是「某某市+1」
+    /// 常住城市（留空则不区分）。旅程日历把非常住地排在前面显示，例如「非常住地+1」而不是「常住地+1」
     @AppStorage("wt16.profile.homeCity") private var homeCity: String = ""
     @AppStorage("wt16.passport.theme") private var passportThemeRaw: String = PassportTheme.obsidian.rawValue
     @AppStorage(Haptics.enabledKey) private var hapticsEnabled: Bool = true
@@ -2323,7 +2323,7 @@ private struct ProfileEditorSheet: View {
                 } header: {
                     Text("常住地")
                 } footer: {
-                    Text("旅程日历里每天的标签优先显示非常住地：例如当天在某某市又去了某某市，会显示「某某市+1」而不是「某某市+1」。填「某某市」或「某某市」都可以。")
+                    Text("旅程日历里每天的标签优先显示非常住地：例如当天在常住地又去了外地，会显示「外地+1」而不是「常住地+1」。填城市名或带「市」都可以。")
                 }
             }
             .navigationTitle("编辑个人资料")
