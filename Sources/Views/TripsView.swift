@@ -138,11 +138,7 @@ struct TripsView: View {
                         }
                         .accessibilityLabel("旅程日历")
 
-                        // 头像的圆与日历的方块之间，视觉留白比两个 44×44 框之间的 spacing 更窄
-                        // （实测中心距 50.8pt，加号→日历 56.3pt），右侧显得偏挤。
-                        // 只给日历与头像之间补 6pt，两处视觉间距就一致了。
                         ProfileToolbarButton(showingSettings: $showingSettings, avatarSize: 34)
-                            .padding(.leading, 6)
                     }
 
                     TripsActiveRecordingBanner()
