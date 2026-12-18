@@ -3105,15 +3105,22 @@ struct PlaceRuleEditorSheet: View {
                             .onChange(of: Int(radius.rounded())) { _ in
                                 if isEditingRadius { Haptics.selection() }
                             }
+                            // ⚠️ 刻度值和提示语不能挤在同一行：原先是
+                            // `HStack { 10米 / Spacer / 提示语 / Spacer / 500米 }`，
+                            // 11 个字的提示语被两侧刻度夹住、两边被 Spacer 顶到屏幕边缘，
+                            // 窄屏上三者互相挤压。拆成两行：刻度左右对齐，提示语独占一行居中。
                             HStack {
                                 Text("10 米")
-                                Spacer()
-                                Text("建议刚好包住历史漂移散点")
                                 Spacer()
                                 Text("500 米")
                             }
                             .font(.caption2)
                             .foregroundColor(.secondary)
+
+                            Text("建议刚好包住历史漂移散点")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
                         }
                     }
                     .padding(16)
