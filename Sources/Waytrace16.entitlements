@@ -6,5 +6,8 @@
 	<true/>
 	<key>com.apple.developer.healthkit.access</key>
 	<array/>
+	<!-- 读取当前 Wi-Fi 的 SSID（NEHotspotNetwork.fetchCurrent）必需。缺它系统一律返回 nil。 -->
+	<key>com.apple.developer.networking.wifi-info</key>
+	<true/>
 </dict>
 </plist>

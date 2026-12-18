@@ -329,6 +329,16 @@ struct TodayView: View {
                                 .font(.body.weight(.semibold))
                         }
                         .disabled(isToday)
+                        // 「开始记录」放在左右切换的右边（靠标题一侧），不在最左。
+                        if engine.activeTrip == nil && !startPromptShowing {
+                            Button {
+                                activeSheet = .newRecording
+                            } label: {
+                                Image(systemName: "record.circle")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundColor(.orange)
+                            }
+                        }
                     }
                 }
 
@@ -345,13 +355,13 @@ struct TodayView: View {
 
                 ToolbarItem(placement: .navigationBarTrailing) {
                     HStack(spacing: 12) {
-                        if engine.activeTrip == nil && !startPromptShowing {
-                            Button {
-                                activeSheet = .newRecording
-                            } label: {
-                                Image(systemName: "record.circle")
-                                    .foregroundColor(.orange)
-                            }
+                        Button {
+                            activeSheet = .addVisit
+                        } label: {
+                            // 与旅程页共用同一个组件、同一个 22pt semibold（两处实测字形都是 27×27）。
+                            // 这里传 `hitSize: nil`：点击区域交给导航栏工具项本身，
+                            // 显式 44×44 会把右侧三项撑宽、把日期标题挤掉。
+                            WayToolbarPlusLabel(hitSize: nil)
                         }
                         Button {
                             activeSheet = .datePicker
@@ -1125,14 +1135,6 @@ struct TodayView: View {
                 } else {
                     Text("时间线").font(.title3.bold())
                     Spacer()
-                    Button {
-                        Haptics.selection()
-                        activeSheet = .addVisit
-                    } label: {
-                        Label("补录", systemImage: "plus.circle")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                    }
                     if !entries.isEmpty {
                         Button {
                             Haptics.selection()
@@ -1957,13 +1959,16 @@ private struct TimelineStayRow: View {
             // 分批渐进：每批缩略图出来就先显示，不用等 36 张全部拉完
             let cancelFlag = TaskCancelFlag()
             await withTaskCancellationHandler {
-                photos = await StintPhotoFetcher.shared.stayPhotoItems(for: stay, among: dayStays, moves: dayMoves) { partial in
+                let items = await StintPhotoFetcher.shared.stayPhotoItems(for: stay, among: dayStays, moves: dayMoves) { partial in
                     guard !cancelFlag.isCancelled else { return }
                     Task { @MainActor in
                         guard !cancelFlag.isCancelled else { return }
                         photos = partial
                     }
                 }
+                // 取消时 actor 不写缓存，但仍会把旧结果返回；这里必须再挡一次，不能让旧结果盖掉新一轮任务。
+                guard !cancelFlag.isCancelled, !Task.isCancelled else { return }
+                photos = items
             } onCancel: {
                 cancelFlag.cancel()
             }
@@ -2084,7 +2089,7 @@ private struct TimelineMoveRow: View {
             // ⚠️ 不能在 `Task { @MainActor in }` 里读 Task.isCancelled：那属于这个新建任务，恒为 false。
             let cancelFlag = TaskCancelFlag()
             await withTaskCancellationHandler {
-                photos = await StintPhotoFetcher.shared.movePhotoItems(
+                let items = await StintPhotoFetcher.shared.movePhotoItems(
                     from: s,
                     to: e,
                     title: mode.title,
@@ -2098,6 +2103,9 @@ private struct TimelineMoveRow: View {
                         photos = partial
                     }
                 }
+                // 同上：取消后的旧结果不能再写回。
+                guard !cancelFlag.isCancelled, !Task.isCancelled else { return }
+                photos = items
             } onCancel: {
                 cancelFlag.cancel()
             }
@@ -2267,6 +2275,19 @@ private struct MoveDetailSheet: View {
     init(chunks: [TrackChunk]) {
         self.chunks = chunks
         _selectedMode = State(initialValue: chunks.first?.mode ?? .unknown)
+    }
+
+    /// Sheet 打开时传入的 chunks 只是快照；后台分类、编辑、撤销都会改 store。
+    /// 按原 chunk ID 从当前数据重建。后台分类会把一个切片拆成多段并全部换成新 ID，
+    /// 所以必须沿 DataStore 记录的拆分关系找回后继，否则会把仍在的行程误判成已删除而清空照片。
+    private func liveChunks(in current: [TrackChunk]) -> [TrackChunk] {
+        var byID: [UUID: TrackChunk] = [:]
+        for chunk in chunks {
+            for successor in store.successorChunks(of: chunk.id, in: current) {
+                byID[successor.id] = successor
+            }
+        }
+        return byID.values.sorted { $0.startDate < $1.startDate }
     }
 
     private var orderedChunks: [TrackChunk] {
@@ -2569,24 +2590,35 @@ private struct MoveDetailSheet: View {
                 .padding(.bottom, 28)
             }
             .background(Color(.systemGroupedBackground))
-            .task(id: "\(chunks.map(\.id.uuidString).joined())|\(StintPhotoFetcher.staysKey(store.stays(on: startDate)))") {
-                let dayStays = store.stays(on: startDate)
+            .task(id: "\(chunks.map(\.id.uuidString).joined())|\(store.chunksRevision)|\(StintPhotoFetcher.staysKey(store.stays(on: startDate)))") {
+                let live = liveChunks(in: store.chunks)
+                guard !live.isEmpty else {
+                    guard !Task.isCancelled else { return }
+                    movePhotos = []
+                    return
+                }
+                let liveStart = live.map(\.startDate).min() ?? startDate
+                let liveEnd = live.map(\.endDate).max() ?? liveStart
+                let liveDistance = live.reduce(0) { $0 + $1.distance }
+                let dayStays = store.stays(on: liveStart)
                 // 带轨迹点：照片要离这段轨迹足够近才算沿途拍的，避免挂到同一时间的另一段行程上
                 let selfSpan = StintPhotoFetcher.MoveSpan(
                     id: "self",
-                    start: startDate,
-                    end: endDate,
-                    distance: totalDistance,
-                    points: orderedChunks.flatMap(\.points)
+                    start: liveStart,
+                    end: liveEnd,
+                    distance: liveDistance,
+                    points: live.flatMap(\.points)
                 )
-                movePhotos = await StintPhotoFetcher.shared.movePhotoItems(
-                    from: startDate,
-                    to: endDate,
+                let items = await StintPhotoFetcher.shared.movePhotoItems(
+                    from: liveStart,
+                    to: liveEnd,
                     title: selectedMode.title,
                     excluding: dayStays,
                     moveID: "self",
                     among: [selfSpan]
                 )
+                guard !Task.isCancelled else { return }
+                movePhotos = items
             }
             .navigationTitle(hasTrack ? "\(selectedMode.title) · \(Self.cnDistance(totalDistance))" : "\(selectedMode.title) · \(Self.cnDuration(totalDuration))")
             .navigationBarTitleDisplayMode(.inline)

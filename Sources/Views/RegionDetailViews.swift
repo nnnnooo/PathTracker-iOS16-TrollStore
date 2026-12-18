@@ -2,6 +2,7 @@ import SwiftUI
 import MapKit
 import CoreLocation
 import Photos
+import CryptoKit
 
 // MARK: - 性能打点（仅 DEBUG 写入诊断日志，正式版编译为空）
 
@@ -1186,6 +1187,9 @@ struct DayDetailPage: View {
     }
 
     var body: some View {
+        // 当天所有交通段的时间 + 几何：停留行的照片归属要靠它，编辑轨迹点后必须重算。
+        // 每次 body 求值只算一次：几何签名要给当天每个轨迹点做 SHA256，不能在每行里重复做。
+        let dayMoves = TimelineBuilder.moveSpans(chunks: dayChunks, stays: dayStays)
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 ZStack(alignment: .bottomLeading) {
@@ -1255,7 +1259,7 @@ struct DayDetailPage: View {
                         switch entry {
                         case .stay(let stay):
                             let nextIsMove = idx + 1 < entries.count && entries[idx + 1].isMove
-                            DayDetailStayRow(stay: stay, day: date, dayStays: dayStays, isFirst: idx == 0, isLast: idx == entries.count - 1, nextIsMove: nextIsMove)
+                            DayDetailStayRow(stay: stay, day: date, dayStays: dayStays, dayMoves: dayMoves, isFirst: idx == 0, isLast: idx == entries.count - 1, nextIsMove: nextIsMove)
                                 .contentShape(Rectangle())
                                 .onTapGesture { RootModalRouter.shared.presentStay(stay) }
                         case .move(let chunks):
@@ -1352,6 +1356,7 @@ private struct DayDetailStayRow: View {
     let stay: Stay
     let day: Date
     let dayStays: [Stay]
+    let dayMoves: [StintPhotoFetcher.MoveSpan]
     let isFirst: Bool
     let isLast: Bool
     var nextIsMove: Bool = false
@@ -1458,8 +1463,11 @@ private struct DayDetailStayRow: View {
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
             .padding(.bottom, nextIsMove ? 0 : 10)
         }
-        .task(id: stay.id) {
-            photos = await StintPhotoFetcher.shared.stayPhotoItems(for: stay, among: dayStays)
+        .task(id: "\(stay.id.uuidString)|\(StintPhotoFetcher.staysKey(dayStays))|\(StintPhotoFetcher.movesKey(dayMoves))") {
+            let items = await StintPhotoFetcher.shared.stayPhotoItems(for: stay, among: dayStays, moves: dayMoves)
+            // 任务被取消后仍可能拿到旧结果，不能再写回状态覆盖新一轮任务。
+            guard !Task.isCancelled else { return }
+            photos = items
         }
     }
 }
@@ -2908,19 +2916,26 @@ actor StintPhotoFetcher {
         return dayStays.contains(where: { $0.id == stay.id }) ? dayStays : dayStays + [stay]
     }
 
-    /// 停留时间签名（缓存键与视图 `.task(id:)` 共用）：停留时间一变，照片归属要重算。
+    /// 停留时间 + 坐标签名（缓存键与视图 `.task(id:)` 共用）。
+    /// 时间一变，照片归属要重算；坐标也要带上：归属按「照片离停留点 500 米内」判断，
+    /// 手动纠偏坐标后只改经纬度，时间签名不变，继续命中旧缓存会显示纠偏前的照片。
     static func staysKey(_ stays: [Stay]) -> String {
         stays.map { stay in
             let arrival = SafeNumber.int(stay.arrival.timeIntervalSince1970)
             let departure = stay.departure.map { String(SafeNumber.int($0.timeIntervalSince1970)) } ?? "open"
-            return "\(stay.id.uuidString):\(arrival)-\(departure)"
+            return "\(stay.id.uuidString):\(arrival)-\(departure):"
+                + "\(stay.latitude.bitPattern):\(stay.longitude.bitPattern)"
         }.joined(separator: ",")
     }
 
-    /// 交通段时间签名（缓存键与视图 `.task(id:)` 共用）。
+    /// 交通段时间 + 几何签名（缓存键与视图 `.task(id:)` 共用）。
+    /// 轨迹点坐标参与照片归属，只带 ID / 起止时间会让编辑坐标后继续命中旧归属。
+    /// `distance` 也要带上：多段行程时间重叠时按里程长短决定照片归谁，里程变了归属可能跟着变。
     static func movesKey(_ moves: [MoveSpan]) -> String {
         moves.map { move in
-            "\(move.id):\(SafeNumber.int(move.start.timeIntervalSince1970))-\(SafeNumber.int(move.end.timeIntervalSince1970))"
+            "\(move.id):\(SafeNumber.int(move.start.timeIntervalSince1970))-"
+                + "\(SafeNumber.int(move.end.timeIntervalSince1970)):"
+                + "\(move.distance.bitPattern):\(move.geometryKey)"
         }.joined(separator: ",")
     }
 
@@ -2994,7 +3009,34 @@ actor StintPhotoFetcher {
         let end: Date
         let distance: Double
         /// 这段交通的轨迹点：照片带定位时必须离轨迹点足够近才算「沿途拍的」，否则同一时间的两段行程会挂错。
-        var points: [TrackPoint] = []
+        let points: [TrackPoint]
+        /// 轨迹几何签名，只在创建 `MoveSpan` 时计算一次。
+        let geometryKey: String
+
+        init(id: String, start: Date, end: Date, distance: Double, points: [TrackPoint] = []) {
+            self.id = id
+            self.start = start
+            self.end = end
+            self.distance = distance
+            self.points = points
+            self.geometryKey = StintPhotoFetcher.trackGeometryKey(points)
+        }
+    }
+
+    /// 对点数量与每个点的经纬度位模式做 SHA256。
+    /// 不用 `Swift.Hasher`：它按进程随机化，而且 64 位哈希不适合作为跨视图的稳定缓存键。
+    static func trackGeometryKey(_ points: [TrackPoint]) -> String {
+        var data = Data()
+        data.reserveCapacity(8 + points.count * 16)
+        var count = UInt64(points.count).littleEndian
+        withUnsafeBytes(of: &count) { data.append(contentsOf: $0) }
+        for point in points {
+            var latitude = point.latitude.bitPattern.littleEndian
+            var longitude = point.longitude.bitPattern.littleEndian
+            withUnsafeBytes(of: &latitude) { data.append(contentsOf: $0) }
+            withUnsafeBytes(of: &longitude) { data.append(contentsOf: $0) }
+        }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     /// 当多段移动行程在起止边界重合或时间重叠时，把每张照片唯一归属给最匹配的一段（优先严格落入区间内、其次距离更长），避免同一张照片在相邻行程重复出现

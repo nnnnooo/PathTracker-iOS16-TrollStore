@@ -160,7 +160,15 @@ final class LocationEngine: ObservableObject {
     @Published private(set) var isMonitoringVisits = false
     @Published private(set) var isShortRangePatrol = false
     @Published private(set) var isLockedByShortcut: Bool = false
+    /// 连上指定 Wi-Fi 时锁定的停留点（后台只留基站级唤醒源，用来发现「已断开」）。
+    /// 与快捷指令锁定的区别：快捷指令锁定是真正 0 耗电（全部监听都释放），
+    /// Wi-Fi 锁定必须保留 `startMonitoringSignificantLocationChanges()`，否则永远检测不到断开。
+    @Published private(set) var isLockedByWiFi: Bool = false
     @Published private(set) var isCharging: Bool = false
+
+    /// 当前是否处于「位置被锁定」状态（快捷指令锁定或 Wi-Fi 锁定）。
+    /// 锁定期间所有定位事件一律忽略，读取点统一走这个属性，避免漏改其中一种锁定。
+    var isLocationLocked: Bool { isLockedByShortcut || isLockedByWiFi }
 
     /// 防漂移与静默保护配置（传感器防漂移 / 夜间静默时段 / 充电锁定停留 / 锁定超时提醒）
     @Published var antiDriftConfig: AntiDriftConfig {
@@ -181,11 +189,15 @@ final class LocationEngine: ObservableObject {
             UserDefaults.standard.set(isEnabled, forKey: Keys.enabled)
             guard activeTripID == nil else { return }
             if isEnabled {
-                if !isLockedByShortcut { start() }
+                if !isLocationLocked { start() }
             } else {
                 if isLockedByShortcut {
                     isLockedByShortcut = false
                     UserDefaults.standard.set(false, forKey: AntiDriftConfig.shortcutLockKey)
+                }
+                if isLockedByWiFi {
+                    isLockedByWiFi = false
+                    UserDefaults.standard.set(false, forKey: Keys.lockedByWiFi)
                 }
                 stop()
             }
@@ -311,7 +323,7 @@ final class LocationEngine: ObservableObject {
     var isPausedIndefinitely: Bool { pausedUntil == .distantFuture }
     /// 当前这次暂停是不是车机蓝牙触发的：断开蓝牙时只恢复这一种，不覆盖用户手动暂停
     private(set) var isPausedByCarBluetooth = false
-    var isRecording: Bool { ((isEnabled && !isPaused && !isLockedByShortcut) || activeTripID != nil) }
+    var isRecording: Bool { ((isEnabled && !isPaused && !isLocationLocked) || activeTripID != nil) }
     var isStayOnlyMode: Bool { activeTripID == nil && precision == .stayOnly }
     var isChargingLockedNow: Bool { antiDriftConfig.enableChargingLock && isCharging && openStay != nil && !chargingLockSuppressed }
     var isNightSilencedNow: Bool { antiDriftConfig.isInNightSilenceWindow() && openStay != nil }
@@ -330,6 +342,7 @@ final class LocationEngine: ObservableObject {
 
     var currentAccuracyLabel: String {
         if isLockedByShortcut { return "已锁定（零耗电）" }
+        if isLockedByWiFi { return "已锁定（仅基站唤醒）" }
         if isShortRangePatrol { return "100 米级（短距防漏巡检）" }
         guard isUpdatingGPS else { return isStayOnlyMode ? "已关闭（仅停留）" : "已关闭（省电）" }
         switch manager.desiredAccuracy {
@@ -431,6 +444,9 @@ final class LocationEngine: ObservableObject {
         /// 否则 App 被挂起/杀掉重启后标志回到 false，熄火断开时 `guard isPausedByCarBluetooth` 直接 return，
         /// 记录会永远停在无限期暂停里，只能手动恢复。
         static let pausedByCarBluetooth = "wt16.tracking.pausedByCarBluetooth"
+        /// 「当前停留被 Wi-Fi 锁定」标记。必须持久化：App 被挂起 / 杀掉后重启，
+        /// 若不恢复这个标志，引擎会以为没锁过，直接按普通流程启动连续 GPS，白烧一整晚电。
+        static let lockedByWiFi = "wt16.tracking.lockedByWiFi"
         static let alwaysRequested = "wt16.location.alwaysRequested"
         static let activeTripID = "wt16.tracking.activeTripID"
         static let diagnostics = "wt16.diagnostics.daily"
@@ -474,6 +490,7 @@ final class LocationEngine: ObservableObject {
         self.isPreciseLocation = manager.accuracyAuthorization == .fullAccuracy
         self.antiDriftConfig = AntiDriftConfig.load()
         self.isLockedByShortcut = UserDefaults.standard.bool(forKey: AntiDriftConfig.shortcutLockKey)
+        self.isLockedByWiFi = UserDefaults.standard.bool(forKey: Keys.lockedByWiFi)
         self.isEnabled = UserDefaults.standard.bool(forKey: Keys.enabled)
         self.activeTripID = UserDefaults.standard.string(forKey: Keys.activeTripID).flatMap(UUID.init)
         self.precision = Precision(rawValue: UserDefaults.standard.string(forKey: Keys.precision) ?? "") ?? .balanced
@@ -584,7 +601,7 @@ final class LocationEngine: ObservableObject {
                 start()
             }
         } else {
-            releaseAllMonitoring()
+            releaseMonitoringForCurrentLockState()
         }
         refreshWatch()
         NotificationCenter.default.addObserver(
@@ -1017,7 +1034,7 @@ final class LocationEngine: ObservableObject {
         if isRecording {
             start()
         } else {
-            releaseAllMonitoring()
+            releaseMonitoringForCurrentLockState()
         }
     }
 
@@ -1166,7 +1183,7 @@ final class LocationEngine: ObservableObject {
         idleGuardTask?.cancel()
         idleGuardTask = nil
         stopContinuousGPS()
-        releaseAllMonitoring()
+        releaseMonitoringForCurrentLockState()
         flushChunk(carryOver: false)
         if let openStay { close(openStay, at: Date(), preserveShortStay: preserveCurrentStay) }
         anchor = nil
@@ -1241,10 +1258,40 @@ final class LocationEngine: ObservableObject {
         clearPlaceRuleFences()
     }
 
+    /// Wi-Fi 锁定专用：释放全部监听，但**保留基站级显著位置变化**。
+    ///
+    /// ⚠️ 不改 `releaseAllMonitoring()` 本身：快捷指令锁定必须真正 0 耗电。
+    /// Wi-Fi 锁定不能 0 耗电——App 被系统彻底挂起后 `NWPathMonitor` 的回调也收不到，
+    /// 不留这个唤醒源就永远检测不到「Wi-Fi 已断开」。显著位置变化是基站级，耗电极低，
+    /// 代价是离开后要走出几百米才会被唤醒，**不是断开的那一瞬间**。
+    private func releaseAllMonitoringKeepingSignificantChanges() {
+        stopContinuousGPS()
+        manager.stopMonitoringVisits()
+        isMonitoringVisits = false
+        if !isHardwareGPSBlocked {
+            manager.startMonitoringSignificantLocationChanges()
+        }
+        isMonitoringSignificant = true
+        clearStayFence()
+        clearPlaceRuleFences()
+    }
+
+    /// 按当前锁定状态选择释放方式：Wi-Fi 锁定必须保留显著位置变化，快捷指令锁定真正 0 耗电。
+    /// （冷启动 / 重载 / 停止记录时都可能落在 Wi-Fi 锁定态，不能一律走 `releaseAllMonitoring()`。）
+    private func releaseMonitoringForCurrentLockState() {
+        if isLockedByWiFi {
+            releaseAllMonitoringKeepingSignificantChanges()
+        } else {
+            releaseAllMonitoring()
+        }
+    }
+
     func persistNow() {
         PendingTrackStore.save(pendingPoints)
-        // 退后台时同步落一次盘：save 只是异步合并，进程被挂起/杀掉时最后一次快照会丢
-        PendingTrackStore.flushNow()
+        // 退后台时请求把最新快照落到串行 I/O 队列，并申请一小段后台执行时间。
+        // 不能在主线程同步压缩 / 写盘：旧实现还会与 utility 队列里的旧快照并发写，
+        // 旧快照晚完成时会把较新的快照覆盖回去。
+        PendingTrackStore.requestFlushInBackground()
         commitRunningDurations()
         persistDiagnostics(force: true)
         #if DEBUG
@@ -1258,6 +1305,12 @@ final class LocationEngine: ObservableObject {
         validateActiveTrip()
         if pausedUntil != nil, !isPaused { resume() }
         pruneDeletedOpenStayIfNeeded()
+        // 回到前台时重新判断一次 Wi-Fi：锁定期间 App 可能被系统挂起过，
+        // NWPathMonitor 不会补发挂起期间错过的路径变化（也可能仍连着但系统已经把 App 唤醒），
+        // 这里强制拿一次当前路径，已断开就立刻解除锁定并恢复监听。
+        if isLockedByWiFi || UserDefaults.standard.bool(forKey: WiFiLockWatcher.enabledKey) {
+            WiFiLockWatcher.shared.refreshPathThenEvaluate()
+        }
         if isRecording, !isSettled, (activity == .off || (usesContinuousGPS && !isUpdatingGPS && hasAnyPermission)) {
             start()
         } else if isRecording, isSettled, hasAnyPermission {
@@ -1299,6 +1352,11 @@ final class LocationEngine: ObservableObject {
         UserDefaults.standard.removeObject(forKey: Keys.pausedUntil)
         UserDefaults.standard.removeObject(forKey: Keys.pausedByCarBluetooth)
         if isRecording { start() }
+        // 暂停期间连上目标 Wi-Fi 不会锁定（暂停时 isRecording 为 false，setWiFiLockConnected 直接拒绝）。
+        // 恢复记录后必须重新判断一次，否则人在家里会一直正常记录，直到下次网络路径变化或回到前台。
+        if UserDefaults.standard.bool(forKey: WiFiLockWatcher.enabledKey) {
+            WiFiLockWatcher.shared.refreshPathThenEvaluate()
+        }
         refreshWatch()
     }
 
@@ -1358,6 +1416,86 @@ final class LocationEngine: ObservableObject {
             } else {
                 start()
             }
+        } else if isLockedByWiFi {
+            // 叠在 Wi-Fi 锁定之上的快捷指令锁定刚解除，而 Wi-Fi 仍连着：快捷指令锁定走的是
+            // `releaseAllMonitoring()`（真正 0 耗电），把基站级唤醒源也关掉了。此时必须补回来，
+            // 否则 isLockedByWiFi 还挂着却再没有唤醒源，App 被挂起后永远发现不了 Wi-Fi 已断开。
+            releaseAllMonitoringKeepingSignificantChanges()
+        }
+        refreshWatch()
+        persistDiagnostics(force: true)
+    }
+
+    /// Wi-Fi 连上/断开：连上就锁定当前停留点（冻结停留、关掉 GPS 与全部定位监听），
+    /// 断开再自动恢复。
+    /// 只恢复「自己因为 Wi-Fi 锁定的那次」：用户手动暂停、手动解除快捷指令锁定都不会被覆盖。
+    func setWiFiLockConnected(_ connected: Bool) {
+        if connected {
+            // 手动行程期间不锁：`isRecording` 在 activeTripID != nil 时恒为 true，会绕过位置锁定。
+            // 真锁了的话 GPS 仍然开着（手动记录本来就不休眠），回到前台 / 车机蓝牙恢复 / 重载
+            // 都会按 isRecording 重新 start()，等于一边锁着一边烧电，而且每次定位回调都要新建
+            // 临时 monitor。手动行程语义上就是「我现在要完整记录」，不该被自动锁定打断。
+            guard activeTripID == nil else { return }
+            guard !isLockedByWiFi, !isLockedByShortcut, isRecording else { return }
+            lockCurrentStayForWiFi()
+        } else {
+            guard isLockedByWiFi else { return }
+            resumeFromWiFiLock()
+        }
+    }
+
+    /// 连上指定 Wi-Fi：冻结当前停留并关掉 GPS 与全部定位监听（后台不耗电）。
+    /// 与 `lockCurrentStayByShortcut()` 唯一区别：保留基站级显著位置变化作为唯一唤醒源，
+    /// 否则 App 被挂起后永远检测不到「Wi-Fi 已断开」。
+    func lockCurrentStayForWiFi() {
+        guard !isLockedByShortcut else { return }
+        isLockedByWiFi = true
+        UserDefaults.standard.set(true, forKey: Keys.lockedByWiFi)
+        unsettle()
+        needsInitialCoarseStay = false
+        pendingRuleEntry = nil
+        pendingManualCoarseCheckAt = nil
+        startingTimeoutTask?.cancel()
+        startingTimeoutTask = nil
+        idleGuardTask?.cancel()
+        idleGuardTask = nil
+        dwellTask?.cancel()
+        if !isStayOnlyMode {
+            flushChunk(carryOver: false)
+        } else {
+            pendingPoints = []
+            PendingTrackStore.save([])
+        }
+        releaseAllMonitoringKeepingSignificantChanges()
+        activity = .stationary
+        refreshWatch()
+        let placeName = openStay?.displayName ?? "当前位置"
+        recordDiagnosticEvent(kind: "Wi-Fi 锁定", detail: "已锁定「\(placeName)」并关闭 GPS（保留基站级唤醒用于检测断开）")
+        persistDiagnostics(force: true)
+    }
+
+    /// Wi-Fi 断开：解除 Wi-Fi 锁定，无缝继续原有停留并按当前模式恢复监听。
+    /// - Parameter skipInitialRequest: 刚被「显著位置变化」唤醒时传 true：这条唤醒坐标马上会被
+    ///   `handleLocationsImpl` 用掉，再额外发一次 `requestLocation` 只会白烧一次 GPS。
+    func resumeFromWiFiLock(skipInitialRequest: Bool = false) {
+        let wasLocked = isLockedByWiFi
+        isLockedByWiFi = false
+        UserDefaults.standard.set(false, forKey: Keys.lockedByWiFi)
+        let needsMonitoringRestore = isRecording && !isUpdatingGPS && !isSettled && !(isStayOnlyMode && isMonitoringVisits)
+        guard wasLocked || needsMonitoringRestore else { return }
+        recordDiagnosticEvent(kind: "Wi-Fi 解锁", detail: "已断开指定 Wi-Fi，解除停留锁定，恢复\(precision.title)模式监听", wake: true)
+        if isRecording {
+            if let stay = openStay, allowsSettleSleep {
+                resumeIntoSettledFence(for: stay)
+                if !skipInitialRequest { checkOutOfFenceNow() }
+            } else {
+                start()
+            }
+        } else if wasLocked {
+            // 锁定期间被暂停（手动暂停 / 车机蓝牙），随后 Wi-Fi 断开：标志已清，但 stop() 当时
+            // 按 Wi-Fi 锁定保留了基站级显著位置变化。这里必须把它也释放掉，
+            // 否则解锁后监听会无限期跑下去。暂停状态本身不动，等 resume() 自己恢复。
+            releaseAllMonitoring()
         }
         refreshWatch()
         persistDiagnostics(force: true)
@@ -1437,7 +1575,7 @@ final class LocationEngine: ObservableObject {
             chargingLockSuppressed = false
             UserDefaults.standard.set(false, forKey: Keys.chargingLockSuppressed)
         }
-        guard antiDriftConfig.enableChargingLock, !chargingLockSuppressed, isRecording, !isLockedByShortcut else {
+        guard antiDriftConfig.enableChargingLock, !chargingLockSuppressed, isRecording, !isLocationLocked else {
             if !chargingNow {
                 hasLoggedInitialChargingLock = false
             }
@@ -1531,6 +1669,34 @@ final class LocationEngine: ObservableObject {
     }
 
     private func handleLocations(_ locations: [CLLocation]) {
+        if isLockedByWiFi {
+            // 手动行程（activeTripID != nil）期间不能被 Wi-Fi 锁定：见 setWiFiLockConnected 的注释。
+            // 万一标志还在（例如旧版本留下的），这里必须放行，否则手动记录会全程没有轨迹点。
+            guard activeTripID == nil else {
+                if isLockedByWiFi {
+                    isLockedByWiFi = false
+                    UserDefaults.standard.set(false, forKey: Keys.lockedByWiFi)
+                }
+                handleLocationsImpl(locations)
+                return
+            }
+            // Wi-Fi 锁定期间能收到的定位回调只可能来自基站级显著位置变化（唯一保留的唤醒源）。
+            // App 被系统挂起时 NWPathMonitor 的回调收不到，旧缓存可能已经过期，
+            // 所以这里用全新的 monitor 重新读一次网络路径：
+            // · 仍连着 → 直接返回，保持锁定、继续 0 GPS（`handleLocationsImpl` 本来也会因 !isRecording 返回）；
+            // · 已断开 → 解除锁定并**把这条唤醒坐标交给正常管线**：基站级坐标精度不够（常 >300m），
+            //   不重投一次会被围栏判定整段丢掉，等于白唤醒几百米。
+            //
+            // `notifies: false`：这次判断**不**走 watcher 的 onChange。否则它会先用默认参数
+            // 调一次 `resumeFromWiFiLock()`，多发一次 `requestLocation`，同一条唤醒坐标还会被
+            // 两条管线各处理一遍。解锁统一在下面用 `skipInitialRequest: true` 做一次。
+            WiFiLockWatcher.shared.refreshPathThenEvaluate(notifies: false) { [weak self] disconnected in
+                guard let self, disconnected == true else { return }
+                if self.isLockedByWiFi { self.resumeFromWiFiLock(skipInitialRequest: true) }
+                self.handleLocationsImpl(locations)
+            }
+            return
+        }
         #if DEBUG
         let t0 = CFAbsoluteTimeGetCurrent()
         handleLocationsImpl(locations)
@@ -1577,7 +1743,7 @@ final class LocationEngine: ObservableObject {
             let normalExit = last.horizontalAccuracy > 0 && last.horizontalAccuracy <= 300 && dist > activeRadius + min(last.horizontalAccuracy, 80)
             let slcHighwayExit = last.horizontalAccuracy > 0 && last.horizontalAccuracy <= 1500 && dist > max(activeRadius * 3, 600)
             if normalExit || slcHighwayExit {
-                if isLockedByShortcut {
+                if isLocationLocked {
                     setActivityIfChanged(.stationary)
                     persistDiagnostics(force: false)
                     return
@@ -1786,10 +1952,10 @@ final class LocationEngine: ObservableObject {
                 let manualSwitchedToDifferentRule = isManualCheck && matchedNewRule != nil && matchedNewRule?.id != currentRule?.id
 
                 if (confirmedLeave || manualSwitchedToDifferentRule) && location.timestamp > stay.arrival {
-                    if isLockedByShortcut {
+                    if isLocationLocked {
                         if isManualCheck {
                             pendingManualCoarseCheckAt = nil
-                            recordDiagnosticEvent(kind: "手动定位跳过", detail: "当前处于快捷指令锁定状态，保持「\(stay.displayName)」")
+                            recordDiagnosticEvent(kind: "手动定位跳过", detail: "当前处于位置锁定状态，保持「\(stay.displayName)」")
                         }
                         continue
                     }
@@ -1917,7 +2083,7 @@ final class LocationEngine: ObservableObject {
             if visitAge >= -60, visitAge <= 20 * 60, nearOpenStay {
                 let decision = await driftGuard.evaluateDepartureEvent(
                     config: effectiveAntiDriftConfig,
-                    isLockedByShortcut: isLockedByShortcut,
+                    isLockedByShortcut: isLocationLocked,
                     hasOpenStay: openStay != nil,
                     classifier: classifier,
                     eventLabel: "CLVisit 离开",
@@ -1944,7 +2110,7 @@ final class LocationEngine: ObservableObject {
             let decision = await driftGuard.evaluateVisitArrival(
                 visit,
                 config: effectiveAntiDriftConfig,
-                isLockedByShortcut: isLockedByShortcut,
+                isLockedByShortcut: isLocationLocked,
                 referenceLocation: refLoc,
                 classifier: classifier,
                 now: visitEventTime(visit.arrivalDate)
@@ -1964,7 +2130,7 @@ final class LocationEngine: ObservableObject {
         if let stay = openStay, location.distance(from: stay.location) <= 200 {
             let decision = await driftGuard.evaluateDepartureEvent(
                 config: effectiveAntiDriftConfig,
-                isLockedByShortcut: isLockedByShortcut,
+                isLockedByShortcut: isLocationLocked,
                 hasOpenStay: true,
                 classifier: classifier,
                 eventLabel: "CLVisit 离开",
@@ -1989,7 +2155,7 @@ final class LocationEngine: ObservableObject {
         let decision = await driftGuard.evaluateVisitArrival(
             visit,
             config: effectiveAntiDriftConfig,
-            isLockedByShortcut: isLockedByShortcut,
+            isLockedByShortcut: isLocationLocked,
             referenceLocation: openStay?.location ?? currentLocation,
             classifier: classifier,
             now: visitEventTime(visit.departureDate)
@@ -2498,7 +2664,7 @@ final class LocationEngine: ObservableObject {
             guard let self else { return }
             let decision = await self.driftGuard.evaluateDepartureEvent(
                 config: self.effectiveAntiDriftConfig,
-                isLockedByShortcut: self.isLockedByShortcut,
+                isLockedByShortcut: self.isLocationLocked,
                 hasOpenStay: self.openStay != nil,
                 classifier: self.classifier,
                 eventLabel: "停留围栏离开"
@@ -2631,7 +2797,7 @@ final class LocationEngine: ObservableObject {
             guard let self else { return }
             let decision = await self.driftGuard.evaluateDepartureEvent(
                 config: self.effectiveAntiDriftConfig,
-                isLockedByShortcut: self.isLockedByShortcut,
+                isLockedByShortcut: self.isLocationLocked,
                 hasOpenStay: self.openStay != nil,
                 classifier: self.classifier,
                 eventLabel: "离开「\(rule.name)」围栏"
@@ -2674,7 +2840,7 @@ final class LocationEngine: ObservableObject {
     }
 
     private func restoreOpenStay() {
-        guard isRecording || isLockedByShortcut else { openStay = nil; return }
+        guard isRecording || isLocationLocked else { openStay = nil; return }
         // store.stays 按 arrival 降序存储；取出全部未结束停留后改为按到达时间升序排列。
         // 最新的一条作为当前 openStay，其余旧记录统一闭合到「下一条停留的到达时间」——
         // 闭合时间来自真实数据，而不是原来凭空写死的 arrival + 3 分钟（那会静默压扁历史停留时长）。
@@ -3502,32 +3668,41 @@ enum PendingTrackStore {
         return dir.appendingPathComponent("pending-track-v16.bin")
     }
 
-    private static let ioLock = NSLock()
+    private static let stateLock = NSLock()
+    /// 唯一写入者。编码和文件替换都只在这个串行队列里执行，写盘顺序永远等于快照交接顺序。
+    private static let ioQueue = DispatchQueue(label: "com.waytrace.ios16.pending-track", qos: .utility)
     /// 连续写入合并：定位回调高频落盘时只保留最后一次快照，
-    /// 避免每次 save 都在主线程做一遍 LZFSE 压缩 + 原子写盘。
+    /// 避免每次 save 都做一遍 LZFSE 压缩 + 原子写盘。
     private static var pendingSnapshot: [TrackPoint]?
-    private static var flushScheduled = false
+    private static var drainScheduled = false
 
     static func save(_ points: [TrackPoint]) {
-        ioLock.lock()
+        stateLock.lock()
         pendingSnapshot = points
-        let shouldSchedule = !flushScheduled
-        if shouldSchedule { flushScheduled = true }
-        ioLock.unlock()
-        guard shouldSchedule else { return }
-        DispatchQueue.global(qos: .utility).async { flushPending() }
+        stateLock.unlock()
+        enqueueDrainIfNeeded()
     }
 
-    private static func flushPending() {
+    private static func enqueueDrainIfNeeded() {
+        stateLock.lock()
+        let shouldDrain = pendingSnapshot != nil && !drainScheduled
+        if shouldDrain { drainScheduled = true }
+        // 入队也必须和「已调度」标志放在同一个临界区里。
+        // 否则并发调用者可能先把完成标记排进串行队列，后台任务会在 drain 真正入队前结束。
+        if shouldDrain { ioQueue.async { drainPending() } }
+        stateLock.unlock()
+    }
+
+    private static func drainPending() {
         while true {
-            ioLock.lock()
+            stateLock.lock()
             guard let snapshot = pendingSnapshot else {
-                flushScheduled = false
-                ioLock.unlock()
+                drainScheduled = false
+                stateLock.unlock()
                 return
             }
             pendingSnapshot = nil
-            ioLock.unlock()
+            stateLock.unlock()
 
             let dir = url.deletingLastPathComponent()
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -3535,11 +3710,30 @@ enum PendingTrackStore {
         }
     }
 
-    /// 立即同步落盘（退到后台 / 即将被系统挂起时用）。
-    /// `save` 只是把快照挂到 utility 队列异步合并，进程被挂起或杀掉时那次写盘可能根本没发生：
-    /// 磁盘上留着旧快照，重启后 `load()` 会把**已经写进轨迹段**的点再当成待写点补一遍，产生重复点。
-    static func flushNow() {
-        flushPending()
+    /// 退到后台 / 即将被系统挂起时请求刷新。
+    /// 不阻塞调用线程：编码和写盘仍只在 `ioQueue` 上执行，随后排队的完成标记保证
+    /// 正常结束前本次及此前排队的快照都已写完。到期回调不等待 I/O，只幂等结束后台任务。
+    @MainActor
+    static func requestFlushInBackground() {
+        enqueueDrainIfNeeded()
+
+        let taskLock = NSLock()
+        var taskID: UIBackgroundTaskIdentifier = .invalid
+        func endTask() {
+            taskLock.lock()
+            let current = taskID
+            taskID = .invalid
+            taskLock.unlock()
+            guard current != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(current)
+        }
+        taskID = UIApplication.shared.beginBackgroundTask(withName: "waytrace16.pending-track.flush") {
+            endTask()
+        }
+        // FIFO：此前排队的 drain 一定先完成。完成回调回到主线程结束后台任务。
+        ioQueue.async {
+            DispatchQueue.main.async { endTask() }
+        }
     }
 
     static func load() -> [TrackPoint] {

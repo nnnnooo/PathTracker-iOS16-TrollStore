@@ -406,7 +406,10 @@ struct StayDetailSheet: View {
                 let dayStays = store.stays(on: current.arrival)
                 // 与今天页时间线同一口径：照片时间落在某段交通里就归交通，落在停留的到达~离开区间内才归停留
                 let dayMoves = TimelineBuilder.moveSpans(chunks: store.chunks(on: current.arrival), stays: dayStays)
-                photos = await StintPhotoFetcher.shared.stayPhotoItems(for: current, among: dayStays, moves: dayMoves)
+                let items = await StintPhotoFetcher.shared.stayPhotoItems(for: current, among: dayStays, moves: dayMoves)
+                // 任务被取消后仍可能拿到旧结果，不能再写回状态覆盖新一轮任务。
+                guard !Task.isCancelled else { return }
+                photos = items
             }
         }
     }
@@ -1508,13 +1511,21 @@ struct StayChangePlaceSheet: View {
         }
     }
 
-    // MARK: - 补录模式：附近位置地图（不画当前选中点的气泡指针）
+    // MARK: - 补录模式：地图选点（轻点商户 / 长按任意位置落点 + 全屏）
 
-    /// 补录时没有"当前停留"这个锚点，所以顶部不显示「所选地点 + 气泡指针 + 半径圈」，
-    /// 改成一整块把附近的历史停留/地点规则都标出来的地图：点一下直接选中，不弹 callout。
-    /// 这样像「某某路某号」这种只存在于自己足迹里、地图 POI 搜不到的地点也能直接补录。
+    /// 补录时没有"当前停留"这个锚点，所以顶部**不显示**「所选地点 + 气泡指针」那套卡片头部：
+    /// 用户真正选过点之前标题是「附近的位置」，选过之后才浮出所选地点卡片。
+    /// 地图本身直接复用「更改地点」模式的 `RondPOIPickerMKMapView` + 右上角全屏
+    /// `MapPOIPickerSheet`：轻点商户、长按任意位置落点都能建点。
     private var newPlaceMapSection: some View {
         let info = selectedRuleInfo
+        let originSub = [stay.cityDistrictText ?? stay.city, stay.district == nil ? stay.region : nil]
+            .compactMap { $0?.nilIfEmpty }
+            .removingDuplicates()
+            .joined(separator: " ")
+        let matchedRule = store.placeRule(for: stay)
+        let ruleCircleCenter = matchedRule?.coordinate ?? stay.coordinate
+        let ruleCircleRadius = matchedRule?.radius ?? 150
         return VStack(alignment: .leading, spacing: 8) {
             Text(hasExplicitSelection ? "所选地点" : "附近的位置")
                 .font(.footnote.weight(.medium))
@@ -1530,14 +1541,24 @@ struct StayChangePlaceSheet: View {
                                 .font(.headline)
                                 .foregroundColor(.primary)
                                 .lineLimit(1)
-                            Text(info.isActive ? "活跃地点 · \(info.visits) 次到访" : "\(info.visits) 次到访")
-                                .font(.caption.monospacedDigit())
-                                .foregroundColor(.secondary)
+                            if isInlineMapLookingUp {
+                                Text("正在获取所选位置地址…")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            } else {
+                                Text(info.isActive ? "活跃地点 · \(info.visits) 次到访" : "\(info.visits) 次到访")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundColor(.secondary)
+                            }
                         }
                         Spacer()
-                        Image(systemName: "checkmark")
-                            .font(.body.weight(.semibold))
-                            .foregroundColor(.accentColor)
+                        if isInlineMapLookingUp {
+                            ProgressView().scaleEffect(0.8)
+                        } else {
+                            Image(systemName: "checkmark")
+                                .font(.body.weight(.semibold))
+                                .foregroundColor(.accentColor)
+                        }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
@@ -1545,19 +1566,55 @@ struct StayChangePlaceSheet: View {
                     Divider()
                 }
 
-                NearbyPlacesMapView(
-                    origin: stay.coordinate,
-                    candidates: cachedAllPlaces,
-                    selectedID: hasExplicitSelection ? selected.id : nil,
-                    onSelect: { picked in
-                        Haptics.selection()
-                        selected = picked
-                        hasExplicitSelection = true
+                // 内嵌可缩放、可直接点选商户或长按落点的交互小地图 + 右上角一键全屏按钮
+                ZStack(alignment: .topTrailing) {
+                    RondPOIPickerMKMapView(
+                        originCoordinate: stay.coordinate,
+                        originTitle: stay.displayName,
+                        originSubtitle: originSub,
+                        originRadius: ruleCircleRadius,
+                        circleCenter: ruleCircleCenter,
+                        onLookupStart: {
+                            isInlineMapLookingUp = true
+                        },
+                        onSelect: { picked in
+                            isInlineMapLookingUp = false
+                            selected = picked
+                            hasExplicitSelection = true
+                        }
+                    )
+                    .frame(height: 260)
+
+                    NavigationLink {
+                        MapPOIPickerSheet(
+                            stay: stay,
+                            currentRadius: ruleCircleRadius,
+                            circleCenter: ruleCircleCenter,
+                            isPushed: true
+                        ) { picked in
+                            isInlineMapLookingUp = false
+                            selected = picked
+                            hasExplicitSelection = true
+                            Haptics.selection()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.caption2.weight(.bold))
+                            Text("全屏")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundColor(.primary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .shadow(color: .black.opacity(0.14), radius: 4, y: 2)
                     }
-                )
-                .frame(height: 260)
+                    .buttonStyle(.plain)
+                    .padding(10)
+                }
                 .overlay(alignment: .bottomLeading) {
-                    Text("点一下地图上的位置直接选中 · 也可以在下方搜索")
+                    Text("轻点地图商户 · 长按任意位置落点")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundColor(.primary.opacity(0.85))
                         .padding(.horizontal, 9)

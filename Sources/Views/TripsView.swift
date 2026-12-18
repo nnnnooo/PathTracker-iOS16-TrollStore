@@ -117,18 +117,6 @@ struct TripsView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     AppStoreHeaderBar(title: "旅程") {
-                        Button {
-                            Haptics.selection()
-                            activeSheet = .tripsCalendar
-                        } label: {
-                            Image(systemName: "calendar")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundColor(.accentColor)
-                                .frame(width: 36, height: 36)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("旅程日历")
-
                         TripsPlusMenuButton(
                             discoveredCount: discovered.count,
                             canMergeTrips: savedTripsCount >= 2,
@@ -137,6 +125,18 @@ struct TripsView: View {
                             onMergeTrips: { activeSheet = .mergeTrips },
                             onNewRecording: { activeSheet = .newRecording }
                         )
+
+                        Button {
+                            Haptics.selection()
+                            activeSheet = .tripsCalendar
+                        } label: {
+                            Image(systemName: "calendar")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundColor(.accentColor)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("旅程日历")
 
                         ProfileToolbarButton(showingSettings: $showingSettings, avatarSize: 34)
                     }
@@ -3043,7 +3043,15 @@ struct NewRecordingSheet: View {
 
             Spacer(minLength: 0)
         }
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            // 毛玻璃 + 只清容器底色。不能用 WaySheetMediumEnforcer：它会把 detents 强制成
+            // [.medium()]，340pt 的固定高度会被改掉（用户可见行为变化）。
+            // 不清容器底色的话，iOS 16.0/16.1 的系统实色底会把模糊完全盖住。
+            WayFrostedSheetBackground()
+                .ignoresSafeArea()
+            WaySheetClearBackgroundEnforcer().allowsHitTesting(false)
+        }
         .presentationDetents([.height(340), .medium])
         .presentationDragIndicator(.visible)
     }
@@ -4664,11 +4672,7 @@ private struct TripsPlusMenuButton: View {
             }
             .disabled(engine.activeTripID != nil)
         } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 19, weight: .semibold))
-                .foregroundColor(.accentColor)
-                .frame(width: 36, height: 36)
-                .contentShape(Rectangle())
+            WayToolbarPlusLabel()
         }
         .accessibilityLabel("新建、发现或合并旅程")
     }

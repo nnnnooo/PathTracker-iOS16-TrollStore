@@ -37,6 +37,13 @@ final class DataStore: ObservableObject {
     /// `chunks` 的变更计数（用法同 `tripsRevision`）：停留详情页用它判断「当天的交通段变了，照片归属要重算」。
     private(set) var chunksRevision: Int = 0
 
+    /// `replaceChunk` 拆分留下的「原切片 ID → 拆分后的新切片 ID」。
+    /// 异步出行方式分类会把一个切片拆成多段并全部换成新 ID；只认原 ID 的视图会把仍在的行程误判成已删除。
+    /// 只在内存里维护：需要追溯旧 ID 的只有本次运行期间已经打开的视图，重启后不存在这种场景。
+    private var chunkSuccessors: [UUID: [UUID]] = [:]
+    /// `chunkSuccessors` 的写入顺序，用来在条目过多时淘汰最早的映射。
+    private var chunkSuccessorOrder: [UUID] = []
+
     private var cachedDayChunks: [Date: [TrackChunk]] = [:]
     private var cachedDayStays: [Date: [Stay]] = [:]
     @Published private(set) var privacyZones: [PrivacyZone] = []
@@ -47,6 +54,9 @@ final class DataStore: ObservableObject {
 
     private var db: OpaquePointer?
     let dbURL: URL
+    /// 备份恢复 / 合并会连续写多张表并重载内存。同一时刻只允许一个这样的流程，
+    /// 否则两个流程会互相覆盖内存快照，甚至在同一个数据库连接上交错开启事务。
+    private var isBackupMutationInProgress = false
 
     init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -204,12 +214,144 @@ final class DataStore: ObservableObject {
         return false
     }
 
+    /// 合并恢复时「本机进行中停留 → 备份中同地点的未结束停留」的处理结果。
+    /// 候选停留故意不提前入库：接续事务失败时它仍不存在，下次合并可以重新识别并重试。
+    private struct StayContinuationResult {
+        let continuedStayID: UUID?
+        let remainingBackupOpenStays: [Stay]
+        let failed: Bool
+    }
+
+    /// 判断备份中的未结束停留能否与本机进行中的停留接续。
+    private func canContinueStay(_ localOpen: Stay, _ backupOpen: Stay) -> Bool {
+        let sameRule: Bool = {
+            if let r1 = placeRule(for: localOpen), let r2 = placeRule(for: backupOpen) {
+                return r1.id == r2.id
+            }
+            return false
+        }()
+        let sameName = PlaceMatch.sameName(localOpen, backupOpen)
+        let dist = localOpen.location.distance(from: backupOpen.location)
+        let gap = localOpen.arrival.timeIntervalSince(backupOpen.departure ?? backupOpen.arrival)
+        // 同名也必须受距离约束，否则两个同名但相距很远的地点会被当成同一地点接续。
+        return (sameRule || (sameName && dist <= PlaceMatch.mergeSameNameRadius) || dist <= 120)
+            && abs(gap) <= 15 * 60
+    }
+
+    /// 在同一个 SQLite 事务内完成「删除本机 open + 写入接续记录 + 清理漂移轨迹」。
+    /// 任一步失败都会 ROLLBACK；只有 COMMIT 成功后才一次性更新内存。
+    /// 接续不是用户删除，因此绝不能调用 `DeletedPhotoVisits.remember`。
+    private func commitStayContinuation(
+        localID: UUID,
+        merged: Stay,
+        jitterChunkIDs: Set<UUID>
+    ) -> Bool {
+        guard localID != merged.id else { return false }
+        // 候选必须仍然不存在。并发写入已让同一 ID 落地时宁可放弃接续，也不覆盖已有记录。
+        guard !stays.contains(where: { $0.id == merged.id }) else { return false }
+
+        let committed = runTransaction { db in
+            // 候选必须仍然不存在。不能只查内存：数据库与内存若因旧版本的部分写入而分叉，
+            // `writeStayRow` 的 INSERT OR REPLACE 会静默覆盖库里已有的记录。
+            var existsStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT 1 FROM stays WHERE id = ? LIMIT 1;", -1, &existsStmt, nil) == SQLITE_OK else {
+                return false
+            }
+            bindText(existsStmt, 1, merged.id.uuidString)
+            let existsResult = sqlite3_step(existsStmt)
+            sqlite3_finalize(existsStmt)
+            // 只有 SQLITE_DONE 能证明「确实没有这条记录」。
+            // BUSY / IOERR 等错误也必须失败，否则后面的 INSERT OR REPLACE 可能覆盖已有记录。
+            guard existsResult == SQLITE_DONE else { return false }
+
+            var stayStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(
+                db,
+                "DELETE FROM stays WHERE id = ? AND departure IS NULL;",
+                -1,
+                &stayStmt,
+                nil
+            ) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(stayStmt) }
+            bindText(stayStmt, 1, localID.uuidString)
+            // 等待期间本机停留可能已被定位引擎闭合或删除；此时必须整步回滚。
+            guard sqlite3_step(stayStmt) == SQLITE_DONE, sqlite3_changes(db) == 1 else { return false }
+
+            guard writeStayRow(merged, db: db) else { return false }
+
+            guard !jitterChunkIDs.isEmpty else { return true }
+            var chunkStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "DELETE FROM track_chunks WHERE id = ?;", -1, &chunkStmt, nil) == SQLITE_OK else {
+                return false
+            }
+            defer { sqlite3_finalize(chunkStmt) }
+            for id in jitterChunkIDs {
+                sqlite3_reset(chunkStmt)
+                bindText(chunkStmt, 1, id.uuidString)
+                guard sqlite3_step(chunkStmt) == SQLITE_DONE, sqlite3_changes(db) == 1 else { return false }
+            }
+            return true
+        }
+        guard committed else { return false }
+
+        var nextStays = stays
+        nextStays.removeAll { $0.id == localID }
+        nextStays.append(merged)
+        stays = nextStays.sorted { $0.arrival > $1.arrival }
+        if !jitterChunkIDs.isEmpty {
+            chunks.removeAll { jitterChunkIDs.contains($0.id) }
+        }
+        return true
+    }
+
+    /// 从所有备份 open 候选里选出第一个真正匹配的记录并原子接续。
+    /// 失败时本机 open、候选和漂移轨迹都保持事务前状态。
+    private func resolveStayContinuation(
+        backupOpenStays: [Stay],
+        existingStayIDs: Set<UUID>,
+        existingChunkIDs: Set<UUID>
+    ) -> StayContinuationResult {
+        let candidates = backupOpenStays.sorted {
+            if $0.arrival != $1.arrival { return $0.arrival > $1.arrival }
+            return $0.id.uuidString < $1.id.uuidString
+        }
+        guard let localOpen = stays
+            .filter({ $0.departure == nil && existingStayIDs.contains($0.id) })
+            .max(by: {
+                if $0.arrival != $1.arrival { return $0.arrival < $1.arrival }
+                return $0.id.uuidString < $1.id.uuidString
+            }) else {
+            return StayContinuationResult(continuedStayID: nil, remainingBackupOpenStays: candidates, failed: false)
+        }
+        guard let backupOpen = candidates.first(where: { canContinueStay(localOpen, $0) }) else {
+            return StayContinuationResult(continuedStayID: nil, remainingBackupOpenStays: candidates, failed: false)
+        }
+
+        let closedAt = backupOpen.departure ?? localOpen.arrival
+        var merged = backupOpen
+        merged.arrival = min(backupOpen.arrival, localOpen.arrival)
+        merged.departure = nil
+        // 夹在两段同一地点之间的极短（<100m）开机漂移轨迹也放进同一个事务。
+        let jitterChunkIDs = Set(chunks.filter {
+            existingChunkIDs.contains($0.id)
+                && $0.distance < 100
+                && $0.startDate >= closedAt.addingTimeInterval(-120)
+                && $0.endDate <= localOpen.arrival.addingTimeInterval(180)
+        }.map(\.id))
+        let remaining = candidates.filter { $0.id != backupOpen.id }
+        guard commitStayContinuation(localID: localOpen.id, merged: merged, jitterChunkIDs: jitterChunkIDs) else {
+            return StayContinuationResult(continuedStayID: nil, remainingBackupOpenStays: remaining, failed: true)
+        }
+        return StayContinuationResult(continuedStayID: backupOpen.id, remainingBackupOpenStays: remaining, failed: false)
+    }
+
     /// 是否已完成首次冷启动加载。仅首次加载时，sanitize 逻辑在真正删改数据前会先留一份自动快照。
     private var hasPerformedInitialReload = false
 
     func reloadAll() {
         let isInitialLaunch = !hasPerformedInitialReload
         hasPerformedInitialReload = true
+        invalidateChunkSuccessors()
         self.chunks = fetchAllChunksFromDB()
         sanitizeCorruptedChunks()
         self.stays = fetchAllStaysFromDB()
@@ -1202,6 +1344,15 @@ final class DataStore: ObservableObject {
     }
 
     func restoreBackup(from sourceURL: URL) -> (success: Bool, errorMessage: String?) {
+        guard !isBackupMutationInProgress else {
+            return (false, "已有备份恢复或合并正在进行，请等待当前操作结束后再试。")
+        }
+        isBackupMutationInProgress = true
+        defer { isBackupMutationInProgress = false }
+        return performRestoreBackup(from: sourceURL)
+    }
+
+    private func performRestoreBackup(from sourceURL: URL) -> (success: Bool, errorMessage: String?) {
         let accessed = sourceURL.startAccessingSecurityScopedResource()
         defer { if accessed { sourceURL.stopAccessingSecurityScopedResource() } }
 
@@ -1274,6 +1425,12 @@ final class DataStore: ObservableObject {
     /// Merge records from a backup SQLite into the current database without overwriting today's/existing data.
     /// Automatically closes stale `departure == NULL` stays from the backup if newer local data exists.
     func mergeBackup(from sourceURL: URL) -> (success: Bool, summary: String) {
+        guard !isBackupMutationInProgress else {
+            return (false, "已有备份恢复或合并正在进行，请等待当前操作结束后再试。")
+        }
+        isBackupMutationInProgress = true
+        defer { isBackupMutationInProgress = false }
+
         let accessed = sourceURL.startAccessingSecurityScopedResource()
         defer { if accessed { sourceURL.stopAccessingSecurityScopedResource() } }
 
@@ -1403,7 +1560,11 @@ final class DataStore: ObservableObject {
             }
         }
         sqlite3_finalize(stmt)
-        if !addedStays.isEmpty, !insertStaysBatch(addedStays) { writeFailed = true }
+        // 备份中原本未结束的停留先不写入：它们可能要与本机进行中的停留原子接续。
+        // 提前入库会让接续事务失败后无法重试（下次合并会把它们当成已有记录跳过）。
+        let backupOpenStays = addedStays.filter { backupOpenIDs.contains($0.id) }
+        let regularStays = addedStays.filter { !backupOpenIDs.contains($0.id) }
+        if !regularStays.isEmpty, !insertStaysBatch(regularStays) { writeFailed = true }
 
         // 3. Read & merge trips
         var addedTripsCount = 0
@@ -1464,7 +1625,9 @@ final class DataStore: ObservableObject {
         // 5. 用刚恢复的 PlaceRule / 常用地点，补全合并前本机刚记录但尚未命名的停留点
         //    用户手动选过类型或改过名的停留（isUserLabeled）一律跳过：合并恢复不能把手动校对过的类型改回规则里的类型
         var retaggedLocal: [Stay] = []
-        let namedIndex = NamedPlaceIndex(stays: stays, placeRules: placeRules)
+        // 备份 open 候选尚未入库，但仍要参与补名：否则会丢掉旧逻辑里
+        // 「候选的自定义名称给 80 米内未命名本地停留补名」这一层信息。
+        let namedIndex = NamedPlaceIndex(stays: stays + backupOpenStays, placeRules: placeRules)
         for stay in stays where existingStayIDs.contains(stay.id) && stay.customName == nil && !stay.isUserLabeled {
             var copy = stay
             applyKnownName(to: &copy, namedIndex: namedIndex)
@@ -1474,47 +1637,19 @@ final class DataStore: ObservableObject {
         }
         if !retaggedLocal.isEmpty, !updateStaysBatch(retaggedLocal) { writeFailed = true }
 
-        // 6. 若本机正在进行的停留点与备份中原本未结束的停留点属于同一地点，自动无缝接续为同一条停留
-        var continuedStayID: UUID?
-        if let localOpen = stays.first(where: { $0.departure == nil && existingStayIDs.contains($0.id) }),
-           var backupOpen = stays.first(where: { backupOpenIDs.contains($0.id) }) {
-            let sameRule: Bool = {
-                if let r1 = placeRule(for: localOpen), let r2 = placeRule(for: backupOpen) {
-                    return r1.id == r2.id
-                }
-                return false
-            }()
-            let sameName = PlaceMatch.sameName(localOpen, backupOpen)
-            let dist = localOpen.location.distance(from: backupOpen.location)
-            let gap = localOpen.arrival.timeIntervalSince(backupOpen.departure ?? backupOpen.arrival)
-            // 同名也必须受距离约束，否则两个同名但相距很远的地点会被当成同一地点接续。
-            if (sameRule || (sameName && dist <= PlaceMatch.mergeSameNameRadius) || dist <= 120) && abs(gap) <= 15 * 60 {
-                let closedAt = backupOpen.departure ?? localOpen.arrival
-                backupOpen.arrival = min(backupOpen.arrival, localOpen.arrival)
-                backupOpen.departure = nil
-                // 顺序很关键：必须先删掉本机那条、再写回接续后的那条。
-                // 反过来（先 upsert）会在 localOpen 仍在内存里时触发 sanitizeOverlappingStays，
-                // 两条都未闭合的停留互相截断/删除，接续结果直接丢失。
-                // 写入用 notify: false，跳过 sanitize，交给下面的全量 sanitize 统一处理。
-                guard deleteStay(id: localOpen.id) else { return (false, "合并恢复失败：无法移除本机进行中的停留记录。") }
-                guard upsertStay(backupOpen, notify: false) else {
-                    // 写回接续记录失败时，本机那条「进行中」停留已经被删掉了：
-                    // 必须原样写回，否则它会永久丢失（库里和内存里都没有了）。
-                    _ = upsertStay(localOpen, notify: false)
-                    return (false, "合并恢复失败：无法写回接续后的停留记录。")
-                }
-                continuedStayID = backupOpen.id
-                // 顺便清理夹在两段同一地点之间的极短（<100m）开机漂移轨迹
-                let jitterChunks = chunks.filter {
-                    existingChunkIDs.contains($0.id) &&
-                    $0.distance < 100 &&
-                    $0.startDate >= closedAt.addingTimeInterval(-120) &&
-                    $0.endDate <= localOpen.arrival.addingTimeInterval(180)
-                }
-                for c in jitterChunks {
-                    if !deleteChunk(id: c.id) { writeFailed = true }
-                }
-            }
+        // 6. 若本机正在进行的停留点与备份中原本未结束的停留点属于同一地点，自动无缝接续为同一条停留。
+        // 「删本机 open + 写接续记录 + 清理漂移轨迹」在同一个 SQLite 事务内完成；
+        // 失败时三者全部回滚，匹配候选也保持未入库，下一次合并可以重试。
+        let continuation = resolveStayContinuation(
+            backupOpenStays: backupOpenStays,
+            existingStayIDs: existingStayIDs,
+            existingChunkIDs: existingChunkIDs
+        )
+        let continuedStayID = continuation.continuedStayID
+        if continuation.failed { writeFailed = true }
+        if !continuation.remainingBackupOpenStays.isEmpty,
+           !insertStaysBatch(continuation.remainingBackupOpenStays) {
+            writeFailed = true
         }
 
         // 6.5 修复跨天幽灵停留：备份中原本未结束、且没有和本机正在进行停留接续的停留，
@@ -1523,13 +1658,19 @@ final class DataStore: ObservableObject {
         if let continuedStayID { staleIDs.remove(continuedStayID) }
         closeStaleRestoredOpenStays(exportedAt: backupExportedAt, stayIDs: staleIDs)
 
-        sanitizeOverlappingStays()
+        // 接续事务失败时不能再用全量清理补偿：它可能截断或删除本机 open，破坏“失败即保留”的语义。
+        if !continuation.failed {
+            sanitizeOverlappingStays()
+        }
         Task { await StintPhotoFetcher.shared.invalidateCaches() }
 
         // 7. 同步恢复/合并辅助状态（省市县、签证、出入境章、此生必去、个人资料等）
         let extras = restoreAuxiliaryStateFromDB(from: srcDB, merge: true)
         let extraText = extras.isEmpty ? "" : "，并恢复了 \(extras.joined(separator: "、"))"
         if writeFailed {
+            if continuation.failed {
+                return (false, "正在进行的停留接续写入失败，本机进行中停留已保留；其余合并内容可能只写入了一部分。请用恢复前自动生成的快照回退后重试。")
+            }
             return (false, "合并恢复未完全成功：部分记录写入数据库失败，本机数据可能不完整。请重试或改用完整恢复。")
         }
         return (true, "合并恢复完成：保留了本机已有记录，新增 \(addedChunks.count) 段轨迹、\(addedStays.count) 个地点、\(addedTripsCount) 段旅程\(extraText)。")
@@ -1655,6 +1796,12 @@ final class DataStore: ObservableObject {
         dateRange: ClosedRange<Date>? = nil,
         onProgress: @escaping @MainActor (Double, String) -> Void
     ) async -> (success: Bool, errorMessage: String?) {
+        guard !isBackupMutationInProgress else {
+            return (false, "已有备份恢复或合并正在进行，请等待当前操作结束后再试。")
+        }
+        isBackupMutationInProgress = true
+        defer { isBackupMutationInProgress = false }
+
         if scope == .all && dateRange == nil {
             onProgress(0.10, "正在校验备份数据库…")
             await Task.yield()
@@ -1663,7 +1810,8 @@ final class DataStore: ObservableObject {
             onProgress(0.40, "正在替换并重载本地数据…")
             await Task.yield()
 
-            let result = restoreBackup(from: sourceURL)
+            // 外层异步入口已经持有重入保护，这里必须调用不带保护的实现。
+            let result = performRestoreBackup(from: sourceURL)
             if result.success {
                 onProgress(1.0, "覆盖恢复完成")
             }
@@ -1714,6 +1862,12 @@ final class DataStore: ObservableObject {
         dateRange: ClosedRange<Date>? = nil,
         onProgress: @escaping @MainActor (Double, String) -> Void
     ) async -> (success: Bool, summary: String) {
+        guard !isBackupMutationInProgress else {
+            return (false, "已有备份恢复或合并正在进行，请等待当前操作结束后再试。")
+        }
+        isBackupMutationInProgress = true
+        defer { isBackupMutationInProgress = false }
+
         guard !scope.isEmpty else {
             return (false, "请至少选择一项需要恢复的数据类别。")
         }
@@ -1882,14 +2036,18 @@ final class DataStore: ObservableObject {
             }
         }
 
-        // 3. 分批写入停留记录
-        if !payload.stays.isEmpty {
-            let totalStays = payload.stays.count
+        // 3. 分批写入停留记录。
+        // 备份中原本未结束的停留先不写入：它们可能要与本机进行中的停留原子接续。
+        // 提前入库会让接续事务失败后无法重试（下次合并会把它们当成已有记录跳过）。
+        let backupOpenStays = payload.stays.filter { payload.backupOpenIDs.contains($0.id) }
+        let regularStays = payload.stays.filter { !payload.backupOpenIDs.contains($0.id) }
+        if !regularStays.isEmpty {
+            let totalStays = regularStays.count
             let batchSize = 400
             var offset = 0
             while offset < totalStays {
                 let end = min(offset + batchSize, totalStays)
-                if !insertStaysBatch(Array(payload.stays[offset..<end])) { writeFailed = true }
+                if !insertStaysBatch(Array(regularStays[offset..<end])) { writeFailed = true }
                 offset = end
                 let frac = 0.60 + 0.25 * (Double(offset) / Double(totalStays))
                 onProgress(frac, "正在写入停留记录（\(offset)/\(totalStays)）…")
@@ -1914,7 +2072,9 @@ final class DataStore: ObservableObject {
         onProgress(0.92, "正在校验地点规则与状态…")
         await Task.yield()
         var retaggedLocal: [Stay] = []
-        let namedIndex = NamedPlaceIndex(stays: stays, placeRules: placeRules)
+        // 备份 open 候选尚未入库，但仍要参与补名：否则会丢掉旧逻辑里
+        // 「候选的自定义名称给 80 米内未命名本地停留补名」这一层信息。
+        let namedIndex = NamedPlaceIndex(stays: stays + backupOpenStays, placeRules: placeRules)
         // 用户手动选过类型或改过名的停留（isUserLabeled）一律跳过：合并恢复不能把手动校对过的类型改回规则里的类型
         for stay in stays where existingStayIDs.contains(stay.id) && stay.customName == nil && !stay.isUserLabeled {
             var copy = stay
@@ -1927,45 +2087,27 @@ final class DataStore: ObservableObject {
             writeFailed = true
         }
 
-        var continuedStayID: UUID?
-        if let localOpen = stays.first(where: { $0.departure == nil && existingStayIDs.contains($0.id) }),
-           var backupOpen = stays.first(where: { payload.backupOpenIDs.contains($0.id) }) {
-            let sameRule: Bool = {
-                if let r1 = placeRule(for: localOpen), let r2 = placeRule(for: backupOpen) {
-                    return r1.id == r2.id
-                }
-                return false
-            }()
-            let sameName = PlaceMatch.sameName(localOpen, backupOpen)
-            let dist = localOpen.location.distance(from: backupOpen.location)
-            let gap = localOpen.arrival.timeIntervalSince(backupOpen.departure ?? backupOpen.arrival)
-            // 同名也必须受距离约束，否则两个同名但相距很远的地点会被当成同一地点接续。
-            if (sameRule || (sameName && dist <= PlaceMatch.mergeSameNameRadius) || dist <= 120) && abs(gap) <= 15 * 60 {
-                let closedAt = backupOpen.departure ?? localOpen.arrival
-                backupOpen.arrival = min(backupOpen.arrival, localOpen.arrival)
-                backupOpen.departure = nil
-                // 顺序很关键：必须先删掉本机那条、再写回接续后的那条。
-                // 反过来（先 upsert）会在 localOpen 仍在内存里时触发 sanitizeOverlappingStays，
-                // 两条都未闭合的停留互相截断/删除，接续结果直接丢失。
-                if !deleteStay(id: localOpen.id) { writeFailed = true }
-                if !upsertStay(backupOpen, notify: false) { writeFailed = true }
-                continuedStayID = backupOpen.id
-                let jitterChunks = chunks.filter {
-                    existingChunkIDs.contains($0.id) &&
-                    $0.distance < 100 &&
-                    $0.startDate >= closedAt.addingTimeInterval(-120) &&
-                    $0.endDate <= localOpen.arrival.addingTimeInterval(180)
-                }
-                for c in jitterChunks {
-                    if !deleteChunk(id: c.id) { writeFailed = true }
-                }
-            }
+        // 「删本机 open + 写接续记录 + 清理漂移轨迹」在同一个 SQLite 事务内完成；
+        // 失败时三者全部回滚，匹配候选也保持未入库，下一次合并可以重试。
+        let continuation = resolveStayContinuation(
+            backupOpenStays: backupOpenStays,
+            existingStayIDs: existingStayIDs,
+            existingChunkIDs: existingChunkIDs
+        )
+        let continuedStayID = continuation.continuedStayID
+        if continuation.failed { writeFailed = true }
+        if !continuation.remainingBackupOpenStays.isEmpty,
+           !insertStaysBatch(continuation.remainingBackupOpenStays) {
+            writeFailed = true
         }
 
         var staleIDs = payload.backupOpenIDs
         if let continuedStayID { staleIDs.remove(continuedStayID) }
         closeStaleRestoredOpenStays(exportedAt: payload.exportedAt, stayIDs: staleIDs)
-        sanitizeOverlappingStays()
+        // 接续事务失败时不能再用全量清理补偿：它可能截断或删除本机 open，破坏“失败即保留”的语义。
+        if !continuation.failed {
+            sanitizeOverlappingStays()
+        }
         Task { await StintPhotoFetcher.shared.invalidateCaches() }
 
         onProgress(0.96, "正在同步省市县与辅助数据…")
@@ -1974,6 +2116,9 @@ final class DataStore: ObservableObject {
         let extraText = extras.isEmpty ? "" : "，并恢复了 \(extras.joined(separator: "、"))"
         if writeFailed {
             onProgress(1.0, "写入未完全成功")
+            if continuation.failed {
+                return (false, "正在进行的停留接续写入失败，本机进行中停留已保留；其余恢复内容可能只写入了一部分。请到「设置 → 本地备份与恢复 → 本地快照」用恢复前自动生成的快照回退后重试。")
+            }
             return (false, "恢复过程中有部分数据写入失败（常见原因：磁盘空间不足、数据库被占用或备份文件字段异常），所选范围可能只写入了一部分。请到「设置 → 本地备份与恢复 → 本地快照」用恢复前自动生成的快照回退后重试。")
         }
         onProgress(1.0, "合并恢复完成")
@@ -2421,7 +2566,60 @@ final class DataStore: ObservableObject {
         map[id] = nil
         for chunk in newChunks { map[chunk.id] = chunk }
         chunks = map.values.sorted { $0.startDate < $1.startDate }
+        recordChunkSuccessors(of: id, with: newChunks.map(\.id))
         return true
+    }
+
+    /// 记录一次拆分产生的后继关系，并淘汰过早的映射。
+    private func recordChunkSuccessors(of id: UUID, with successorIDs: [UUID]) {
+        let ids = successorIDs.filter { $0 != id }
+        guard !ids.isEmpty else { return }
+        chunkSuccessors[id] = ids
+        chunkSuccessorOrder.removeAll { $0 == id }
+        chunkSuccessorOrder.append(id)
+        // 上限只是防止长时间录制后无限增长；被淘汰的只会是很早以前的拆分，
+        // 那时已经不可能还有视图拿着旧 ID 在等结果。
+        let limit = 512
+        guard chunkSuccessorOrder.count > limit else { return }
+        let overflow = chunkSuccessorOrder.prefix(chunkSuccessorOrder.count - limit)
+        for root in overflow { chunkSuccessors[root] = nil }
+        chunkSuccessorOrder.removeFirst(overflow.count)
+    }
+
+    /// 作废全部拆分映射。轨迹被整体替换后旧 ID 可能在新数据里重新出现，
+    /// 但那已经不是本机那次拆分的后继，继续沿用会把无关切片当成后继。
+    private func invalidateChunkSuccessors() {
+        chunkSuccessors.removeAll(keepingCapacity: true)
+        chunkSuccessorOrder.removeAll(keepingCapacity: true)
+    }
+
+    /// 某个切片现在对应的、确实存在的切片。
+    /// 沿拆分链一路走到末端，中间 ID 不存在也照样展开（它自己可能又被拆过）：
+    /// - 没被拆过 → 它本身，不存在就是空数组；
+    /// - 被拆过 → 返回后继链末端的现存切片；链上某个中间 ID 因撤销 / 导入重新出现时，
+    ///   它自己已被再拆过，所以不能再把这个过时的中间段算进来；
+    /// - 整条后继链一个都没找到 → 退回仍存在的本体（撤销把原切片写回、拆分段全部删除）；
+    /// - 本体和后继都不存在 → 空数组。
+    func successorChunks(of id: UUID, in current: [TrackChunk]) -> [TrackChunk] {
+        let byID = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
+        var added: Set<UUID> = []
+        var expanded: Set<UUID> = []
+
+        func collect(_ node: UUID) -> [TrackChunk] {
+            // 每个 ID 只展开一次，拆分关系成环时在这里停下。
+            guard expanded.insert(node).inserted else { return [] }
+            var found: [TrackChunk] = []
+            for successor in chunkSuccessors[node] ?? [] {
+                found.append(contentsOf: collect(successor))
+            }
+            // 后继链一个都没找到时才退回本体。
+            if found.isEmpty, let hit = byID[node], added.insert(node).inserted {
+                found.append(hit)
+            }
+            return found
+        }
+
+        return collect(id)
     }
 
     func updateChunkMode(id: UUID, mode: MovementMode) {
@@ -2865,6 +3063,7 @@ final class DataStore: ObservableObject {
         // 内存状态与独立存储保持不动，避免"UI 已清空但重启后数据复活"。
         guard cleared else { return false }
         DeletedPhotoVisits.clear()
+        invalidateChunkSuccessors()
         chunks = []
         stays = []
         trips = []
@@ -2974,6 +3173,7 @@ final class DataStore: ObservableObject {
         var removedTrips = 0
 
         if scope.contains(.tracks) {
+            invalidateChunkSuccessors()
             if let range = dateRange {
                 let before = chunks.count
                 chunks.removeAll { $0.endDate >= range.lowerBound && $0.startDate <= range.upperBound }

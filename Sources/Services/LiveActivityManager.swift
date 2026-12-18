@@ -81,6 +81,7 @@ final class LiveActivityManager: ObservableObject {
             engine.$isEnabled.map { _ in () }.eraseToAnyPublisher(),
             engine.$pausedUntil.map { _ in () }.eraseToAnyPublisher(),
             engine.$isLockedByShortcut.map { _ in () }.eraseToAnyPublisher(),
+            engine.$isLockedByWiFi.map { _ in () }.eraseToAnyPublisher(),
             engine.$isCharging.map { _ in () }.eraseToAnyPublisher(),
             engine.$chargingLockSuppressed.map { _ in () }.eraseToAnyPublisher(),
             engine.$antiDriftConfig.map { _ in () }.eraseToAnyPublisher(),
@@ -168,7 +169,7 @@ final class LiveActivityManager: ObservableObject {
         let info = ActivityAuthorizationInfo()
         isSupported = info.areActivitiesEnabled
 
-        let shouldShowActivity = engine.map { $0.isRecording || ($0.isEnabled && $0.isLockedByShortcut) } ?? false
+        let shouldShowActivity = engine.map { $0.isRecording || ($0.isEnabled && $0.isLocationLocked) } ?? false
         guard isEnabled, shouldShowActivity, info.areActivitiesEnabled else {
             endAll()
             return
@@ -196,13 +197,15 @@ final class LiveActivityManager: ObservableObject {
 
     @available(iOS 16.1, *)
     private func buildContentState() -> TrackingActivityAttributes.ContentState? {
-        guard let engine, engine.isRecording || (engine.isEnabled && engine.isLockedByShortcut) else { return nil }
-        if engine.isLockedByShortcut && engine.activeTripID == nil {
+        guard let engine, engine.isRecording || (engine.isEnabled && engine.isLocationLocked) else { return nil }
+        if engine.isLocationLocked && engine.activeTripID == nil {
             let stay = engine.openStay.flatMap { raw in store?.stays.first(where: { $0.id == raw.id }) ?? raw }
+            // Wi-Fi 锁定不是零耗电：必须留基站级唤醒源才能发现「已断开」，卡片上不能写「零耗电」误导用户
+            let lockedSubtitle = engine.isLockedByShortcut ? "零耗电 · 已锁定" : "已连 Wi-Fi · 已锁定"
             return TrackingActivityAttributes.ContentState(
                 categoryTitle: "已锁定",
                 statusTitle: stay?.displayName ?? "当前停留点",
-                subtitle: "零耗电 · 已锁定",
+                subtitle: lockedSubtitle,
                 modeLabel: "已锁定",
                 symbolName: "lock.fill",
                 accentKey: "indigo",

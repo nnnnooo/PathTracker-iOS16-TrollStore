@@ -139,6 +139,8 @@ final class AntiDriftGuard {
     }
 
     /// 校验一次 CLVisit 到达事件是否属于基站/室内漂移
+    /// - Parameter isLockedByShortcut: 位置是否被锁定（快捷指令锁定或 Wi-Fi 锁定，调用方传 `isLocationLocked`）。
+    ///   参数名沿用旧名以免改动全部调用点，语义已扩大到「任意位置锁定」。
     func evaluateVisitArrival(
         _ visit: CLVisit,
         config: AntiDriftConfig,
@@ -148,7 +150,7 @@ final class AntiDriftGuard {
         now: Date = Date()
     ) async -> Decision {
         if isLockedByShortcut {
-            return .block(kind: "快捷指令锁定", reason: "已通过快捷指令锁定当前停留点，忽略 CLVisit")
+            return .block(kind: "位置锁定", reason: "当前停留点已被锁定，忽略 CLVisit")
         }
         // `await` 不能写在 `&&` 右侧（自动闭包不支持并发），改用逗号条件列表。
         if config.enableChargingLock, await Self.isDeviceCharging() {
@@ -187,6 +189,8 @@ final class AntiDriftGuard {
     }
 
     /// 校验一次围栏离开或低功耗模式离开停留事件是否属于漂移
+    /// - Parameter isLockedByShortcut: 位置是否被锁定（快捷指令锁定或 Wi-Fi 锁定，调用方传 `isLocationLocked`）。
+    ///   参数名沿用旧名以免改动全部调用点，语义已扩大到「任意位置锁定」。
     func evaluateDepartureEvent(
         config: AntiDriftConfig,
         isLockedByShortcut: Bool,
@@ -196,7 +200,7 @@ final class AntiDriftGuard {
         now: Date = Date()
     ) async -> Decision {
         if isLockedByShortcut {
-            return .block(kind: "快捷指令锁定", reason: "已通过快捷指令锁定停留点，忽略\(eventLabel)")
+            return .block(kind: "位置锁定", reason: "当前停留点已被锁定，忽略\(eventLabel)")
         }
         // `await` 不能写在 `&&` 右侧（自动闭包不支持并发），改用逗号条件列表。
         if config.enableChargingLock, await Self.isDeviceCharging(), hasOpenStay {
