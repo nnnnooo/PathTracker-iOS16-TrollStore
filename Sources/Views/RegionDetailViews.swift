@@ -2867,7 +2867,11 @@ actor StintPhotoFetcher {
     }
 
     private static func effectiveEnd(of stay: Stay) -> Date {
-        if let dep = stay.departure { return max(dep, stay.arrival) }
+        // 单张照片导入的停留是 `departure == arrival`（零宽）。若照实返回，`owner()` 的严格区间
+        // 就退化成「照片时间必须与到达时刻浮点精确相等」，几乎永不命中，照片会被相邻交通段抢走，
+        // 表现为卡片上有照片徽章却一张缩略图都出不来。这里统一给 60 秒最小窗口，
+        // 与 PhotoFootprints 里 `max(departure, arrival + 60)` 的既有口径保持一致。
+        if let dep = stay.departure { return max(dep, stay.arrival.addingTimeInterval(60)) }
         return min(max(Date(), stay.arrival), stay.arrival.addingTimeInterval(86_400))
     }
 
