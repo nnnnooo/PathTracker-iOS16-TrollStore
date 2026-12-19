@@ -103,7 +103,14 @@ struct PlacesManagementView: View {
             editingItem = nil
             reloadTick += 1
         }) { item in
-            PlaceRuleEditorSheet(stay: item.latestStay, preMatchedStayIDs: item.stayIDs)
+            // ⚠️ 必须把这一行自己的 `rule` 传进去：编辑器原先会用 `item.latestStay` 的坐标
+            // 重新反查规则，两条规则半径重叠时就会打开**另一条**规则
+            // （列表行显示「某某单位 35m · 活跃」，点进去却是「某某商务中心 150m · 已关闭」）。
+            PlaceRuleEditorSheet(
+                stay: item.latestStay,
+                preMatchedStayIDs: item.stayIDs,
+                explicitRuleID: item.rule?.id
+            )
         }
         .task(id: "\(reloadTick)-\(store.placesRevision)") {
             let staysSnap = store.stays
@@ -431,10 +438,16 @@ struct PlacesManagementView: View {
 
         // 1. Seed with all saved PlaceRules first
         for rule in rules {
-            let matching = stays.filter {
+            // ⚠️ 必须优先同名：原实现只看 `d <= rule.radius`，任何落进半径的**异名**停留都会被装进这条规则的桶，
+            // 于是 `latestStay` 指向另一个地点，点这条规则打开的却是那个地点。
+            // 先按同名 + 半径取；实在没有同名停留（规则是手工建的、还没产生过停留）才退回纯距离。
+            let sameNameMatching = stays.filter {
                 let d = fastMeters(lat1: rule.latitude, lon1: rule.longitude, lat2: $0.latitude, lon2: $0.longitude)
-                return d <= rule.radius || (PlaceMatch.sameName(stay: $0, ruleName: rule.name) && d <= max(rule.radius, PlaceMatch.displaySameNameRadius))
+                return d <= max(rule.radius, PlaceMatch.displaySameNameRadius) && PlaceMatch.sameName(stay: $0, ruleName: rule.name)
             }
+            let matching = sameNameMatching.isEmpty
+                ? stays.filter { fastMeters(lat1: rule.latitude, lon1: rule.longitude, lat2: $0.latitude, lon2: $0.longitude) <= rule.radius }
+                : sameNameMatching
             let latest = matching.max(by: { $0.arrival < $1.arrival }) ?? Stay(
                 arrival: Date.distantPast,
                 departure: Date.distantPast,

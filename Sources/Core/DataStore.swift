@@ -3022,16 +3022,24 @@ final class DataStore: ObservableObject {
     }
 
     func placeRule(for stay: Stay) -> PlaceRule? {
-        if let hit = placeRules
-            .filter({ $0.location.distance(from: stay.location) <= $0.radius })
-            .min(by: { $0.location.distance(from: stay.location) < $1.location.distance(from: stay.location) }) {
+        // ⚠️ 原实现只按「距离最近 + 落在半径内」选规则，**完全不校验名称**：
+        // 停留点落在多条规则半径内时（比如 35m 的「某某单位」旁边有个 150m 的「某某商务中心」，
+        // 两个圈本来就重叠），纯距离最近者胜出，于是停留点被认到另一个地点的规则上。
+        // 后果是详情页的蓝圈画在别人家（圆心取 `rule.coordinate`）、地点页点 A 打开的却是 B。
+        // 名称一致是「同一条规则」最强的证据，必须优先于纯距离。
+        let containing = placeRules.filter { $0.location.distance(from: stay.location) <= $0.radius }
+        let sameName = containing.filter { PlaceMatch.sameDisplayName(stay: stay, rule: $0) }
+        if let hit = sameName.min(by: { $0.location.distance(from: stay.location) < $1.location.distance(from: stay.location) }) {
+            return hit
+        }
+        // 半径内没有同名规则时才退回纯距离（自动识别出的地名与规则名对不上，但仍落在圈里）。
+        if let hit = containing.min(by: { $0.location.distance(from: stay.location) < $1.location.distance(from: stay.location) }) {
             return hit
         }
         // 同一地点的第二次到访，停留质心可能落在活跃半径之外（园区较大、GPS 漂移）。
         // 按名字兜底认回原来的活跃点位，否则详情页会显示成"新点位 + 默认 150 米"。
         // 1 公里以外同名的不认，避免把异地同名地点错误吸附过来。
-        let name = stay.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return nil }
+        guard let name = PlaceMatch.displayName(of: stay) else { return nil }
         return placeRules
             .filter {
                 $0.name.trimmingCharacters(in: .whitespacesAndNewlines) == name
@@ -3515,7 +3523,10 @@ final class DataStore: ObservableObject {
         let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let trimmedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let originalCustom = stay.customName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        let radius: CLLocationDistance = overrideRadius ?? placeRule(for: stay)?.radius ?? 80
+        // 改规则前先按**修改前**的坐标锁定它是谁：下面 `updateStaysBatch` 会把这批停留的坐标
+        // 搬到 `coordinate`，之后再 `placeRule(for: stay)` 就可能认到别人家的规则上。
+        let originalRule = placeRule(for: stay)
+        let radius: CLLocationDistance = overrideRadius ?? originalRule?.radius ?? 80
         var changed: [Stay] = []
         for var other in stays where other.id == stay.id || other.location.distance(from: stay.location) <= radius {
             // 严禁按半径误覆盖附近已被用户明确命名为「不同自定义名称」的其他地点（如 60m 外的「家」或「公司」）
@@ -3553,21 +3564,24 @@ final class DataStore: ObservableObject {
             changed.append(other)
         }
         updateStaysBatch(changed)
-        if var existingRule = placeRule(for: stay) {
-            if let trimmed {
-                existingRule.name = trimmed
-            } else if let fallback = stay.placeName ?? stay.street ?? stay.city {
-                existingRule.name = fallback
-            }
-            if let coordinate {
-                existingRule.latitude = coordinate.latitude
-                existingRule.longitude = coordinate.longitude
-            }
-            if updateCategory {
-                existingRule.categoryRaw = categoryRaw
-            }
-            upsertPlaceRule(existingRule)
+        // ⚠️ 只能改**这批停留原本就属于的那条规则**（`originalRule`，按修改前坐标认定的）。
+        // 原实现在 `updateStaysBatch` 之后才 `placeRule(for: stay)`：坐标已经搬到新位置，
+        // 落在邻居规则半径内时就会把**邻居的规则**改名并搬走 —— A 地点的规则被搬到 B 的位置，
+        // 之后两个地点的归属全部错乱。用户报的「点某某单位打开的却是某某商务中心」正是这条路径的后果。
+        guard var existingRule = originalRule else { return }
+        if let trimmed {
+            existingRule.name = trimmed
+        } else if let fallback = stay.placeName ?? stay.street ?? stay.city {
+            existingRule.name = fallback
         }
+        if let coordinate {
+            existingRule.latitude = coordinate.latitude
+            existingRule.longitude = coordinate.longitude
+        }
+        if updateCategory {
+            existingRule.categoryRaw = categoryRaw
+        }
+        upsertPlaceRule(existingRule)
     }
 
     /// 忽略/重置地点：移除该地点的自定义名称、自定义类型与 PlaceRule，恢复为当初自动识别的初始数据

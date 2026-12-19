@@ -968,6 +968,14 @@ enum PlaceMatch {
         return name == ruleName.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// 停留展示名与规则名是否一致（规则认领停留时用）。
+    /// `Stay.displayName` 在四个字段都为空时会回退成常量「未知地点」，
+    /// 直接拿它比会把所有未命名停留都判成与「未知地点」规则同名，所以这里走 `displayName(of:)`。
+    static func sameDisplayName(stay: Stay, rule: PlaceRule) -> Bool {
+        guard let name = displayName(of: stay) else { return false }
+        return name == rule.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// 检索用的扁平化文本：把行分隔符换成空格。
     /// 关键词/备注是用行分隔符 join 起来的，整串 `contains` 匹配时，含空格的查询
     /// （如「北京 朝阳」）永远跨不过分隔符，必须先拍平。
