@@ -641,7 +641,10 @@ final class LocationEngine: ObservableObject {
 
     /// Schedules or disarms the background recording interruption watchdog.
     func refreshWatch() {
-        let watching = RecordingWatch.isOn && isRecording && isUpdatingGPS && !isSettled && hasAlwaysPermission
+        // 短距巡检期间定位硬件同样在跑（startUpdatingLocation），中断提醒也必须生效；
+        // 原先只看 isUpdatingGPS，而巡检不会把它置 true，于是巡检期间守卫被整体关掉。
+        let locating = isUpdatingGPS || isShortRangePatrol
+        let watching = RecordingWatch.isOn && isRecording && locating && !isSettled && hasAlwaysPermission
         // 即使处于围栏/停留休眠态（isSettled == true），只要仍在录制且开启了中断提醒，被系统或手动杀掉时也应同步排期提醒。
         activeRecordingMirror.isActive = RecordingWatch.isOn && isRecording
         RecordingWatch.remindOfPause(isPausedIndefinitely && activeTripID == nil)
@@ -1406,6 +1409,12 @@ final class LocationEngine: ObservableObject {
     }
 
     func reloadAfterClear() {
+        // 清空数据后库里已没有任何规则，但系统侧仍挂着停留围栏与地点围栏：
+        // 不清掉的话，走出旧围栏仍会触发 leftFence() → performLeftFence() → start()，
+        // 在空库上凭空重启连续 GPS（纯耗电）；isSettled 残留还会让 handleLocationsImpl
+        // 走进「已休眠」分支静默吞掉定位，直到下次 refreshState() 才自愈。
+        unsettle()
+        clearPlaceRuleFences()
         openStay = nil
         pendingRuleEntry = nil
         anchor = nil
@@ -1627,20 +1636,10 @@ final class LocationEngine: ObservableObject {
 
     /// 后台短唤醒保活封装：防止 iOS 16 在异步查询计步器/协处理器返回前挂起进程而静默丢弃事件
     private func runWithBackgroundTask(named name: String, operation: @escaping @MainActor () async -> Void) {
-        var taskID: UIBackgroundTaskIdentifier = .invalid
-        taskID = UIApplication.shared.beginBackgroundTask(withName: name) {
-            if taskID != .invalid {
-                UIApplication.shared.endBackgroundTask(taskID)
-                taskID = .invalid
-            }
-        }
+        let box = BackgroundTaskBox()
+        box.begin(named: name)
         Task { @MainActor in
-            defer {
-                if taskID != .invalid {
-                    UIApplication.shared.endBackgroundTask(taskID)
-                    taskID = .invalid
-                }
-            }
+            defer { box.end() }
             await operation()
         }
     }
@@ -2000,7 +1999,14 @@ final class LocationEngine: ObservableObject {
                                     activity = .stationary
                                     continue
                                 }
-                                close(existing, at: location.timestamp)
+                                // 与休眠态复核（见上）和超出围栏分支保持一致：关不掉（乱序时间戳导致
+                                // date < arrival，close() 会直接 return false 且不动 openStay）时
+                                // 绝不能继续切换停留，否则上一条记录还开着就再建一条，
+                                // 两条重叠记录会被后续的重叠清理删掉其中一条。
+                                guard close(existing, at: location.timestamp) else {
+                                    activity = .stationary
+                                    continue
+                                }
                                 clearStayFence()
                             }
                             needsInitialCoarseStay = false
@@ -2862,11 +2868,17 @@ final class LocationEngine: ObservableObject {
     }
 
     private func syncPlaceRuleFences() {
-        clearPlaceRuleFences()
-        guard !isHardwareGPSBlocked, isRecording, hasAnyPermission,
-              CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self) else { return }
+        // ⚠️ 必须是增量同步，不能「先全停再全建」：重新注册同一个 region 会重置 CoreLocation
+        // 的边界检测状态，副作用是人在围栏内却不再补发 didEnterRegion、或刚离开就重复收到
+        // didExitRegion —— 前者让进入事件丢失（回到「日志没进围栏」），后者会提前把正在进行的
+        // 停留关掉。syncPlaceRuleFences 每次回前台 / 走出围栏 / 信号恢复都会调用，频率很高。
+        let shouldMonitor = !isHardwareGPSBlocked && isRecording && hasAnyPermission
+            && CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self)
+        guard shouldMonitor else {
+            clearPlaceRuleFences()
+            return
+        }
         let activeRules = store.placeRules.filter { $0.isActive }
-        guard !activeRules.isEmpty else { return }
         let openStayRuleID = openStay.flatMap { store.activePlaceRule(containing: $0.location, tolerance: 20)?.id }
         let refLoc = openStay?.location ?? currentLocation
         let sorted: [PlaceRule]
@@ -2879,6 +2891,7 @@ final class LocationEngine: ObservableObject {
         } else {
             sorted = activeRules
         }
+        var wanted: [String: CLCircularRegion] = [:]
         for rule in sorted.prefix(15) {
             let region = CLCircularRegion(
                 center: rule.coordinate,
@@ -2887,6 +2900,27 @@ final class LocationEngine: ObservableObject {
             )
             region.notifyOnEntry = true
             region.notifyOnExit = true
+            wanted[region.identifier] = region
+        }
+        // 先停掉不再需要的（规则被删 / 停用 / 掉出前 15 名）。
+        for region in manager.monitoredRegions where region.identifier.hasPrefix(Self.placeFencePrefix) {
+            if wanted[region.identifier] == nil {
+                manager.stopMonitoring(for: region)
+            }
+        }
+        // 中心或半径改过的必须重建；完全没变的保持不动，避免重置边界检测状态。
+        // 标识符只由规则 UUID 决定：改了规则中心/半径而 UUID 不变时，必须比实际几何，
+        // 否则会沿用旧围栏，用户改完半径不生效。
+        for (identifier, region) in wanted {
+            if let existing = manager.monitoredRegions.first(where: { $0.identifier == identifier }) {
+                // monitoredRegions 的元素类型是 CLRegion，center / radius 要先转成 CLCircularRegion 才能读。
+                if let circle = existing as? CLCircularRegion {
+                    let sameCenter = circle.center.latitude == region.center.latitude
+                        && circle.center.longitude == region.center.longitude
+                    if sameCenter, circle.radius == region.radius { continue }
+                }
+                manager.stopMonitoring(for: existing)
+            }
             manager.startMonitoring(for: region)
         }
     }
@@ -3811,6 +3845,35 @@ private final class LocationDelegate: NSObject, CLLocationManagerDelegate {    v
 /// 「后台正在连续记录」状态的线程安全镜像。
 /// willTerminate 通知回调运行在主队列但属于非隔离上下文，无法直接读取 @MainActor 的 LocationEngine 状态；
 /// 这里用锁保护一份镜像，让中断提醒能在回调里同步排期，而不是被包进 Task 后随进程一起被系统杀掉。
+/// 幂等结束后台任务的小盒子。
+/// 原先 `taskID` 是被两个逃逸闭包捕获的局部变量、且赋值在锁外：`beginBackgroundTask`
+/// 的到期回调可能在返回之前就被同步触发，此时回调读到的还是 `.invalid` 直接返回，
+/// 随后 `taskID` 才被赋成有效值 —— 这个后台任务就永远不会被 end，
+/// 系统会报 Background task assertion 并在极端情况下杀掉进程。
+/// 用锁把「赋值」也包进去，并保证 end 幂等。
+private final class BackgroundTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var taskID: UIBackgroundTaskIdentifier = .invalid
+
+    func begin(named name: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard taskID == .invalid else { return }
+        taskID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            self?.end()
+        }
+    }
+
+    func end() {
+        lock.lock()
+        let current = taskID
+        taskID = .invalid
+        lock.unlock()
+        guard current != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(current)
+    }
+}
+
 private final class ActiveRecordingMirror: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
@@ -3876,22 +3939,11 @@ enum PendingTrackStore {
     static func requestFlushInBackground() {
         enqueueDrainIfNeeded()
 
-        let taskLock = NSLock()
-        var taskID: UIBackgroundTaskIdentifier = .invalid
-        func endTask() {
-            taskLock.lock()
-            let current = taskID
-            taskID = .invalid
-            taskLock.unlock()
-            guard current != .invalid else { return }
-            UIApplication.shared.endBackgroundTask(current)
-        }
-        taskID = UIApplication.shared.beginBackgroundTask(withName: "waytrace16.pending-track.flush") {
-            endTask()
-        }
+        let box = BackgroundTaskBox()
+        box.begin(named: "waytrace16.pending-track.flush")
         // FIFO：此前排队的 drain 一定先完成。完成回调回到主线程结束后台任务。
         ioQueue.async {
-            DispatchQueue.main.async { endTask() }
+            DispatchQueue.main.async { box.end() }
         }
     }
 
