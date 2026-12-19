@@ -821,10 +821,17 @@ private struct RondPlacesMapContent: View {
                 guard let d = distance(to: rule) else { return false }
                 return d <= max(rule.radius, PlaceMatch.displaySameNameRadius) && PlaceMatch.sameName(stay: stay, ruleName: rule.name)
             }
+            // 没有同名规则时，**只有这条停留还没有地点身份**才按纯距离认领。
+            //
+            // ⚠️ 原实现这一支不校验名称：已命名的「某某场馆」离 150m 的「某某商务中心」
+            // 只有 80m，于是被它认领，地图上这个地点的标记显示在别人家的位置上。
+            // 半径重叠是常态 —— 一个大圈本来就会盖住旁边一整片别的地点。
+            // 已经**有名字**的停留认不到同名规则 = 它不属于任何已有规则，自己成一条。
+            let unnamed = PlaceMatch.displayName(of: stay) == nil
             let fallbackRules = sameNameRules.isEmpty
                 ? rules.filter { rule in
                     guard let d = distance(to: rule) else { return false }
-                    return d <= rule.radius
+                    return d <= rule.radius && unnamed
                 }
                 : []
             let matchedRule = (sameNameRules.isEmpty ? fallbackRules : sameNameRules)
