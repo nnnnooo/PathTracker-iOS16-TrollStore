@@ -1362,10 +1362,21 @@ private struct DayDetailStayRow: View {
     var nextIsMove: Bool = false
 
     @State private var photos: [PhotoPreviewItem] = []
+    /// 照片是否已经查完。徽章必须以缩略图为准（见 `showsPhotoBadge`），
+    /// 但加载完成前不能把徽章判成「没有」，否则会先消失再出现。
+    @State private var photosLoaded = false
 
     private func dayOffset(of target: Date) -> Int {
         let cal = Calendar.current
         return cal.dateComponents([.day], from: cal.startOfDay(for: day), to: cal.startOfDay(for: target)).day ?? 0
+    }
+
+    /// 照片徽章与缩略图必须同源：徽章原先读持久化的 `stay.isFromPhotos`（永远为真），
+    /// 缩略图读每次重算的 `photos`，于是照片被删 / 权限被关 / 归属判给交通段时，
+    /// 表现为「有徽章、下面一张照片都没有」。这里以缩略图为准，查完才判定。
+    private var showsPhotoBadge: Bool {
+        guard stay.isFromPhotos else { return false }
+        return photosLoaded ? !photos.isEmpty : true
     }
 
     @ViewBuilder
@@ -1417,7 +1428,7 @@ private struct DayDetailStayRow: View {
                     .padding(3)
                     .background(Circle().fill(Color(.systemGroupedBackground)))
                     .overlay(alignment: .bottomTrailing) {
-                        if stay.isFromPhotos {
+                        if showsPhotoBadge {
                             Image(systemName: "photo.fill")
                                 .font(.system(size: 7, weight: .bold))
                                 .foregroundColor(.white)
@@ -1464,10 +1475,12 @@ private struct DayDetailStayRow: View {
             .padding(.bottom, nextIsMove ? 0 : 10)
         }
         .task(id: "\(stay.id.uuidString)|\(StintPhotoFetcher.staysKey(dayStays))|\(StintPhotoFetcher.movesKey(dayMoves))") {
+            photosLoaded = false
             let items = await StintPhotoFetcher.shared.stayPhotoItems(for: stay, among: dayStays, moves: dayMoves)
             // 任务被取消后仍可能拿到旧结果，不能再写回状态覆盖新一轮任务。
             guard !Task.isCancelled else { return }
             photos = items
+            photosLoaded = true
         }
     }
 }
