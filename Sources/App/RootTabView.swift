@@ -77,6 +77,7 @@ struct RootTabView: View {
     @ObservedObject private var plusMenu = TripsPlusMenuRouter.shared
     @State private var selectedTab: RootTab = .today
     @State private var tripsReplayToken = 0
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
         let appearance = UITabBarAppearance()
@@ -163,6 +164,13 @@ struct RootTabView: View {
             #endif
             if newTab == .trips {
                 tripsReplayToken &+= 1
+            }
+        }
+        .onChange(of: scenePhase) { phase in
+            // 退后台 / 变非活跃时必须收起菜单：遮罩是「几乎透明」的全屏层，
+            // 残留在页面上时用户会看到整页点不动，只能靠切 tab 恢复。
+            if phase != .active {
+                plusMenu.close()
             }
         }
         .onOpenURL { url in

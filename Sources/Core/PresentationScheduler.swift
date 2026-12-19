@@ -33,45 +33,56 @@ enum PresentationScheduler {
             // 只沿 presentedViewController 走会完全看不到 push/pop 转场，
             // 于是「sheet 刚退场 + 导航 push 动画进行中」会被误判为空闲，
             // 紧接着再 present 带 `.presentationDetents` 的 sheet 就会从上方掉落。
+            // 用 visited 去重：UINavigationController.viewControllers 里的 VC 同样出现在 children 中，
+            // 不去重会让遍历量翻倍；万一 UIKit 出现自引用容器，没有 visited 会一直涨到 OOM。
+            var visited = Set<ObjectIdentifier>()
             while let vc = stack.popLast() {
+                guard visited.insert(ObjectIdentifier(vc)).inserted else { continue }
                 if vc is UIDocumentPickerViewController { return false }
                 if isTransitioning(vc) { return false }
                 stack.append(contentsOf: vc.children)
-                if let nav = vc as? UINavigationController {
-                    stack.append(contentsOf: nav.viewControllers)
-                }
             }
         }
         return true
     }
 
-    /// 挂起直到 UIKit 呈现栈稳定空闲（带超时兜底，绝不死等）
-    static func waitUntilIdle(timeout: TimeInterval = 1.5) async {
+    /// 挂起直到 UIKit 呈现栈稳定空闲（带超时兜底，绝不死等）。
+    /// 返回是否真的等到空闲：超时返回 `false`，调用方必须据此决定还要不要执行动作。
+    @discardableResult
+    static func waitUntilIdle(timeout: TimeInterval = 1.5) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if isPresentationStackIdle() {
                 // 额外让出 1~2 帧给 SwiftUI 同步 @State 与 UIKit 视图层级
                 try? await Task.sleep(nanoseconds: 35_000_000)
                 if isPresentationStackIdle() {
-                    return
+                    return true
                 }
             }
             try? await Task.sleep(nanoseconds: 30_000_000)
         }
+        return false
     }
 
-    /// 等待当前 UIKit 呈现/退场过渡彻底空闲后再执行回调
-    static func whenReady(timeout: TimeInterval = 1.5, _ action: @escaping @MainActor () -> Void) {
+    /// 等待当前 UIKit 呈现/退场过渡彻底空闲后再执行回调。
+    /// 返回 Task 句柄：调用方必须在视图消失 / 状态已不需要时 `cancel()`，否则回调会在用户
+    /// 已经离开页面之后才执行（典型表现：连点日历后关闭弹窗，未到期的回调又把弹窗重新弹出来）。
+    /// 超时后不再无条件执行：`waitUntilIdle` 返回 false 时直接放弃，避免在转场还没结束时就 present。
+    @discardableResult
+    static func whenReady(timeout: TimeInterval = 1.5, _ action: @escaping @MainActor () -> Void) -> Task<Void, Never> {
         Task { @MainActor in
-            await waitUntilIdle(timeout: timeout)
+            guard await waitUntilIdle(timeout: timeout) else { return }
             action()
         }
     }
 
     /// 配合 `dismiss()` 使用：先让出 1 帧确保 UIKit 启动退场并挂载 `transitionCoordinator`，
     /// 再等待退场彻底完成后执行写库/刷新/二次关闭，防止同帧并发锁死触摸响应。
-    static func afterDismiss(timeout: TimeInterval = 1.5, _ action: @escaping @MainActor () -> Void) {
-        Task { @MainActor in
+    /// ⚠️ 与 `whenReady` 不同，这里超时后**仍然执行**：调用方多为删除 / 写库等用户已确认的操作，
+    /// 超时丢动作等于静默吞掉用户操作。
+    @discardableResult
+    static func afterDismiss(timeout: TimeInterval = 1.5, _ action: @escaping @MainActor () -> Void) -> Task<Void, Never> {
+        return Task { @MainActor in
             try? await Task.sleep(nanoseconds: 25_000_000)
             await waitUntilIdle(timeout: timeout)
             action()

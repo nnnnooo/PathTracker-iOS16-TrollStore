@@ -110,6 +110,28 @@ struct TodayView: View {
     @EnvironmentObject private var engine: LocationEngine
     @EnvironmentObject private var tagger: PlaceTagger
 
+    /// 顶栏加号 / 日历的点击热区：上下各外扩 12pt、左右各 6pt。
+    /// 两个按钮间距只有 14pt，四周一律外扩 12pt 会让热区重叠 10pt，
+    /// 点正中间必中加号、点不到日历。
+    private static let toolbarHitShape = HitShape(horizontal: 6, vertical: 12)
+
+    /// 用 `Path` 拼出「横向、纵向外扩量不同」的矩形热区。
+    /// `InsettableShape.inset(by:)` 只接受单一 `CGFloat`，链式调用还会让类型推断超时。
+    private struct HitShape: Shape {
+        let horizontal: CGFloat
+        let vertical: CGFloat
+
+        func path(in rect: CGRect) -> Path {
+            Path(CGRect(
+                x: rect.minX - horizontal,
+                y: rect.minY - vertical,
+                width: rect.width + horizontal * 2,
+                height: rect.height + vertical * 2
+            ))
+        }
+    }
+
+
     @AppStorage("wt16.timeline.newestFirst") private var newestFirst = true
     @AppStorage("wt16.reunion.dismissedKey") private var dismissedReunionKey = ""
     /// 「那年今日」总开关（关闭入口统一放在设置页）
@@ -362,7 +384,9 @@ struct TodayView: View {
                         Image(systemName: "plus.circle")
                             .font(.system(size: 17, weight: .semibold))
                             .foregroundColor(.accentColor)
-                            .contentShape(Rectangle().inset(by: -12))
+                            // 热区只上下外扩 12pt、左右各 6pt：两个按钮间距只有 14pt，
+                            // 四周都外扩 12pt 会让热区重叠 10pt，点正中间必中加号、点不到日历。
+                            .contentShape(Self.toolbarHitShape)
                             .onTapGesture {
                                 Haptics.selection()
                                 activeSheet = .addVisit
@@ -372,7 +396,7 @@ struct TodayView: View {
                         Image(systemName: "calendar")
                             // 脱离 Button 后不再自动继承 accentColor，会变成黑色，必须显式指定。
                             .foregroundColor(.accentColor)
-                            .contentShape(Rectangle().inset(by: -12))
+                            .contentShape(Self.toolbarHitShape)
                             .onTapGesture {
                                 Haptics.selection()
                                 activeSheet = .datePicker

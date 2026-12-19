@@ -3135,6 +3135,7 @@ actor StintPhotoFetcher {
         _ assets: [PHAsset],
         size: CGSize,
         caption: String,
+        allowNetwork: Bool = true,
         onPartial: (@Sendable ([PhotoPreviewItem]) -> Void)? = nil
     ) async -> [PhotoPreviewItem] {
         guard !assets.isEmpty else { return [] }
@@ -3148,7 +3149,7 @@ actor StintPhotoFetcher {
                     let asset = assets[idx]
                     group.addTask {
                         var img = await self.requestThumb(asset: asset, size: size)
-                        if img == nil {
+                        if img == nil, allowNetwork {
                             // 原图只在 iCloud 时，禁网请求会直接失败；常去地点/城市停留那两条路径早就有兜底，
                             // 时间线这里原先没有，于是 iCloud 照片整批被丢掉（卡片上就看不到照片）。
                             img = await self.requestThumbAllowNetwork(asset: asset, size: size)
@@ -3364,11 +3365,15 @@ actor StintPhotoFetcher {
         )
     }
 
-    /// 诊断用：清空「按天相册索引」缓存，强制重新向 PhotoKit 查询。
-    /// 只清按天索引，不动 stayCache / moveCache 等正式路径的归属缓存，避免干扰正在显示的界面。
-    func probeResetDayAssetCache() {
-        dayAssetCache.removeAll()
-        dayAssetOrder.removeAll()
+    /// 诊断用：只清「指定日期」那一天的按天相册索引，强制重新向 PhotoKit 查询。
+    /// ⚠️ 不能整体清空：`dayAssetCache` 是今天页时间线 / 停留详情 / 旅程详情共用的唯一按天索引，
+    /// 整体清空会让正在显示的页面全部重新查一次相册（PhotoKit 每次查询约 1 秒），
+    /// 诊断期间切到今天页会整片照片白屏数秒。
+    func probeResetDayAssetCache(for day: Date) {
+        let key = Self.dayKey(day)
+        dayAssetCache.removeValue(forKey: key)
+        dayAssetOrder.removeAll { $0 == key }
+        dayAssetInflight.removeValue(forKey: key)
     }
 
     /// 诊断单个停留。**不走 stayCache**，与 `stayPhotoItems` 的过滤口径逐行一致，
@@ -3440,7 +3445,9 @@ actor StintPhotoFetcher {
             )
         }
 
-        let items = await loadThumbItems(candidates, size: CGSize(width: 200, height: 200), caption: cap)
+        // 诊断只统计候选与归属，不需要真实缩略图：禁网取图，避免一天几十条停留各下 36 张
+        // iCloud 原图把诊断卡住数分钟并消耗蜂窝流量（本地没有的会在报告里显示为取图失败）。
+        let items = await loadThumbItems(candidates, size: CGSize(width: 200, height: 200), caption: cap, allowNetwork: false)
 
         return StayPhotoProbe(
             stayID: stay.id,
@@ -3483,7 +3490,12 @@ actor StintPhotoFetcher {
         guard let location, hasValidLocation(location) else { return nil }
         var best = Double.greatestFiniteMagnitude
         for move in moves where !move.points.isEmpty {
-            for point in move.points {
+            // 轨迹点动辄数万，诊断又要对窗口内每张照片各算一遍 —— 全量遍历是 O(照片数 × 点数)，
+            // 一天跑 8 小时车就是几百万次 CLLocation 构造，诊断会挂住几分钟并堵住整个 actor。
+            // 这里按 8 点采样：报告只需要「离轨迹大概多远」，不需要精确最小值。
+            let step = max(1, move.points.count / 512)
+            for index in stride(from: 0, to: move.points.count, by: step) {
+                let point = move.points[index]
                 let d = location.distance(from: point.location)
                 if d < best { best = d }
             }
