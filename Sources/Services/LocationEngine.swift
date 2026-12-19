@@ -2633,7 +2633,14 @@ final class LocationEngine: ObservableObject {
         self.anchor = nil
         flushChunk(carryOver: true)
 
+        // 照片导入的停留绝不能被「复活」成引擎的 openStay：
+        // 复活会先把它的 departure 清成 nil（真实跨度就此丢失），之后 close() 再按
+        // 「到达 + 最短停留时长」写回一个合成离开时间。实测三条照片停留的到达/离开秒数
+        // 完全相同、时长恰为 180s / 360s，就是这条路径的签名 —— 原本落在后段的照片
+        // 全部掉出归属窗口，表现为「有照片徽章、下面一张照片都没有」。
+        // 引擎只在同一条真实停留上做合并，照片停留交给相册自己的时间。
         if var previous = lastClosedStay(),
+           !previous.isFromPhotos,
            let left = previous.departure {
             let gap = anchor.since.timeIntervalSince(left)
             let prevRule = store.activePlaceRule(containing: previous.location, tolerance: 20)
@@ -2753,6 +2760,13 @@ final class LocationEngine: ObservableObject {
         // 绝不用早于到达时间的乱序/过期缓存时间戳关闭或误删既有停留
         guard date >= stay.arrival else { return false }
         openStay = nil
+        // 照片导入的停留不是引擎建的：它的到达/离开时间来自相册照片本身。
+        // 引擎一旦接管，关闭时会把离开时间改写成「到达 + 最短停留时长」的合成值
+        // （省电模式 3 分钟 = 180 秒），真实跨度被压扁，原本落在后段的照片全部掉出
+        // 归属窗口 —— 表现就是「卡片上有照片徽章，下面一张照片都没有」。
+        // 更糟的是短于门槛时下面还会直接 `deleteStay`：一条真实存在的照片停留被静默删掉。
+        // 这里只清掉引擎自己的 openStay，绝不写库、绝不删除照片停留。
+        if stay.isFromPhotos { return true }
         let minDuration = effectiveMinDwellDuration(for: stay.location)
         // 仅停留模式下，已在围栏复核/初始落点确认建立的停留只要达到模式基础门槛（3 分钟），
         // 不因常用地点规则的较长最短时长（默认 10 分钟）在短暂出围栏或漂移时被直接误删，保留原始到达时间以便后续归并。
@@ -3098,7 +3112,8 @@ final class LocationEngine: ObservableObject {
         // store.stays 按 arrival 降序存储；取出全部未结束停留后改为按到达时间升序排列。
         // 最新的一条作为当前 openStay，其余旧记录统一闭合到「下一条停留的到达时间」——
         // 闭合时间来自真实数据，而不是原来凭空写死的 arrival + 3 分钟（那会静默压扁历史停留时长）。
-        let open = store.stays.filter { $0.departure == nil }.sorted { $0.arrival < $1.arrival }
+        // 照片停留不参与：它们的起止时间来自相册，引擎改写只会让照片掉出归属窗口。
+        let open = store.stays.filter { $0.departure == nil && !$0.isFromPhotos }.sorted { $0.arrival < $1.arrival }
         guard !open.isEmpty else { openStay = nil; return }
         openStay = open.last
         for (index, var stale) in open.dropLast().enumerated() {

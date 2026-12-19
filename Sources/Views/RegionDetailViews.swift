@@ -2006,6 +2006,9 @@ actor StintPhotoFetcher {
     private var stintCache: [String: (item: PhotoPreviewItem?, count: Int)] = [:]
     private var stayCache: [String: [PhotoPreviewItem]] = [:]
     private var moveCache: [String: [PhotoPreviewItem]] = [:]
+    /// 「这条停留还有没有照片」的布尔缓存，键与 `stayCache` 完全一致。
+    /// 徽章只需要一个 bool：长列表里为它取整批缩略图会把 PhotoKit 队列打满。
+    private var stayHasPhotoCache: [String: Bool] = [:]
     private var dayThumbCache: [String: PhotoPreviewItem] = [:]
     private var firstThumbCache: [String: UIImage?] = [:]
     private var placeThumbCache: [String: PhotoPreviewItem?] = [:]
@@ -2031,6 +2034,12 @@ actor StintPhotoFetcher {
 
     /// 取某一天的全部图片资源。
     ///
+    /// ⚠️ 必须与导入（`PhotoFootprints.shotsInLibrary`）口径一致：**图片 + 视频**。
+    /// 导入扫的是 `mediaType == image OR mediaType == video`，纯视频（或视频 + 已删图片）
+    /// 也会建出 `sourceRaw: "photos"` 的停留；这里若只查 `.image`，那条停留的窗口内
+    /// 永远返回 0 张 —— 表现就是「卡片上有照片徽章、下面一张照片都没有」。
+    /// 缩略图对视频取的是封面帧，与图片走同一条 `requestThumb` 管线。
+    ///
     /// ⚠️ 这是「时间线照片慢」的关键修复。实测日志里一串
     /// `相册查询 1013ms(0张)` / `相册查询 1107ms(0张)` —— **查 0 张也要 1 秒**，
     /// 因为 PhotoKit 的大相册 `fetchAssets` 本身很慢，而且底层是串行排队的：
@@ -2050,13 +2059,21 @@ actor StintPhotoFetcher {
         let task = Task.detached(priority: .userInitiated) { () -> [PHAsset] in
             let dayEnd = dayStart.addingTimeInterval(86_400)
             let options = PHFetchOptions()
-            options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@", dayStart as NSDate, dayEnd.addingTimeInterval(PhotoFootprints.gpsTimestampAdoptWindow) as NSDate)
+            // 显式限定「图片 OR 视频」：用无 mediaType 的 `fetchAssets(with:)` 会把**音频**也捞进来，
+            // 白白占掉 fetchLimit（升序截断），反而把真正的照片挤掉。
+            options.predicate = NSPredicate(
+                format: "(mediaType == %d OR mediaType == %d) AND creationDate >= %@ AND creationDate < %@",
+                PHAssetMediaType.image.rawValue,
+                PHAssetMediaType.video.rawValue,
+                dayStart as NSDate,
+                dayEnd.addingTimeInterval(PhotoFootprints.gpsTimestampAdoptWindow) as NSDate
+            )
             options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
             // ⚠️ 上限必须远高于「正常一天」的量：升序 + fetchLimit 会**静默截断**，只拿到当天最早的 N 张，
             // 下午拍的整批照片根本不在结果里 —— 停留点在下午时 `assets()` 返回空，
             // 表现就是「有照片徽章、下面一张照片都没有」。按天查询本身天然有界，不需要靠 800 兜底。
             options.fetchLimit = Self.dayAssetFetchLimit
-            let result = PHAsset.fetchAssets(with: .image, options: options)
+            let result = PHAsset.fetchAssets(with: options)
             var arr: [PHAsset] = []
             arr.reserveCapacity(result.count)
             for i in 0..<result.count { arr.append(result.object(at: i)) }
@@ -2165,10 +2182,18 @@ actor StintPhotoFetcher {
         let fetchLimit = min(Self.dayAssetFetchLimit * run.count, Self.dayAssetFetchLimit * 48)
         let runTask = Task.detached(priority: .userInitiated) { () -> [Int: [PHAsset]] in
             let options = PHFetchOptions()
-            options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@", firstStart as NSDate, upper as NSDate)
+            // 与 `dayAssets` 同一口径：图片 + 视频，且必须显式限定，否则音频会占掉 fetchLimit。
+            options.predicate = NSPredicate(
+                format: "(mediaType == %d OR mediaType == %d) AND creationDate >= %@ AND creationDate < %@",
+                PHAssetMediaType.image.rawValue,
+                PHAssetMediaType.video.rawValue,
+                firstStart as NSDate,
+                upper as NSDate
+            )
             options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
             options.fetchLimit = fetchLimit
-            let result = PHAsset.fetchAssets(with: .image, options: options)
+            // 与 `dayAssets` / 导入口径一致：图片 + 视频（见 `dayAssets` 上的说明）。
+            let result = PHAsset.fetchAssets(with: options)
             var buckets: [Int: [PHAsset]] = [:]
             let adoptWindow = PhotoFootprints.gpsTimestampAdoptWindow
             for i in 0..<result.count {
@@ -2212,6 +2237,7 @@ actor StintPhotoFetcher {
     func invalidateCaches() {
         stintCache.removeAll()
         stayCache.removeAll()
+        stayHasPhotoCache.removeAll()
         moveCache.removeAll()
         dayThumbCache.removeAll()
         firstThumbCache.removeAll()
@@ -3218,6 +3244,37 @@ actor StintPhotoFetcher {
         await stayPhotoItems(for: stay).map(\.thumbnail)
     }
 
+    /// 这条停留现在还找得到照片吗——只判「有没有」，**不取缩略图**。
+    ///
+    /// 徽章必须与时间线缩略图同源（否则就是「有标记、下面没照片」），但长列表里每行都走
+    /// `stayPhotoItems` 会把 PhotoKit 队列打满：「全部到访」一屏十几行、每行最多 36 张。
+    /// 这里用**完全相同**的窗口与 `owner()` 归属判定，只跳过取图那一步。
+    func stayHasPhotos(for stay: Stay, among dayStays: [Stay] = [], moves: [MoveSpan] = []) async -> Bool {
+        let peers = Self.peerStays(of: stay, among: dayStays)
+        let cacheKey = "\(stay.id.uuidString)|\(Self.staysKey(peers))|\(Self.movesKey(moves))"
+        if let cached = stayHasPhotoCache[cacheKey] { return cached }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return false }
+        let pad: TimeInterval = 120
+        let start = stay.arrival.addingTimeInterval(-pad)
+        let end = Self.effectiveEnd(of: stay).addingTimeInterval(pad)
+        let assets = await self.assets(from: start, to: end, limit: 80)
+        let requireLocation = Self.locatedOnly
+        var found = false
+        for asset in assets {
+            guard !asset.mediaSubtypes.contains(.photoScreenshot) else { continue }
+            if Self.owner(of: asset, stays: peers, moves: moves, locatedOnly: requireLocation) == .stay(stay.id) {
+                found = true
+                break
+            }
+        }
+        // 取消时不能写缓存：截断/空结果一旦落缓存，本会话内这条停留的徽章就定死在错误值上。
+        guard !Task.isCancelled else { return found }
+        if stayHasPhotoCache.count > 240 { stayHasPhotoCache.removeAll() }
+        stayHasPhotoCache[cacheKey] = found
+        return found
+    }
+
     private final class OnceResumeFlag: @unchecked Sendable {
         private let lock = NSLock()
         private var done = false
@@ -3323,6 +3380,9 @@ actor StintPhotoFetcher {
             let rejectReason: String?
             /// 是否截图（截图一律不进时间线）。
             let isScreenshot: Bool
+            /// 是视频还是图片。导入扫的是「图片 + 视频」，取图口径必须与之一致；
+            /// 只查图片时，纯视频来源的停留窗口内永远是 0 张。
+            let isVideo: Bool
         }
 
         let stayID: UUID
@@ -3335,6 +3395,13 @@ actor StintPhotoFetcher {
         /// `effectiveEnd` − `arrival`：这才是 `owner()` 真正使用的窗口长度。
         let effectiveWindow: TimeInterval
         let isFromPhotos: Bool
+        /// 停留时间是否带有「被引擎合成」的签名：到达与离开的**秒数完全相同**，
+        /// 且跨度恰为某个最短停留时长的整数倍。照片导入的时长来自相册原始照片时间，
+        /// 不可能这么整齐 —— 出现这个签名说明这条照片停留被定位引擎接管并改写过。
+        let looksSynthesizedByEngine: Bool
+        /// 导入时记录的照片张数（`sampleCount`）。与 `ownedByThisStay` 对不上说明
+        /// 照片已被删除 / 归属判给了别人 / 取图口径漏了视频。
+        let sampleCount: Int
         let latitude: Double
         let longitude: Double
         /// 参与归属判定的当天停留（含自己）。
@@ -3483,7 +3550,8 @@ actor StintPhotoFetcher {
                     owner: ownerLabel,
                     accepted: accepted,
                     rejectReason: rejectReason,
-                    isScreenshot: isShot
+                    isScreenshot: isShot,
+                    isVideo: asset.mediaType == .video
                 )
             )
         }
@@ -3501,6 +3569,8 @@ actor StintPhotoFetcher {
             duration: stay.duration,
             effectiveWindow: rawEnd.timeIntervalSince(stay.arrival),
             isFromPhotos: stay.isFromPhotos,
+            looksSynthesizedByEngine: Self.looksSynthesizedByEngine(stay),
+            sampleCount: stay.sampleCount,
             latitude: stay.latitude,
             longitude: stay.longitude,
             peerStayCount: peers.count,
@@ -3515,6 +3585,25 @@ actor StintPhotoFetcher {
             cacheKeyPrefix: String(cacheKey.prefix(48)),
             fetchWasCancelled: fetchWasCancelled
         )
+    }
+
+    /// 这条停留的时间是否带有「被定位引擎合成」的签名。
+    ///
+    /// 引擎 `close()` 会把离开时间写成 `arrival + 最短停留时长`（省电 3 分钟 / 均衡 4 分钟 /
+    /// 规则自定义 3~60 分钟）。它的特征是**到达与离开的秒数完全相同**且跨度是整分钟。
+    /// 照片导入的起止时间来自相册里第一张与最后一张照片的真实时间戳，不可能是这个形状。
+    /// 一旦命中，说明这条照片停留被引擎接管过 —— 真实跨度已丢失，落在后段的照片会掉出
+    /// 归属窗口，表现为「有照片徽章、下面一张照片都没有」。
+    private static func looksSynthesizedByEngine(_ stay: Stay) -> Bool {
+        guard let dep = stay.departure else { return false }
+        let span = dep.timeIntervalSince(stay.arrival)
+        guard span > 0 else { return false }
+        let calendar = Calendar.current
+        let a = calendar.component(.second, from: stay.arrival)
+        let d = calendar.component(.second, from: dep)
+        guard a == d else { return false }
+        // 整分钟且不超过规则允许的最长最短停留时长（60 分钟）。
+        return span.truncatingRemainder(dividingBy: 60) == 0 && span <= 60 * 60
     }
 
     private static func ownerLabel(_ owner: PhotoOwner, stayID: UUID) -> String {
