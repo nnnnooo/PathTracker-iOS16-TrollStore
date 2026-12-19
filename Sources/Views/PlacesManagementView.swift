@@ -440,13 +440,27 @@ struct PlacesManagementView: View {
         for rule in rules {
             // ⚠️ 必须优先同名：原实现只看 `d <= rule.radius`，任何落进半径的**异名**停留都会被装进这条规则的桶，
             // 于是 `latestStay` 指向另一个地点，点这条规则打开的却是那个地点。
-            // 先按同名 + 半径取；实在没有同名停留（规则是手工建的、还没产生过停留）才退回纯距离。
+            // 先按同名 + 半径取。
             let sameNameMatching = stays.filter {
                 let d = fastMeters(lat1: rule.latitude, lon1: rule.longitude, lat2: $0.latitude, lon2: $0.longitude)
                 return d <= max(rule.radius, PlaceMatch.displaySameNameRadius) && PlaceMatch.sameName(stay: $0, ruleName: rule.name)
             }
+            // 没有同名停留时才退回纯距离，且**只收还没有地点身份的停留**。
+            //
+            // ⚠️ 原实现这一支不校验名称，于是「青田会展中心」（离 150m 的「金色时代国际商务汇」只有 80m）
+            // 被整个装进金色的桶：地点页里金色只显示一条，会展中心却凭空消失，
+            // 而在金色里编辑任何东西都会连带改到会展中心。半径重叠是常态 ——
+            // 一个大圈本来就会盖住旁边一整片别的地点。
+            //
+            // 已经**有名字**的停留（用户手动命名过、或识别出了 POI）不属于这条规则，
+            // 让它自己成一条记录。规则如果是手工建的、还没产生过任何停留，桶里就只剩规则自己，
+            // 这与「地点页显示一条金色」一致。
+            let unnamedMatching = stays.filter {
+                let d = fastMeters(lat1: rule.latitude, lon1: rule.longitude, lat2: $0.latitude, lon2: $0.longitude)
+                return d <= rule.radius && PlaceMatch.displayName(of: $0) == nil
+            }
             let matching = sameNameMatching.isEmpty
-                ? stays.filter { fastMeters(lat1: rule.latitude, lon1: rule.longitude, lat2: $0.latitude, lon2: $0.longitude) <= rule.radius }
+                ? unnamedMatching
                 : sameNameMatching
             let latest = matching.max(by: { $0.arrival < $1.arrival }) ?? Stay(
                 arrival: Date.distantPast,
@@ -492,7 +506,13 @@ struct PlacesManagementView: View {
             if buckets.contains(where: { b in
                 guard let rule = b.rule else { return false }
                 let d = fastMeters(lat1: rule.latitude, lon1: rule.longitude, lat2: stay.latitude, lon2: stay.longitude)
-                return d <= rule.radius || (PlaceMatch.sameName(stay: stay, ruleName: rule.name) && d <= max(rule.radius, PlaceMatch.displaySameNameRadius))
+                // 与上面建桶同一口径：只有**无名**停留才按纯距离算「已被规则覆盖」，
+                // 已命名的异名停留必须自己成一条 —— 否则「青田会展中心」会在这里被
+                // 当成已被「金色时代国际商务汇」覆盖而跳过，地点页里就再也找不到它。
+                if PlaceMatch.sameName(stay: stay, ruleName: rule.name) {
+                    return d <= max(rule.radius, PlaceMatch.displaySameNameRadius)
+                }
+                return d <= rule.radius && PlaceMatch.displayName(of: stay) == nil
             }) {
                 continue
             }

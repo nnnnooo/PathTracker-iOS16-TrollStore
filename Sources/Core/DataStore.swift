@@ -3025,15 +3025,25 @@ final class DataStore: ObservableObject {
         // ⚠️ 原实现只按「距离最近 + 落在半径内」选规则，**完全不校验名称**：
         // 停留点落在多条规则半径内时（比如 35m 的「财政局」旁边有个 150m 的「商务汇」，
         // 两个圈本来就重叠），纯距离最近者胜出，于是停留点被认到另一个地点的规则上。
-        // 后果是详情页的蓝圈画在别人家（圆心取 `rule.coordinate`）、地点页点 A 打开的却是 B。
-        // 名称一致是「同一条规则」最强的证据，必须优先于纯距离。
+        // 后果是详情页的蓝圈画在别人家、地点页点 A 打开的却是 B、
+        // 以及用户报的「点会展中心，调整跳出来却是金色，而金色在地点页只有一条」。
         let containing = placeRules.filter { $0.location.distance(from: stay.location) <= $0.radius }
         let sameName = containing.filter { PlaceMatch.sameDisplayName(stay: stay, rule: $0) }
         if let hit = sameName.min(by: { $0.location.distance(from: stay.location) < $1.location.distance(from: stay.location) }) {
             return hit
         }
-        // 半径内没有同名规则时才退回纯距离（自动识别出的地名与规则名对不上，但仍落在圈里）。
-        if let hit = containing.min(by: { $0.location.distance(from: stay.location) < $1.location.distance(from: stay.location) }) {
+        // 半径内没有同名规则时，**只有这条停留还没有自己的地点身份**才退回纯距离：
+        // 自动识别出的地名与规则名对不上，但它确实落在圈里，按距离认领是对的。
+        //
+        // ⚠️ 但这条停留已经**有名字**（用户手动命名过、或 PlaceTagger 识别出了 POI）时绝不能退回纯距离：
+        // 那样「青田会展中心」会因为离 150m 的「金色时代国际商务汇」只有 80m 而被它认领，
+        // 用户点自己的停留点、弹出来的却是邻居地点的编辑器。半径重叠是常态，
+        // 一个大圈本来就会盖住旁边一整片别的地点。
+        //
+        // 已命名的停留认不到同名规则 = 它不属于任何已有规则，交给调用方按「新建规则」处理，
+        // 绝不能替它认一条邻居的规则。
+        if PlaceMatch.displayName(of: stay) == nil,
+           let hit = containing.min(by: { $0.location.distance(from: stay.location) < $1.location.distance(from: stay.location) }) {
             return hit
         }
         // 同一地点的第二次到访，停留质心可能落在活跃半径之外（园区较大、GPS 漂移）。
