@@ -3706,7 +3706,10 @@ struct LocationDiagnosticsView: View {
             NavigationLink {
                 StayPhotoProbeView()
             } label: {
-                Label("停留点照片诊断（查「有徽章没照片」）", systemImage: "photo.badge.exclamationmark")
+                // `photo.badge.exclamationmark` 是较新的 SF Symbol，部署目标是 iOS 16.1，
+                // 设备上不存在时 `Image(systemName:)` 返回 nil、图标位置直接空白。
+                // 换成项目里已在用、确认 iOS 16 就有的符号。
+                Label("停留点照片诊断（查「有徽章没照片」）", systemImage: "exclamationmark.triangle.fill")
             }
 
             Toggle(isOn: $debugPerfHUDEnabled) {
@@ -5837,6 +5840,8 @@ private struct StayPhotoProbeView: View {
                     }
 
                     Button {
+                        // 换日期重跑时先清掉上一份导出，避免多份含经纬度的报告堆在临时目录。
+                        removeExportedReport()
                         if let url = writeReportToFile(report) {
                             exportURL = url
                             showShare = true
@@ -5870,6 +5875,9 @@ private struct StayPhotoProbeView: View {
             if let exportURL {
                 SystemShareSheet(items: [exportURL])
             }
+        }
+        .onDisappear {
+            removeExportedReport()
         }
     }
 
@@ -5923,7 +5931,9 @@ private struct StayPhotoProbeView: View {
         for (index, probe) in probes.enumerated() {
             lines.append("")
             lines.append("[\(index + 1)] \(probe.displayName)  id=\(probe.stayID.uuidString.prefix(8))")
-            lines.append("  坐标: \(String(format: "%.5f", probe.latitude)), \(String(format: "%.5f", probe.longitude))")
+            // 只保留 3 位小数（约 110 米）：诊断只需要判断「照片离停留点几百米」，
+            // %.5f（1.1 米）足以定位到具体门牌，报告又是复制 / 导出到 App 之外的内容。
+            lines.append("  坐标: \(String(format: "%.3f", probe.latitude)), \(String(format: "%.3f", probe.longitude))")
             lines.append("  arrival: \(stampFormatter.string(from: probe.arrival))")
             lines.append("  departure: \(probe.departure.map { stampFormatter.string(from: $0) } ?? "nil（未离开）")")
             lines.append("  effectiveEnd: \(stampFormatter.string(from: probe.effectiveEnd))  ← owner() 实际用的窗口右端")
@@ -5966,6 +5976,14 @@ private struct StayPhotoProbeView: View {
         } catch {
             return nil
         }
+    }
+
+    /// 报告含停留经纬度，写在临时目录后系统不会主动清理：每次导出都会留下一份，
+    /// 分享面板关掉后文件仍长期留在沙盒里。离开页面时把本次导出的文件删掉。
+    private func removeExportedReport() {
+        guard let url = exportURL else { return }
+        try? FileManager.default.removeItem(at: url)
+        exportURL = nil
     }
 }
 #endif

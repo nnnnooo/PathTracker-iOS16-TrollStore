@@ -379,8 +379,10 @@ final class LocationEngine: ObservableObject {
     private var lastFenceRadius: CLLocationDistance?
     /// 省电模式下后台围栏触发单次定位的冷却时间戳，避免室内漂移连续拉起定位耗电
     private var lastBackgroundSingleLocationAt: Date = .distantPast
-    /// 收到活跃围栏进入回调后的待复核记录（防止 Wi-Fi/基站漂移隔夜误建公司停留）
-    private var pendingRuleEntry: (ruleID: UUID, enteredAt: Date)?
+    /// 收到活跃围栏进入回调后的待复核记录（防止 Wi-Fi/基站漂移隔夜误建公司停留）。
+    /// `retries` 必须跟着记录一起存：单独放一个计数变量时，上一次复核的重试次数会残留到下一次围栏进入，
+    /// 新进入的补发就被误判成「已经重试过」而直接放弃。
+    private var pendingRuleEntry: (ruleID: UUID, enteredAt: Date, retries: Int)?
     /// 省电模式下用户手动触发单次位置复核的时间戳（60 秒内返回的精准静止点可直接建/切停留）
     private var pendingManualCoarseCheckAt: Date?
     /// 仅在省电模式刚启动且无 openStay 时为 true，避免移动途中每次关闭停留后又把下一个粗定位误建成停留
@@ -597,6 +599,18 @@ final class LocationEngine: ObservableObject {
                 if self.debugJoystickActive { return }
                 #endif
                 self.handleSystemPause()
+            }
+        }
+        // ⚠️ 这个回调原先是空实现：`requestLocation` 失败（室内搜不到星 / 定位服务暂时不可用）时系统
+        // **不会**自动重试，挂着的围栏进入复核就此静默失败，日志里只剩一条「进入地点」，
+        // 用户看到的正是「日志说进入围栏了，实际停留没变，要手动打开 App 才变」。
+        delegate.onFail = { [weak self] error in
+            Task { @MainActor in
+                guard let self else { return }
+                #if DEBUG
+                if self.debugJoystickActive { return }
+                #endif
+                self.handleSingleLocationFailure()
             }
         }
 
@@ -1041,12 +1055,43 @@ final class LocationEngine: ObservableObject {
             let now = Date()
             guard now.timeIntervalSince(lastBackgroundSingleLocationAt) >= 60 else {
                 recordDiagnosticEvent(kind: "复核冷却", detail: "距上次后台单次定位不足 60 秒，跳过本次复核")
+                // ⚠️ 不能只是 return：围栏进入复核的 pending 还挂着，而 60 秒内不会有第二次定位回来消费它，
+                // 复核就此静默失败 —— 表现正是「日志说进入围栏了，实际停留没变，要手动打开 App 才变」。
+                // 这里补发一次：冷却只该限制「抖动型重复拉起」，不该吞掉一次真正的围栏进入。
+                schedulePendingRuleEntryRetry(after: 60 - now.timeIntervalSince(lastBackgroundSingleLocationAt))
                 return
             }
             lastBackgroundSingleLocationAt = now
         }
         manager.desiredAccuracy = accuracy
         manager.requestLocation()
+    }
+
+    /// 围栏进入复核的兜底重试。
+    /// `requestLocation` 只回一条定位：失败（`didFailWithError`）或精度不足时系统不会再主动给第二条，
+    /// 不补发就只能干等到 120 秒超时，复核等于静默失败。延迟到冷却结束后重发一次（限 1 次）。
+    private func schedulePendingRuleEntryRetry(after delay: TimeInterval) {
+        guard let pending = pendingRuleEntry, pending.retries < 1 else { return }
+        pendingRuleEntry = (pending.ruleID, pending.enteredAt, pending.retries + 1)
+        let ruleID = pending.ruleID
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(1, delay) * 1_000_000_000))
+            guard let self, self.isRecording else { return }
+            // 120 秒窗口已过、或期间已经复核完/被清掉，就不再补发。
+            guard let pending = self.pendingRuleEntry, pending.ruleID == ruleID,
+                  Date().timeIntervalSince(pending.enteredAt) <= 120 else { return }
+            guard self.store.placeRules.contains(where: { $0.id == ruleID && $0.isActive }) else { return }
+            self.recordDiagnosticEvent(kind: "复核重试", detail: "上次单次定位未回或被冷却吞掉，补发一次围栏进入复核", wake: true)
+            self.requestSingleLocation(accuracy: kCLLocationAccuracyHundredMeters, isManual: false)
+        }
+    }
+
+    /// 单次定位失败时（`didFailWithError`）的兜底：系统不会自动重试，
+    /// 挂着的围栏进入复核必须主动补发一次，否则用户只能靠手动打开 App 才会切换停留。
+    func handleSingleLocationFailure() {
+        guard pendingRuleEntry != nil else { return }
+        recordDiagnosticEvent(kind: "定位失败", detail: "单次定位失败，补发一次围栏进入复核", wake: true)
+        schedulePendingRuleEntryRetry(after: 2)
     }
 
     /// 当用户手动删除当前正在进行的停留时，立即同步清理内存中的 openStay 与停留围栏
@@ -1817,6 +1862,13 @@ final class LocationEngine: ObservableObject {
             publishLocationIfNeeded(last)
             // 过滤冷启动或单次复核时系统下发的过期缓存定位，防止旧坐标误关当前停留
             guard abs(last.timestamp.timeIntervalSince(engineNow)) < 5 * 60, last.timestamp >= stay.arrival else {
+                // ⚠️ 挂着的围栏进入复核不能跟着这条过期定位一起被吞掉：`requestLocation` 只回这一条，
+                // 这里 return 之后 120 秒窗口内不会再有第二条定位来消费 pending，复核就静默失败了。
+                // 表现仍是「日志说进入围栏了，实际停留没变，要手动打开 App 才变」。
+                if pendingRuleEntry != nil {
+                    recordDiagnosticEvent(kind: "定位过期", detail: "围栏进入复核拿到的定位已过期，补发一次")
+                    schedulePendingRuleEntryRetry(after: 2)
+                }
                 setActivityIfChanged(.stationary)
                 persistDiagnostics(force: false)
                 return
@@ -1838,7 +1890,12 @@ final class LocationEngine: ObservableObject {
                     // 下面常规的超出围栏判定仍要照常执行，否则这条定位会被整段吞掉，
                     // 人真的已经离开当前停留时反而不会唤醒 GPS。
                     if last.horizontalAccuracy > 80 {
-                        // 精度不足：保留 pending，等 120 秒窗口内下一条更准的定位再复核
+                        // 精度不足：保留 pending，但**必须主动补发**一次定位。
+                        // `requestLocation` 只回这一条，系统不会再主动给第二条，
+                        // 只「等下一条」就等于干等到 120 秒超时，复核静默失败 ——
+                        // 用户看到的还是「日志说进入围栏了，实际停留没变，要手动打开 App 才变」。
+                        recordDiagnosticEvent(kind: "精度不足", detail: "围栏进入复核精度 \(Int(last.horizontalAccuracy.rounded()))m > 80m，补发一次更准的定位")
+                        schedulePendingRuleEntryRetry(after: 2)
                     } else if distToRule <= rule.radius + ruleTolerance {
                         pendingRuleEntry = nil
                         guard !isLocationLocked else {
@@ -2022,6 +2079,10 @@ final class LocationEngine: ObservableObject {
                         }
                         continue
                     }
+                    // 精度不足：与休眠态复核同一条理由，必须主动补发一次定位。
+                    // `requestLocation` 只回这一条，「等下一条」就等于干等到 120 秒超时，复核静默失败。
+                    recordDiagnosticEvent(kind: "精度不足", detail: "围栏进入复核精度 \(Int(location.horizontalAccuracy.rounded()))m > 80m，补发一次更准的定位")
+                    schedulePendingRuleEntryRetry(after: 2)
                 } else {
                     pendingRuleEntry = nil
                 }
@@ -2956,7 +3017,7 @@ final class LocationEngine: ObservableObject {
             return
         }
         // 只有「仅停留模式」与「围栏休眠态」需要这次低功耗复核（带 60 秒冷却），由实测定位裁决是否切换停留。
-        pendingRuleEntry = (rule.id, Date())
+        pendingRuleEntry = (rule.id, Date(), 0)
         // 切换停留等价于「离开当前停留」，所以直接复用离开事件的防漂移门禁：
         // 位置锁定 / 充电锁定 / 夜间静默 / 传感器步数校验全部照常生效，
         // 绝不会因为围栏抖动在夜里或充电时静默改写停留。
@@ -3832,6 +3893,7 @@ private final class LocationDelegate: NSObject, CLLocationManagerDelegate {    v
     var onEnterRegion: ((CLRegion) -> Void)?
     var onExitRegion: ((CLRegion) -> Void)?
     var onPauseUpdates: (() -> Void)?
+    var onFail: ((Error) -> Void)?
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) { onAuthChange?(manager) }
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) { onLocations?(locations) }
@@ -3839,7 +3901,7 @@ private final class LocationDelegate: NSObject, CLLocationManagerDelegate {    v
     func locationManager(_ manager: CLLocationManager, didEnterRegion region: CLRegion) { onEnterRegion?(region) }
     func locationManager(_ manager: CLLocationManager, didExitRegion region: CLRegion) { onExitRegion?(region) }
     func locationManagerDidPauseLocationUpdates(_ manager: CLLocationManager) { onPauseUpdates?() }
-    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {}
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) { onFail?(error) }
 }
 
 /// 「后台正在连续记录」状态的线程安全镜像。

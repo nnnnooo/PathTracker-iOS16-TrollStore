@@ -59,7 +59,12 @@ final class DataStore: ObservableObject {
     private var isBackupMutationInProgress = false
 
     init() {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        // ⚠️ 不能用 `first!`：这是全 App 的启动单点，沙盒在极端场景（磁盘完全满 / 容器异常）下
+        // `urls(for:)` 会返回空数组，强制解包直接 `Fatal error` —— 启动即崩，且崩在 DataStore 初始化，
+        // 早于任何日志与 CrashBlackbox，连崩溃记录都不会留下。降级到临时目录虽然库位置不持久，
+        // 但 App 至少能启动，用户可以把数据导出出来。
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         self.dbURL = support.appendingPathComponent("waytrace16.sqlite")
         openDatabase()
@@ -348,14 +353,18 @@ final class DataStore: ObservableObject {
     /// 是否已完成首次冷启动加载。仅首次加载时，sanitize 逻辑在真正删改数据前会先留一份自动快照。
     private var hasPerformedInitialReload = false
 
-    func reloadAll() {
+    /// - Parameter protectSanitize: 本次重载是否由「恢复备份」触发。
+    ///   恢复备份时 `isInitialLaunch` 必然为 false，于是 `sanitizeOverlappingStays` 会在**没有任何快照**的
+    ///   情况下批量删改刚从备份恢复出来的停留；而 `performRestoreBackup` 事先建的那份
+    ///   `.beforeRestore` 快照是「替换前的旧库」，不是恢复后的状态，删错了无从回退。
+    func reloadAll(protectSanitize: Bool = false) {
         let isInitialLaunch = !hasPerformedInitialReload
         hasPerformedInitialReload = true
         invalidateChunkSuccessors()
         self.chunks = fetchAllChunksFromDB()
         sanitizeCorruptedChunks()
         self.stays = fetchAllStaysFromDB()
-        sanitizeOverlappingStays(protectWithAutoBackup: isInitialLaunch)
+        sanitizeOverlappingStays(protectWithAutoBackup: isInitialLaunch || protectSanitize)
         enforceSingleOpenStay()
         self.trips = fetchAllTripsFromDB()
         self.privacyZones = fetchAllPrivacyZonesFromDB()
@@ -609,10 +618,12 @@ final class DataStore: ObservableObject {
             createAutoBackup(reason: .beforeBatchDelete, skipIfEmpty: true)
         }
         if !toUpdate.isEmpty {
-            updateStaysBatch(Array(toUpdate.values))
+            // ⚠️ 更新失败时必须整步放弃：接着删下去会让内存（已按 sanitize 结果重排）与库
+            // （仍是旧记录）分叉，之后的写库会把分叉固化进磁盘。
+            guard updateStaysBatch(Array(toUpdate.values)) else { return }
         }
         if !toDelete.isEmpty {
-            deleteStays(ids: toDelete, createAutoBackup: false)
+            guard deleteStays(ids: toDelete, createAutoBackup: false) else { return }
         }
     }
 
@@ -1414,7 +1425,9 @@ final class DataStore: ObservableObject {
             try? fm.removeItem(at: shmURL)
             openDatabase()
             createTables()
-            reloadAll()
+            // 恢复出来的库要先留快照再让 sanitize 删改：`.beforeRestore` 那份是替换前的旧库，
+            // 恢复后的状态没有任何可回退点。
+            reloadAll(protectSanitize: true)
             let extras = restoreAuxiliaryStateFromDB()
             // 修复跨天幽灵停留：备份中最后一条 departure == nil 的停留不能一路连到今天
             let exportedAt = readBackupExportedAt(from: db, fallbackFileURL: sourceURL)
