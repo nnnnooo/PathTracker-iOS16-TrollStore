@@ -293,6 +293,9 @@ struct Waytrace16App: App {
                     tagger.enqueue()
                     Task {
                         await requestInitialPermissionsIfNeeded()
+                        // 相册授权拿到之后再注册变化监听：未授权时注册不会回调，
+                        // 授权弹窗回来后才真正开始生效。
+                        await MainActor.run { registerPhotoLibraryChangeObserverIfNeeded() }
                         await PhotoFootprints.importNewPhotosIfEnabled(into: store, tagger: tagger)
                         try? await Task.sleep(nanoseconds: 1_200_000_000)
                         await MainActor.run {

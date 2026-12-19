@@ -1969,6 +1969,11 @@ private struct CityGlowMKMapView: UIViewRepresentable {
 actor StintPhotoFetcher {
     static let shared = StintPhotoFetcher()
 
+    /// 相册内容变化的去抖失效任务。
+    /// `photoLibraryDidChange` 在批量导入 / iCloud 同步期间会连续触发很多次，
+    /// 每次都清缓存会让正在显示的页面反复重查相册（PhotoKit 每次查询约 1 秒）。
+    private var libraryChangeTask: Task<Void, Never>?
+
     /// Whether pictures without GPS location are excluded from timeline, stays, and trips.
     static let locatedOnlyKey = "wt16.photos.locatedOnly"
     static var locatedOnly: Bool { UserDefaults.standard.bool(forKey: locatedOnlyKey) }
@@ -1979,6 +1984,13 @@ actor StintPhotoFetcher {
     /// 一张带定位的照片只有离某段交通的轨迹点不超过这个距离，才算「沿途拍的」。
     /// 用来把照片挂到正确的那条轨迹上：同一时间两段行程重叠时，离哪条轨迹近就归哪条。
     static let trackRadius: CLLocationDistance = 300
+
+    /// 单日相册查询的条数上限。
+    /// 原先的 800 是「怕一次查太多」的兜底，但升序 + fetchLimit 的组合会静默截断：
+    /// 只拿到当天最早的 800 张，之后的照片完全不在结果里。旅拍 / 连拍 / 活动跟拍很容易超过，
+    /// 一旦超过，下午的停留点就一张照片都认领不到（表现为「有徽章没照片」）。
+    /// 按天查询天然有界，放宽到 5000（连拍一整天也够），同时仍防住异常相册把内存撑爆。
+    static let dayAssetFetchLimit = 5000
 
     static func hasValidLocation(_ location: CLLocation?) -> Bool {
         guard let location else { return false }
@@ -2040,7 +2052,10 @@ actor StintPhotoFetcher {
             let options = PHFetchOptions()
             options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@", dayStart as NSDate, dayEnd.addingTimeInterval(PhotoFootprints.gpsTimestampAdoptWindow) as NSDate)
             options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
-            options.fetchLimit = 800
+            // ⚠️ 上限必须远高于「正常一天」的量：升序 + fetchLimit 会**静默截断**，只拿到当天最早的 N 张，
+            // 下午拍的整批照片根本不在结果里 —— 停留点在下午时 `assets()` 返回空，
+            // 表现就是「有照片徽章、下面一张照片都没有」。按天查询本身天然有界，不需要靠 800 兜底。
+            options.fetchLimit = Self.dayAssetFetchLimit
             let result = PHAsset.fetchAssets(with: .image, options: options)
             var arr: [PHAsset] = []
             arr.reserveCapacity(result.count)
@@ -2146,8 +2161,8 @@ actor StintPhotoFetcher {
         let keys = dayStarts.map { SafeNumber.int($0.timeIntervalSince1970) }
         guard let firstStart = dayStarts.first, let lastStart = dayStarts.last else { return }
         let upper = lastStart.addingTimeInterval(86_400).addingTimeInterval(PhotoFootprints.gpsTimestampAdoptWindow)
-        // 与按天查询一致的量级：每天最多 800 张，整段不超过 48000 张
-        let fetchLimit = min(800 * run.count, 48_000)
+        // 与按天查询一致的量级：每天最多 dayAssetFetchLimit 张，整段不超过 48 倍（单次查询的硬上限）
+        let fetchLimit = min(Self.dayAssetFetchLimit * run.count, Self.dayAssetFetchLimit * 48)
         let runTask = Task.detached(priority: .userInitiated) { () -> [Int: [PHAsset]] in
             let options = PHFetchOptions()
             options.predicate = NSPredicate(format: "creationDate >= %@ AND creationDate < %@", firstStart as NSDate, upper as NSDate)
@@ -2206,6 +2221,21 @@ actor StintPhotoFetcher {
         frequentPlaceCache.removeAll()
         dayAssetCache.removeAll()
         dayAssetOrder.removeAll()
+    }
+
+    /// 相册内容变了（新增 / 删除 / 从 iCloud 下载到本地）时必须整体失效。
+    /// 缓存键只覆盖停留时间、坐标与交通段几何，相册本身的变化不会让键变；
+    /// 没有这条主动失效路径时，用户在相册里删掉照片后「有徽章没照片」会一直存在，
+    /// 刚拍的照片也要重启 App 才会出现在停留卡片上。
+    func libraryDidChange() {
+        libraryChangeTask?.cancel()
+        libraryChangeTask = Task { [weak self] in
+            // 去抖：批量导入 / iCloud 同步期间 photoLibraryDidChange 会连续触发很多次，
+            // 每次都立刻清缓存会让正在显示的页面反复重查相册（PhotoKit 每次查询约 1 秒）。
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard let self, !Task.isCancelled else { return }
+            await self.invalidateCaches()
+        }
     }
 
     /// Fetches a crisp high-resolution image (downloading from iCloud if needed) for full-bleed hero banners.
@@ -3516,4 +3546,36 @@ actor StintPhotoFetcher {
         return best == Double.greatestFiniteMagnitude ? nil : best
     }
     #endif
+}
+
+// MARK: - 相册变化监听
+
+/// 让「徽章」与「缩略图」长期同源的必要基础设施。
+/// 缓存键只覆盖停留时间、坐标与交通段几何，相册本身的变化（新增 / 删除 / 从 iCloud 下载到本地）
+/// 不会让键变；没有这条主动失效路径时，用户在相册里删掉照片后「有徽章没照片」会一直存在，
+/// 刚拍的照片也要重启 App 才会出现在停留卡片上。
+/// 必须用 `NSObject` 子类：`PHPhotoLibraryChangeObserver` 是 Objective-C 协议，actor 无法直接遵循。
+private final class PhotoLibraryChangeObserver: NSObject, PHPhotoLibraryChangeObserver {
+    static let shared = PhotoLibraryChangeObserver()
+    private var isRegistered = false
+
+    /// 注册必须在主线程做一次，且必须在用户已授权之后（未授权时注册不会回调，也不会崩）。
+    @MainActor
+    func registerIfNeeded() {
+        guard !isRegistered else { return }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return }
+        isRegistered = true
+        PHPhotoLibrary.shared().register(self)
+    }
+
+    func photoLibraryDidChange(_ changeInstance: PHChange) {
+        Task { await StintPhotoFetcher.shared.libraryDidChange() }
+    }
+}
+
+/// 供 App 启动 / 相册授权变化后调用，注册相册变化监听。
+@MainActor
+func registerPhotoLibraryChangeObserverIfNeeded() {
+    PhotoLibraryChangeObserver.shared.registerIfNeeded()
 }
