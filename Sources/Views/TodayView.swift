@@ -1810,10 +1810,20 @@ private struct TimelineStayRow: View {
     var isSelected: Bool = false
 
     @State private var photos: [PhotoPreviewItem] = []
+    /// 照片是否已经查完。徽章必须以缩略图为准（见 `showsPhotoBadge`），
+    /// 但加载完成前不能把徽章判成「没有」，否则会先消失再出现。
+    @State private var photosLoaded = false
     @ObservedObject private var categoryPrefs = PlaceCategoryPreferences.shared
     private var isHere: Bool { stay.departure == nil }
     private var isInstantPhotoStay: Bool {
         stay.isFromPhotos && stay.duration <= 60
+    }
+    /// 照片徽章与缩略图必须同源：徽章原先读持久化的 `stay.isFromPhotos`（永远为真），
+    /// 缩略图读每次重算的 `photos`，于是照片被删 / 权限被关 / 归属判给交通段时，
+    /// 表现为「有徽章、下面一张照片都没有」。这里以缩略图为准，查完才判定。
+    private var showsPhotoBadge: Bool {
+        guard stay.isFromPhotos else { return false }
+        return photosLoaded ? !photos.isEmpty : true
     }
     private var tint: Color { stay.categoryDisplayTint }
 
@@ -1887,7 +1897,7 @@ private struct TimelineStayRow: View {
                 }
                 .frame(width: 32, height: 32)
                 .overlay(alignment: .bottomTrailing) {
-                    if stay.isFromPhotos {
+                    if showsPhotoBadge {
                         Image(systemName: "photo.fill")
                             .font(.system(size: 7, weight: .bold))
                             .foregroundColor(.white)
@@ -1989,6 +1999,7 @@ private struct TimelineStayRow: View {
         }
         .task(id: "\(stay.id.uuidString)|\(StintPhotoFetcher.staysKey(dayStays))|\(StintPhotoFetcher.movesKey(dayMoves))") {
             photos = []
+            photosLoaded = false
             try? await Task.sleep(nanoseconds: 140_000_000)
             guard !Task.isCancelled else { return }
             // 分批渐进：每批缩略图出来就先显示，不用等 36 张全部拉完
@@ -2004,6 +2015,7 @@ private struct TimelineStayRow: View {
                 // 取消时 actor 不写缓存，但仍会把旧结果返回；这里必须再挡一次，不能让旧结果盖掉新一轮任务。
                 guard !cancelFlag.isCancelled, !Task.isCancelled else { return }
                 photos = items
+                photosLoaded = true
             } onCancel: {
                 cancelFlag.cancel()
             }
