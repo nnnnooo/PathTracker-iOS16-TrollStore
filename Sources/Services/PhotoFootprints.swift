@@ -1909,10 +1909,14 @@ enum PhotoFootprints {
                 sourceRaw: source
             )
         }
-        store.insertStaysBatch(newStays)
+        // 写库失败（磁盘满 / 库被锁）时不能推进水位：水位一旦越过这批照片，它们就永远不会再被扫描到，
+        // 而 UI 还会提示「新增 N 个停留」。所以写失败时保留原水位并按 0 个新增上报。
+        let committed = store.insertStaysBatch(newStays)
         storeImportTimeDiagnostics(found.4)
-        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastAutoImportKey)
-        return Summary(scanned: found.0, withLocation: found.1, visits: newStays.count, skippedAlreadyRecorded: found.3)
+        if committed {
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastAutoImportKey)
+        }
+        return Summary(scanned: found.0, withLocation: found.1, visits: committed ? newStays.count : 0, skippedAlreadyRecorded: found.3)
     }
 
     static let autoImportEnabledKey = "wt16.photos.autoImport"
@@ -1997,8 +2001,10 @@ enum PhotoFootprints {
         )
         #endif
         storeImportTimeDiagnostics(outcome.1)
-        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: lastAutoImportKey)
-        guard !freshVisits.isEmpty else { return }
+        guard !freshVisits.isEmpty else {
+            UserDefaults.standard.set(now.timeIntervalSince1970, forKey: lastAutoImportKey)
+            return
+        }
 
         let newStays = freshVisits.map { visit in
             Stay(
@@ -2009,7 +2015,9 @@ enum PhotoFootprints {
                 sourceRaw: source
             )
         }
-        store.insertStaysBatch(newStays)
+        // 同上：只有真正写进库才推进水位，否则这批照片会被永久跳过。
+        guard store.insertStaysBatch(newStays) else { return }
+        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: lastAutoImportKey)
         tagger.enqueue()
     }
 
@@ -2289,10 +2297,12 @@ enum PhotoFootprints {
             }
         }
 
-        if !toDelete.isEmpty {
-            store.deleteStays(ids: toDelete)
-            store.insertStaysBatch(toInsert)
-        }
+        guard !toDelete.isEmpty else { return 0 }
+        // 必须先插后删：反过来在插入失败（磁盘满 / 库被锁）时，原停留已删、新段没写进去，
+        // 用户数据净损失，而返回值还会让调用方以为修复成功。插入失败就整步放弃，原始数据保持不变。
+        // `makePiece` 生成的是全新 UUID，与 toDelete 不冲突，顺序反转是安全的。
+        guard store.insertStaysBatch(toInsert) else { return 0 }
+        store.deleteStays(ids: toDelete)
         return toDelete.count
     }
 }
@@ -2315,14 +2325,24 @@ enum DeletedPhotoVisits {
 
     static func remember(_ stay: Stay) {
         guard stay.isFromPhotos else { return }
-        let row = [
-            stay.arrival.timeIntervalSince1970,
-            max(stay.departure ?? stay.arrival, stay.arrival).timeIntervalSince1970,
-            stay.latitude,
-            stay.longitude
-        ]
-        let rows = Array((stored + [row]).suffix(limit))
-        UserDefaults.standard.set(rows, forKey: key)
+        remember([stay])
+    }
+
+    /// 批量记录：一次读 UserDefaults、一次写回。
+    /// 逐条调用 `remember(_:)` 时每条都要把整个上限 3000 行的数组反序列化再序列化一遍，
+    /// 批量删除 N 条就是 O(N × 3000) 的同步主线程开销（整理照片停留时实测会卡数秒）。
+    static func remember(_ stays: [Stay]) {
+        let rows = stays.filter(\.isFromPhotos).map { stay in
+            [
+                stay.arrival.timeIntervalSince1970,
+                max(stay.departure ?? stay.arrival, stay.arrival).timeIntervalSince1970,
+                stay.latitude,
+                stay.longitude
+            ]
+        }
+        guard !rows.isEmpty else { return }
+        let merged = Array((stored + rows).suffix(limit))
+        UserDefaults.standard.set(merged, forKey: key)
     }
 
     static func clear() {

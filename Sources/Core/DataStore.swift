@@ -1005,52 +1005,59 @@ final class DataStore: ObservableObject {
             return nil
         }
         sqlite3_exec(outDB, "PRAGMA journal_mode=DELETE;", nil, nil, nil)
-        sqlite3_exec(outDB, "BEGIN TRANSACTION;", nil, nil, nil)
+        // 裁剪的每一步返回值都必须检查：这里原本全部丢弃，一旦 BEGIN / DELETE / COMMIT 因磁盘满或
+        // 库被锁而失败，函数仍会返回这个**未裁剪**的文件，UI 也提示导出成功 —— 用户以为已排除的
+        // 轨迹和隐私数据会原样进入备份。失败时必须删掉临时副本并返回 nil。
+        func exec(_ sql: String) -> Bool {
+            sqlite3_exec(outDB, sql, nil, nil, nil) == SQLITE_OK
+        }
+        func failTrim() -> URL? {
+            sqlite3_close(outDB)
+            try? fm.removeItem(at: target)
+            return nil
+        }
+        guard exec("BEGIN TRANSACTION;") else { return failTrim() }
 
         if !scope.contains(.tracks) {
-            sqlite3_exec(outDB, "DELETE FROM track_chunks;", nil, nil, nil)
+            guard exec("DELETE FROM track_chunks;") else { return failTrim() }
         } else if let range = dateRange {
             let startTS = range.lowerBound.timeIntervalSince1970
             let endTS = range.upperBound.timeIntervalSince1970
-            sqlite3_exec(outDB, "DELETE FROM track_chunks WHERE end_date < \(startTS) OR start_date > \(endTS);", nil, nil, nil)
+            guard exec("DELETE FROM track_chunks WHERE end_date < \(startTS) OR start_date > \(endTS);") else { return failTrim() }
         }
 
         if !scope.contains(.stays) {
-            sqlite3_exec(outDB, "DELETE FROM stays;", nil, nil, nil)
+            guard exec("DELETE FROM stays;") else { return failTrim() }
         } else if let range = dateRange {
             let startTS = range.lowerBound.timeIntervalSince1970
             let endTS = range.upperBound.timeIntervalSince1970
-            sqlite3_exec(outDB, "DELETE FROM stays WHERE COALESCE(departure, arrival) < \(startTS) OR arrival > \(endTS);", nil, nil, nil)
+            guard exec("DELETE FROM stays WHERE COALESCE(departure, arrival) < \(startTS) OR arrival > \(endTS);") else { return failTrim() }
         }
 
         if !scope.contains(.trips) {
-            sqlite3_exec(outDB, "DELETE FROM trips;", nil, nil, nil)
+            guard exec("DELETE FROM trips;") else { return failTrim() }
         } else if let range = dateRange {
             let startTS = range.lowerBound.timeIntervalSince1970
             let endTS = range.upperBound.timeIntervalSince1970
-            sqlite3_exec(outDB, "DELETE FROM trips WHERE COALESCE(end_date, start_date) < \(startTS) OR start_date > \(endTS);", nil, nil, nil)
+            guard exec("DELETE FROM trips WHERE COALESCE(end_date, start_date) < \(startTS) OR start_date > \(endTS);") else { return failTrim() }
         }
 
         if !scope.contains(.placesAndPrivacy) {
-            sqlite3_exec(outDB, "DELETE FROM place_rules;", nil, nil, nil)
-            sqlite3_exec(outDB, "DELETE FROM privacy_zones;", nil, nil, nil)
+            guard exec("DELETE FROM place_rules;") else { return failTrim() }
+            guard exec("DELETE FROM privacy_zones;") else { return failTrim() }
         }
 
         if !scope.contains(.chinaRegions) {
-            sqlite3_exec(outDB, "DELETE FROM app_backup_state WHERE key = 'china_regions';", nil, nil, nil)
+            guard exec("DELETE FROM app_backup_state WHERE key = 'china_regions';") else { return failTrim() }
         }
 
         if !scope.contains(.passportAndExtras) {
-            sqlite3_exec(
-                outDB,
+            guard exec(
                 "DELETE FROM app_backup_state WHERE key IN ('visas','border_overrides','must_see','blind_box','place_category_prefs','calendar_exported_ids','anti_drift_config','visit_rules','deleted_photo_visits','user_prefs');",
-                nil,
-                nil,
-                nil
-            )
+            ) else { return failTrim() }
         }
 
-        sqlite3_exec(outDB, "COMMIT;", nil, nil, nil)
+        guard exec("COMMIT;") else { return failTrim() }
         sqlite3_exec(outDB, "PRAGMA temp_store=MEMORY;", nil, nil, nil)
         if sqlite3_exec(outDB, "VACUUM;", nil, nil, nil) != SQLITE_OK {
             let compacted = fm.temporaryDirectory.appendingPathComponent("compact-\(UUID().uuidString).sqlite")
@@ -2758,9 +2765,7 @@ final class DataStore: ObservableObject {
             return true
         }
         guard committed else { return false }
-        for existing in stays where ids.contains(existing.id) && existing.isFromPhotos {
-            DeletedPhotoVisits.remember(existing)
-        }
+        DeletedPhotoVisits.remember(stays.filter { ids.contains($0.id) && $0.isFromPhotos })
         stays.removeAll { ids.contains($0.id) }
         return true
     }
@@ -2813,11 +2818,32 @@ final class DataStore: ObservableObject {
         }
 
         let removeIDs = Set(targets.map(\.id).filter { $0 != survivorID })
-        // 必须先删除被合并的旧记录再写入 merged，最后才执行重叠检查，防止 sanitizeOverlappingStays 把 merged 与待删旧记录冲突后双双删掉
-        if !removeIDs.isEmpty {
-            deleteStays(ids: removeIDs, createAutoBackup: false)
+        // 「删旧记录 + 写 merged」必须在一个事务里原子完成：分两步走时，一旦写 merged 失败
+        // （磁盘满 / 库被锁），被合并的停留已经从库和内存里消失，合并结果又从未落地，
+        // 而 UI 仍会提示合并成功 —— 用户数据净损失。这里失败就整步回滚，原始记录保持不变。
+        // 事务内顺序仍是「先删后写」，最后才做重叠检查，防止 sanitizeOverlappingStays 把 merged 与待删旧记录冲突后双双删掉。
+        let committed = runTransaction { db in
+            if !removeIDs.isEmpty {
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, "DELETE FROM stays WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else { return false }
+                defer { sqlite3_finalize(stmt) }
+                for id in removeIDs {
+                    sqlite3_reset(stmt)
+                    bindText(stmt, 1, id.uuidString)
+                    if sqlite3_step(stmt) != SQLITE_DONE { return false }
+                }
+            }
+            return writeStayRow(merged, db: db)
         }
-        upsertStay(merged, notify: false)
+        guard committed else { return nil }
+        // 记入「已删除的照片停留」，否则这些照片会被重新导入成重复停留。
+        DeletedPhotoVisits.remember(targets.filter { removeIDs.contains($0.id) && $0.isFromPhotos })
+        stays.removeAll { removeIDs.contains($0.id) }
+        if let idx = stays.firstIndex(where: { $0.id == merged.id }) {
+            stays[idx] = merged
+        } else {
+            stays.append(merged)
+        }
         stays.sort { $0.arrival > $1.arrival }
         sanitizeOverlappingStays(around: merged.arrival)
 
