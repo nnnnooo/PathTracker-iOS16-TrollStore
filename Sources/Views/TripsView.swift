@@ -74,6 +74,10 @@ struct TripsView: View {
     @State private var tab = 0 // 0 = 旅程, 1 = 记录
     @State private var selectedYear: Int = 0 // 0 = 全部
     @State private var activeSheet: ActiveSheet?
+    /// 等待呈现栈空闲后再弹窗的挂起任务。必须持有并在不需要时取消：
+    /// 否则连点日历后立刻关掉弹窗，尚未到期的回调会把 `activeSheet` 从 nil 重新设回去，
+    /// 弹窗在用户关闭后自动重现；切走 tab 后回调还会把弹窗弹在别的页面上。
+    @State private var pendingSheetTask: Task<Void, Never>?
     /// 加号下拉菜单是否展开。必须走全局 router：菜单展开时要吞掉下层一切手势
     /// （旅程卡片 / 滚动 / 底部标签栏），否则点旅程卡片会「既关菜单又进详情页」。
     /// 标签栏那一层的遮罩挂在 RootTabView，见 `TripsPlusMenuRouter`。
@@ -116,6 +120,15 @@ struct TripsView: View {
         "\(store.stays.count)|\(store.chunks.count)|\(store.tripsRevision)"
     }
 
+    /// 菜单收起后等呈现栈空闲再弹窗。与日历按钮同一条路径：
+    /// 面板淡出动画还没结束就 present 带 detent 的 sheet，detent 起始位置会算错而从上方掉落。
+    private func presentSheetAfterMenu(_ sheet: ActiveSheet) {
+        pendingSheetTask?.cancel()
+        pendingSheetTask = PresentationScheduler.whenReady {
+            activeSheet = sheet
+        }
+    }
+
     var body: some View {
         NavigationStack(path: $navPath) {
             ScrollView {
@@ -125,10 +138,10 @@ struct TripsView: View {
                             isMenuOpen: $plusMenu.isOpen,
                             discoveredCount: discovered.count,
                             canMergeTrips: savedTripsCount >= 2,
-                            onNewTrip: { activeSheet = .newTrip },
-                            onOpenDiscovered: { activeSheet = .allDiscovered },
-                            onMergeTrips: { activeSheet = .mergeTrips },
-                            onNewRecording: { activeSheet = .newRecording }
+                            onNewTrip: { presentSheetAfterMenu(.newTrip) },
+                            onOpenDiscovered: { presentSheetAfterMenu(.allDiscovered) },
+                            onMergeTrips: { presentSheetAfterMenu(.mergeTrips) },
+                            onNewRecording: { presentSheetAfterMenu(.newRecording) }
                         )
 
                         Button {
@@ -137,7 +150,9 @@ struct TripsView: View {
                             // 遇到上一个转场还没彻底结束时，detent 的起始位置会算错，
                             // 表现为日历弹窗「从上面往下掉」而不是从底部滑入。
                             // 快速连点、或刚关掉上一个 sheet 立刻再点时最容易命中。
-                            PresentationScheduler.whenReady {
+                            // 连点时先取消上一个挂起任务，否则用户关掉弹窗后未到期的回调会把它重新弹出来。
+                            pendingSheetTask?.cancel()
+                            pendingSheetTask = PresentationScheduler.whenReady {
                                 activeSheet = .tripsCalendar
                             }
                         } label: {
@@ -238,6 +253,10 @@ struct TripsView: View {
             .onChange(of: tab) { _ in selectedYear = 0 }
             .sheet(item: $activeSheet, onDismiss: {
                 activeSheet = nil
+                // 弹窗已经关掉：此前挂起的「等空闲后弹窗」任务必须作废，
+                // 否则它到期后会把 activeSheet 从 nil 重新设回去，弹窗自动重现。
+                pendingSheetTask?.cancel()
+                pendingSheetTask = nil
                 if let target = pendingCalendarNavTarget {
                     pendingCalendarNavTarget = nil
                     PresentationScheduler.whenReady {
@@ -422,10 +441,12 @@ struct TripsView: View {
                         TripsPlusMenuPanel(
                             discoveredCount: discovered.count,
                             canMergeTrips: savedTripsCount >= 2,
-                            onNewTrip: { activeSheet = .newTrip },
-                            onOpenDiscovered: { activeSheet = .allDiscovered },
-                            onMergeTrips: { activeSheet = .mergeTrips },
-                            onNewRecording: { activeSheet = .newRecording },
+                            // ⚠️ 菜单项同样必须等呈现栈空闲再弹：它们与日历走同一个 `activeSheet` 机制，
+                            // 面板淡出动画与 sheet 上滑叠加时，detent 起始位置照样会算错而从上方掉落。
+                            onNewTrip: { presentSheetAfterMenu(.newTrip) },
+                            onOpenDiscovered: { presentSheetAfterMenu(.allDiscovered) },
+                            onMergeTrips: { presentSheetAfterMenu(.mergeTrips) },
+                            onNewRecording: { presentSheetAfterMenu(.newRecording) },
                             onClose: {
                                 plusMenu.close()
                             }
@@ -435,6 +456,13 @@ struct TripsView: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .topTrailing)))
                     }
                 }
+            }
+            .onDisappear {
+                // 离开页面时取消挂起的弹窗任务并收起菜单：否则回调会在用户已经离开后才执行，
+                // 把弹窗弹在别的 tab 上；菜单遮罩也会残留在别的页面上导致那一页完全点不动。
+                pendingSheetTask?.cancel()
+                pendingSheetTask = nil
+                plusMenu.close()
             }
         }
     }

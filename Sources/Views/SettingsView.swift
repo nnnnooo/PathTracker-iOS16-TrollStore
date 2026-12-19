@@ -5888,9 +5888,9 @@ private struct StayPhotoProbeView: View {
         }
         let moves = TimelineBuilder.moveSpans(chunks: dayChunks, stays: stays)
         let fetcher = StintPhotoFetcher.shared
-        // 按天相册索引也要清掉：否则 assets() 拿到的仍是上一轮缓存的按天结果，
-        // 「窗口内原始张数」就不是此刻相册的真实状态。
-        await fetcher.probeResetDayAssetCache()
+        // 当天那一天的按天相册索引要清掉：否则 assets() 拿到的仍是上一轮缓存的按天结果，
+        // 「窗口内原始张数」就不是此刻相册的真实状态。只清这一天，避免连带清掉今天页正在用的索引。
+        await fetcher.probeResetDayAssetCache(for: selectedDay)
         let env = await fetcher.probeEnvironmentWithCacheCount()
 
         var probes: [StintPhotoFetcher.StayPhotoProbe] = []
