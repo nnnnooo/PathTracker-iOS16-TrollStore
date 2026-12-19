@@ -127,7 +127,12 @@ struct StayDetailSheet: View {
         let activeRadius = rule?.radius ?? 150
         let showsRadiusCircle = !(current.isFromPhotos && rule == nil)
         let ruleIsActive = rule?.isActive ?? true
-        let mapCenter = rule?.coordinate ?? current.coordinate
+        // ⚠️ 圆心只有在「这条规则确实就是本停留的规则」时才取规则坐标。
+        // 原实现无条件 `rule?.coordinate`：停留点落进邻居规则半径（纯距离兜底）时，
+        // 详情页的蓝圈就画在**另一个地点**上 —— 用户看到的正是「圈在之前标记过的地方，而不是我实际停留的位置」。
+        // 半径与活跃状态仍取规则值（那确实是影响本停留的规则），只有圆心必须落在这条停留自己身上。
+        let mapCenter = rule.flatMap { PlaceMatch.sameDisplayName(stay: current, rule: $0) ? $0.coordinate : nil }
+            ?? current.coordinate
         let isPrivate = store.isCoordinatePrivate(current.coordinate)
 
         NavigationStack {
@@ -1360,7 +1365,10 @@ struct StayChangePlaceSheet: View {
 
                     // 内嵌可缩放、可直接点选商户或长按落点的交互小地图 + 右上角一键全屏按钮
                     let matchedRule = store.placeRule(for: stay)
-                    let ruleCircleCenter = matchedRule?.coordinate ?? stay.coordinate
+                    // ⚠️ 圆心必须是**这条停留自己的坐标**，不能取规则坐标。
+                    // 这个页面叫「更改地点」，用户就是来改这条停留的位置的；圈画在规则位置上时，
+                    // 用户看到的是「之前标记过的另一个地方」，改完也还是错的圈。
+                    let ruleCircleCenter = stay.coordinate
                     let ruleCircleRadius = matchedRule?.radius ?? 150
                     ZStack(alignment: .topTrailing) {
                         RondPOIPickerMKMapView(
@@ -1524,7 +1532,8 @@ struct StayChangePlaceSheet: View {
             .removingDuplicates()
             .joined(separator: " ")
         let matchedRule = store.placeRule(for: stay)
-        let ruleCircleCenter = matchedRule?.coordinate ?? stay.coordinate
+        // ⚠️ 同上：补录/更改地点页的圆心必须是这条停留自己的坐标，不能取规则坐标。
+        let ruleCircleCenter = stay.coordinate
         let ruleCircleRadius = matchedRule?.radius ?? 150
         return VStack(alignment: .leading, spacing: 8) {
             Text(hasExplicitSelection ? "所选地点" : "附近的位置")
@@ -2840,6 +2849,12 @@ struct PlaceRuleEditorSheet: View {
 
     let stay: Stay
     var preMatchedStayIDs: Set<UUID>? = nil
+    /// 调用方已经明确知道要编辑哪条规则时（地点页 / 地图页的每一行都持有 `rule`），必须传进来。
+    /// ⚠️ 原实现只收 `stay`，打开时用 `store.placeRule(for: stay)` 从停留坐标反查规则：
+    /// 两条规则半径重叠时（35m 的「财政局」旁边有个 150m 的「商务汇」）会认到**另一条**规则上，
+    /// 于是列表行显示的是 A（35m · 活跃），点进去编辑的却是 B（150m · 已关闭）。
+    /// 用户在错规则里点保存，还会把停留点自身坐标改写成那条规则的坐标 —— 真实停留位置永久丢失。
+    var explicitRuleID: UUID? = nil
 
     @State private var ruleID: UUID?
     @State private var placeName: String = ""
@@ -2855,6 +2870,9 @@ struct PlaceRuleEditorSheet: View {
     @State private var showDriftPoints: Bool = false
     @State private var driftPoints: [CLLocationCoordinate2D] = []
     @State private var hasLoaded = false
+    /// 用户是否在「调整位置」里亲手拖动过圆心。
+    /// 只有为 true 时保存才允许改写停留点坐标 —— 否则 `effectiveCoord` 仅仅是规则自带的位置。
+    @State private var didUserMoveCenter = false
 
     private enum RuleDialog: Identifiable {
         case ignorePlace
@@ -3276,6 +3294,7 @@ struct PlaceRuleEditorSheet: View {
                 case .mapAdjust:
                     MapPOIPickerSheet(stay: stay, currentRadius: radius, isPushed: true) { picked in
                         centerCoord = picked.coordinate
+                        didUserMoveCenter = true
                         if !picked.name.isEmpty && picked.name != "所选位置" {
                             placeName = picked.name
                         }
@@ -3307,7 +3326,11 @@ struct PlaceRuleEditorSheet: View {
             .onAppear {
                 guard !hasLoaded else { return }
                 hasLoaded = true
-                let existing = store.placeRule(for: stay)
+                // ⚠️ 调用方传了明确的规则 ID 时必须按 ID 加载，绝不能退回「用 stay 反查」。
+                // 两条规则半径重叠时反查会认到邻居规则上，编辑的就不再是用户点的那一条。
+                let existing = explicitRuleID
+                    .flatMap { id in store.placeRules.first(where: { $0.id == id }) }
+                    ?? store.placeRule(for: stay)
                 let catRaw = existing?.categoryRaw ?? stay.categoryRaw
                 initialCategoryRaw = catRaw
                 if let raw = catRaw, let matched = StayDetailSheet.PlaceKind(rawValue: raw) {
@@ -3460,7 +3483,9 @@ struct PlaceRuleEditorSheet: View {
         let finalName = activeTitle
         let finalCatRaw = currentCategoryRaw
         let newLoc = CLLocation(latitude: effectiveCoord.latitude, longitude: effectiveCoord.longitude)
-        let coordMoved = newLoc.distance(from: stay.location) > 1
+        // 同 `commitRuleSave`：只有用户亲手拖过圆心才算「移动了位置」，
+        // 否则规则自带的位置会被误当成用户要求的搬迁，从而改写停留点坐标。
+        let coordMoved = didUserMoveCenter && newLoc.distance(from: stay.location) > 1
         let stayMissingRuleCategory = (finalCatRaw != nil && stay.categoryRaw != finalCatRaw)
         let hasMetadataChange = (finalName != stay.displayName || categoryModified || stayMissingRuleCategory || coordMoved)
         if hasMetadataChange {
@@ -3480,7 +3505,11 @@ struct PlaceRuleEditorSheet: View {
         let savedRadius = radius
         let savedStay = stay
         let newLoc = CLLocation(latitude: savedCoord.latitude, longitude: savedCoord.longitude)
-        let coordMoved = newLoc.distance(from: savedStay.location) > 1
+        // ⚠️ 「规则圆心」与「停留点位置」是两回事：用户没在地图上拖过圆心时，`effectiveCoord` 只是
+        // 规则自带的位置，绝不能当成「用户要求把停留点搬到这里」。原实现按它算 `coordMoved`，
+        // 于是在一条认错的规则里点保存，就会把停留点坐标改写成那条规则的位置 —— 真实停留位置永久丢失。
+        // 只有用户在「调整位置」里亲手拖过（`didUserMoveCenter`）才算移动。
+        let coordMoved = didUserMoveCenter && newLoc.distance(from: savedStay.location) > 1
         let stayMissingRuleCategory = (finalCatRaw != nil && savedStay.categoryRaw != finalCatRaw)
         let shouldUpdateCategory = categoryModified || stayMissingRuleCategory
         let rule = PlaceRule(

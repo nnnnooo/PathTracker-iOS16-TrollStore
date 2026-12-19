@@ -515,7 +515,10 @@ private struct RondPlacesMapContent: View {
             case .placeRule(let entity):
                 PlaceRuleEditorSheet(
                     stay: entity.latestStay,
-                    preMatchedStayIDs: entity.stayIDs
+                    preMatchedStayIDs: entity.stayIDs,
+                    // 同 PlacesManagementView：必须传这一行自己的 rule，
+                    // 否则编辑器会用 stay 坐标反查，半径重叠时打开的是另一条规则。
+                    explicitRuleID: entity.rule?.id
                 )
             case .placeList:
                 MapPlacesSearchSheet(
@@ -804,13 +807,28 @@ private struct RondPlacesMapContent: View {
 
         for stay in sorted {
             let name = stay.displayName
-            let matchedRule = rules.first { rule in
+            // ⚠️ 同 PlacesManagementView：必须同名优先。
+            // 原实现只看 `d <= rule.radius`，落进半径的异名停留会被认到这条规则上，
+            // 于是地图上这个地点的标记显示在别人家的位置上。
+            // 同名候选放宽到 `displaySameNameRadius`（园区大 / GPS 漂移），异名候选仍严格限制在半径内。
+            func distance(to rule: PlaceRule) -> Double? {
                 guard abs(rule.latitude - stay.latitude) < 0.006, abs(rule.longitude - stay.longitude) < 0.006 else {
-                    return false
+                    return nil
                 }
-                let d = fastMeters(rule.latitude, rule.longitude, stay.latitude, stay.longitude)
-                return d <= rule.radius || (PlaceMatch.sameName(stay: stay, ruleName: rule.name) && d <= max(rule.radius, PlaceMatch.displaySameNameRadius))
+                return fastMeters(rule.latitude, rule.longitude, stay.latitude, stay.longitude)
             }
+            let sameNameRules = rules.filter { rule in
+                guard let d = distance(to: rule) else { return false }
+                return d <= max(rule.radius, PlaceMatch.displaySameNameRadius) && PlaceMatch.sameName(stay: stay, ruleName: rule.name)
+            }
+            let fallbackRules = sameNameRules.isEmpty
+                ? rules.filter { rule in
+                    guard let d = distance(to: rule) else { return false }
+                    return d <= rule.radius
+                }
+                : []
+            let matchedRule = (sameNameRules.isEmpty ? fallbackRules : sameNameRules)
+                .min(by: { (distance(to: $0) ?? .greatestFiniteMagnitude) < (distance(to: $1) ?? .greatestFiniteMagnitude) })
 
             let gx = Int64((stay.latitude / 0.002).rounded(.down))
             let gy = Int64((stay.longitude / 0.002).rounded(.down))
