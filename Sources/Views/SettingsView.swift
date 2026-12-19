@@ -2452,6 +2452,17 @@ private struct FailedTaggedStaysView: View {
 private struct FailedStayRow: View {
     let stay: Stay
     @State private var thumb: UIImage?
+    /// 相册里是否还找得到属于这条停留的照片。
+    /// `stay.isFromPhotos` 是持久化字段，照片被删后它永远为真；这里以实际查到的结果为准，
+    /// 否则「相册」标签会一直挂在一条已经没有照片的停留上（诊断报告里的 3E382810 就是这种）。
+    @State private var hasPhotos = false
+    @State private var photosLoaded = false
+
+    /// 加载完成前先按有照片显示，避免标签先消失再出现。
+    private var showsPhotoTag: Bool {
+        guard stay.isFromPhotos else { return false }
+        return photosLoaded ? hasPhotos : true
+    }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -2462,7 +2473,9 @@ private struct FailedStayRow: View {
                         .scaledToFill()
                 } else {
                     Color(.tertiarySystemFill)
-                    Image(systemName: stay.isFromPhotos ? "photo" : "mappin.slash")
+                    // 与下方「相册 / 定位」标签同源：查不到照片时不能再画相册图标，
+                    // 否则一行里会同时出现「相册图标 + 定位标签」两种互相矛盾的说法。
+                    Image(systemName: showsPhotoTag ? "photo" : "mappin.slash")
                         .foregroundColor(.secondary)
                 }
             }
@@ -2475,12 +2488,12 @@ private struct FailedStayRow: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundColor(.primary)
                         .lineLimit(1)
-                    Text(stay.isFromPhotos ? "相册" : "定位")
+                    Text(showsPhotoTag ? "相册" : "定位")
                         .font(.caption2.weight(.semibold))
-                        .foregroundColor(stay.isFromPhotos ? .pink : .blue)
+                        .foregroundColor(showsPhotoTag ? .pink : .blue)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background((stay.isFromPhotos ? Color.pink : Color.blue).opacity(0.12), in: Capsule())
+                        .background((showsPhotoTag ? Color.pink : Color.blue).opacity(0.12), in: Capsule())
                 }
                 Text("\(Formatters.dayTitle(stay.arrival)) \(Formatters.timeHM(stay.arrival))")
                     .font(.caption.monospacedDigit())
@@ -2498,6 +2511,8 @@ private struct FailedStayRow: View {
         .task(id: stay.id) {
             let items = await StintPhotoFetcher.shared.stayPhotoItems(for: stay)
             thumb = items.first?.thumbnail
+            hasPhotos = !items.isEmpty
+            photosLoaded = true
         }
     }
 }
@@ -5942,6 +5957,11 @@ private struct StayPhotoProbeView: View {
                 lines.append("  ⚠️ 归属窗口长度为 0：严格内含判定（insideOnly）会退化成时间点，窗口内照片一律不算本停留")
             }
             lines.append("  isFromPhotos（徽章依据）: \(probe.isFromPhotos ? "是" : "否")")
+            lines.append("  导入照片张数 sampleCount: \(probe.sampleCount)")
+            if probe.looksSynthesizedByEngine {
+                lines.append("  ⚠️ 到达/离开秒数相同且跨度为整分钟：这条停留的时间被定位引擎改写过")
+                lines.append("     （真实跨度已丢失，落在后段的照片会掉出归属窗口）")
+            }
             lines.append("  参与归属: 同日停留 \(probe.peerStayCount) 个 · 交通段 \(probe.moveSpanCount) 段")
             lines.append("  窗口内 assets() 原始张数: \(probe.rawAssetCount)\(probe.fetchWasCancelled ? "  ⚠️ 查询被取消，返回值可能不完整" : "")")
             lines.append("  截图被拦: \(probe.screenshotCount) 张")
@@ -5959,7 +5979,10 @@ private struct StayPhotoProbeView: View {
                     let dist = asset.distanceToStay.map { "\(Int($0.rounded()))m" } ?? "无定位"
                     let track = asset.distanceToTrack.map { "\(Int($0.rounded()))m" } ?? "—"
                     let verdict = asset.accepted ? "✔ 入选候选" : "✘ \(asset.rejectReason ?? "未入选")"
-                    lines.append("    #\(asset.assetTail) 时间[\(times)] 距停留\(dist) 距轨迹\(track) owner=\(asset.owner) → \(verdict)")
+                    // 标出视频：导入扫的是「图片 + 视频」，取图口径若只查图片，
+                    // 纯视频来源的停留窗口内永远是 0 张 —— 这类行要看类型才能一眼认出来。
+                    let kind = asset.isVideo ? "视频" : "图片"
+                    lines.append("    #\(asset.assetTail) [\(kind)] 时间[\(times)] 距停留\(dist) 距轨迹\(track) owner=\(asset.owner) → \(verdict)")
                 }
             }
             lines.append("  缓存键前缀: \(probe.cacheKeyPrefix)…")

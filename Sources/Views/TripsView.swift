@@ -78,10 +78,6 @@ struct TripsView: View {
     /// 否则连点日历后立刻关掉弹窗，尚未到期的回调会把 `activeSheet` 从 nil 重新设回去，
     /// 弹窗在用户关闭后自动重现；切走 tab 后回调还会把弹窗弹在别的页面上。
     @State private var pendingSheetTask: Task<Void, Never>?
-    /// 加号下拉菜单是否展开。必须走全局 router：菜单展开时要吞掉下层一切手势
-    /// （旅程卡片 / 滚动 / 底部标签栏），否则点旅程卡片会「既关菜单又进详情页」。
-    /// 标签栏那一层的遮罩挂在 RootTabView，见 `TripsPlusMenuRouter`。
-    @ObservedObject private var plusMenu = TripsPlusMenuRouter.shared
     private enum CalendarNavTarget: Hashable {
         case trip(Trip)
         case day(Date)
@@ -120,8 +116,8 @@ struct TripsView: View {
         "\(store.stays.count)|\(store.chunks.count)|\(store.tripsRevision)"
     }
 
-    /// 菜单收起后等呈现栈空闲再弹窗。与日历按钮同一条路径：
-    /// 面板淡出动画还没结束就 present 带 detent 的 sheet，detent 起始位置会算错而从上方掉落。
+    /// 菜单项被选中后等呈现栈空闲再弹窗。与日历按钮同一条路径：
+    /// 原生 Menu 的收起动画还没结束就 present 带 detent 的 sheet，detent 起始位置会算错而从上方掉落。
     private func presentSheetAfterMenu(_ sheet: ActiveSheet) {
         pendingSheetTask?.cancel()
         pendingSheetTask = PresentationScheduler.whenReady {
@@ -135,7 +131,6 @@ struct TripsView: View {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     AppStoreHeaderBar(title: "旅程") {
                         TripsPlusMenuButton(
-                            isMenuOpen: $plusMenu.isOpen,
                             discoveredCount: discovered.count,
                             canMergeTrips: savedTripsCount >= 2,
                             onNewTrip: { presentSheetAfterMenu(.newTrip) },
@@ -425,44 +420,11 @@ struct TripsView: View {
                     await OriginalTripCardView.prewarmMap(for: card, isDark: isDark)
                 }
             }
-            // 加号菜单展开时的全屏遮罩：吞掉下层一切手势（卡片 / 滚动 / 顶栏其它按钮），
-            // 点击遮罩只关闭菜单。面板叠在遮罩之上，所以菜单本身仍可点。
-            // ⚠️ 遮罩必须挂在 NavigationStack 内、ScrollView 外：挂在 ScrollView 内会跟着滚动，
-            // 挂在 NavigationStack 外则盖不住 push 出来的详情页。
-            .overlay {
-                if plusMenu.isOpen {
-                    ZStack(alignment: .topTrailing) {
-                        Color.black.opacity(0.001)
-                            .ignoresSafeArea()
-                            .onTapGesture {
-                                Haptics.selection()
-                                plusMenu.close()
-                            }
-                        TripsPlusMenuPanel(
-                            discoveredCount: discovered.count,
-                            canMergeTrips: savedTripsCount >= 2,
-                            // ⚠️ 菜单项同样必须等呈现栈空闲再弹：它们与日历走同一个 `activeSheet` 机制，
-                            // 面板淡出动画与 sheet 上滑叠加时，detent 起始位置照样会算错而从上方掉落。
-                            onNewTrip: { presentSheetAfterMenu(.newTrip) },
-                            onOpenDiscovered: { presentSheetAfterMenu(.allDiscovered) },
-                            onMergeTrips: { presentSheetAfterMenu(.mergeTrips) },
-                            onNewRecording: { presentSheetAfterMenu(.newRecording) },
-                            onClose: {
-                                plusMenu.close()
-                            }
-                        )
-                        .padding(.top, 58)
-                        .padding(.trailing, 16)
-                        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .topTrailing)))
-                    }
-                }
-            }
             .onDisappear {
                 // 离开页面时取消挂起的弹窗任务并收起菜单：否则回调会在用户已经离开后才执行，
                 // 把弹窗弹在别的 tab 上；菜单遮罩也会残留在别的页面上导致那一页完全点不动。
                 pendingSheetTask?.cancel()
                 pendingSheetTask = nil
-                plusMenu.close()
             }
         }
     }
@@ -4712,7 +4674,6 @@ private struct TripsCalendarSheet: View {
 
 private struct TripsPlusMenuButton: View {
     @EnvironmentObject private var engine: LocationEngine
-    @Binding var isMenuOpen: Bool
     let discoveredCount: Int
     let canMergeTrips: Bool
     let onNewTrip: () -> Void
@@ -4721,80 +4682,47 @@ private struct TripsPlusMenuButton: View {
     let onNewRecording: () -> Void
 
     var body: some View {
-        // ⚠️ 旧实现是系统 `Menu`：它打开时点到旅程卡片会**同时**响应卡片的 NavigationLink，
-        // 用户想「点别处关闭菜单」结果直接进了详情页。系统 Menu 的遮罩无法吞掉下层手势，
-        // 要满足「点卡片外都只关闭菜单」，只能换成自定义下拉 + 全屏遮罩（见 TripsView 的 scrim）。
-        // 菜单面板本身不放在这里：它必须渲染在全屏遮罩**之上**，否则会被遮罩盖住。
-        Button {
-            Haptics.selection()
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                isMenuOpen.toggle()
+        // 用系统原生 `Menu`：与系统其它菜单外观、动效、手势完全一致。
+        // 曾在 5a6bb0e 换成自定义下拉面板 + 全屏遮罩，用来满足「点卡片之外只关闭菜单」——
+        // 原生 Menu 打开时点到旅程卡片会同时响应卡片的 NavigationLink（既关菜单又进详情页）。
+        // 但自写面板与系统风格明显不一致，用户要求改回原生，故恢复。
+        // 已知取舍：菜单打开时点旅程卡片仍会进详情页（原生 Menu 的遮罩吞不掉下层手势）。
+        Menu {
+            Button {
+                Haptics.selection()
+                onNewTrip()
+            } label: {
+                Label("新旅程", systemImage: "suitcase")
             }
+            Button {
+                Haptics.selection()
+                onOpenDiscovered()
+            } label: {
+                Label(
+                    discoveredCount > 0 ? "系统发现的旅程（\(discoveredCount)）" : "系统发现的旅程",
+                    systemImage: "sparkles"
+                )
+            }
+            if canMergeTrips {
+                Button {
+                    Haptics.selection()
+                    onMergeTrips()
+                } label: {
+                    Label("合并旅程", systemImage: "arrow.triangle.merge")
+                }
+            }
+            Divider()
+            Button {
+                Haptics.selection()
+                onNewRecording()
+            } label: {
+                Label("开始记录", systemImage: "record.circle")
+            }
+            .disabled(engine.activeTripID != nil)
         } label: {
             WayToolbarPlusLabel()
         }
         .accessibilityLabel("新建、发现或合并旅程")
-    }
-}
-
-/// 加号下拉菜单面板。必须叠在全屏遮罩之上渲染（遮罩负责吞掉下层手势）。
-private struct TripsPlusMenuPanel: View {
-    @EnvironmentObject private var engine: LocationEngine
-    let discoveredCount: Int
-    let canMergeTrips: Bool
-    let onNewTrip: () -> Void
-    let onOpenDiscovered: () -> Void
-    let onMergeTrips: () -> Void
-    let onNewRecording: () -> Void
-    let onClose: () -> Void
-
-    private var menuItems: [(title: String, symbol: String, enabled: Bool, action: () -> Void)] {
-        var items: [(String, String, Bool, () -> Void)] = [
-            ("新旅程", "suitcase", true, onNewTrip),
-            (discoveredCount > 0 ? "系统发现的旅程（\(discoveredCount)）" : "系统发现的旅程", "sparkles", true, onOpenDiscovered)
-        ]
-        if canMergeTrips {
-            items.append(("合并旅程", "arrow.triangle.merge", true, onMergeTrips))
-        }
-        items.append(("开始记录", "record.circle", engine.activeTripID == nil, onNewRecording))
-        return items
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(menuItems.enumerated()), id: \.offset) { index, item in
-                if index == menuItems.count - 1 && menuItems.count > 2 {
-                    Divider().padding(.vertical, 4)
-                }
-                Button {
-                    Haptics.selection()
-                    onClose()
-                    item.action()
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: item.symbol)
-                            .font(.system(size: 16, weight: .medium))
-                            .frame(width: 22)
-                        Text(item.title)
-                            .font(.body)
-                        Spacer(minLength: 0)
-                    }
-                    .foregroundColor(item.enabled ? .primary : .secondary)
-                    .padding(.horizontal, 14)
-                    .frame(height: 44)
-                    .contentShape(Rectangle())
-                }
-                .disabled(!item.enabled)
-            }
-        }
-        .frame(minWidth: 232)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(.regularMaterial)
-                .shadow(color: .black.opacity(0.18), radius: 16, x: 0, y: 8)
-        )
-        .fixedSize(horizontal: true, vertical: true)
     }
 }
 

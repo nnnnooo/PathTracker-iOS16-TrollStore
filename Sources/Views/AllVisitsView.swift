@@ -460,7 +460,7 @@ private struct VisitDayCardSection: View {
                     Button {
                         onTapStay(stay)
                     } label: {
-                        VisitRecordRow(stay: stay)
+                        VisitRecordRow(stay: stay, dayStays: group.stays)
                     }
                     .buttonStyle(.plain)
 
@@ -479,6 +479,21 @@ private struct VisitDayCardSection: View {
 
 private struct VisitRecordRow: View {
     let stay: Stay
+    /// 当天全部停留：照片归属是「一天内所有停留 + 交通段」共同判定的，
+    /// 只传自己会让这一页的徽章与时间线判出不同结果。
+    let dayStays: [Stay]
+
+    /// 相册里是否还找得到属于这条停留的照片。
+    /// `stay.isFromPhotos` 是持久化字段，照片被删后它永远为真；这里以实际查到的结果为准，
+    /// 否则徽章会一直挂在一条已经没有照片的停留上。
+    @State private var hasPhotos = false
+    @State private var photosLoaded = false
+
+    /// 加载完成前先按有照片显示，避免徽章先消失再出现。
+    private var showsPhotoBadge: Bool {
+        guard stay.isFromPhotos else { return false }
+        return photosLoaded ? hasPhotos : true
+    }
 
     private var timeRangeText: String {
         let cal = Calendar.current
@@ -521,7 +536,7 @@ private struct VisitRecordRow: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundColor(.primary)
                         .lineLimit(1)
-                    if stay.isFromPhotos {
+                    if showsPhotoBadge {
                         Image(systemName: "photo.fill")
                             .font(.system(size: 9))
                             .foregroundColor(.pink)
@@ -548,5 +563,20 @@ private struct VisitRecordRow: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
         .contentShape(Rectangle())
+        .task(id: "\(stay.id.uuidString)|\(StintPhotoFetcher.staysKey(dayStays))") {
+            // 只有「曾经由照片导入」的停留才需要查：其余的 `isFromPhotos` 本来就是 false。
+            guard stay.isFromPhotos else {
+                photosLoaded = true
+                return
+            }
+            // 只判「有没有」，不取缩略图：这一页是长列表，每行都取图会把 PhotoKit 队列打满。
+            // 传当天全部停留（不传交通段）：这条路径只判「有没有」，不显示缩略图，
+            // 交通段抢走照片的边界情况在这一页最多是徽章少显示一个，不值得为它把
+            // 每天的轨迹几何签名都算一遍。
+            let found = await StintPhotoFetcher.shared.stayHasPhotos(for: stay, among: dayStays)
+            guard !Task.isCancelled else { return }
+            hasPhotos = found
+            photosLoaded = true
+        }
     }
 }
