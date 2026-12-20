@@ -3023,10 +3023,10 @@ final class DataStore: ObservableObject {
 
     func placeRule(for stay: Stay) -> PlaceRule? {
         // ⚠️ 原实现只按「距离最近 + 落在半径内」选规则，**完全不校验名称**：
-        // 停留点落在多条规则半径内时（比如 35m 的「某某单位」旁边有个 150m 的「某某商务中心」，
-        // 两个圈本来就重叠），纯距离最近者胜出，于是停留点被认到另一个地点的规则上。
+        // 停留点落在多条规则半径内时（一条 35m 的规则旁边有另一条 150m 的规则，两个圈本来就重叠），
+        // 纯距离最近者胜出，于是停留点被认到另一个地点的规则上。
         // 后果是详情页的蓝圈画在别人家、地点页点 A 打开的却是 B、
-        // 以及用户报的「点某某场馆，调整跳出来的却是邻居地点，而邻居在地点页只有一条」。
+        // 以及「点自己的停留点，调整地点选项跳出来的却是邻居地点，而邻居在地点页只有一条」。
         let containing = placeRules.filter { $0.location.distance(from: stay.location) <= $0.radius }
         let sameName = containing.filter { PlaceMatch.sameDisplayName(stay: stay, rule: $0) }
         if let hit = sameName.min(by: { $0.location.distance(from: stay.location) < $1.location.distance(from: stay.location) }) {
@@ -3036,7 +3036,7 @@ final class DataStore: ObservableObject {
         // 自动识别出的地名与规则名对不上，但它确实落在圈里，按距离认领是对的。
         //
         // ⚠️ 但这条停留已经**有名字**（用户手动命名过、或 PlaceTagger 识别出了 POI）时绝不能退回纯距离：
-        // 那样「某某场馆」会因为离 150m 的「某某商务中心」只有 80m 而被它认领，
+        // 那样一条已命名的停留会因为离旁边 150m 的规则只有 80m 而被它认领，
         // 用户点自己的停留点、弹出来的却是邻居地点的编辑器。半径重叠是常态，
         // 一个大圈本来就会盖住旁边一整片别的地点。
         //
@@ -3577,7 +3577,7 @@ final class DataStore: ObservableObject {
         // ⚠️ 只能改**这批停留原本就属于的那条规则**（`originalRule`，按修改前坐标认定的）。
         // 原实现在 `updateStaysBatch` 之后才 `placeRule(for: stay)`：坐标已经搬到新位置，
         // 落在邻居规则半径内时就会把**邻居的规则**改名并搬走 —— A 地点的规则被搬到 B 的位置，
-        // 之后两个地点的归属全部错乱。用户报的「点某某单位打开的却是某某商务中心」正是这条路径的后果。
+        // 之后两个地点的归属全部错乱。「地点页点 A 打开的却是 B」正是这条路径的后果。
         guard var existingRule = originalRule else { return }
         if let trimmed {
             existingRule.name = trimmed

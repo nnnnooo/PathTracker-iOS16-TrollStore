@@ -105,7 +105,7 @@ struct PlacesManagementView: View {
         }) { item in
             // ⚠️ 必须把这一行自己的 `rule` 传进去：编辑器原先会用 `item.latestStay` 的坐标
             // 重新反查规则，两条规则半径重叠时就会打开**另一条**规则
-            // （列表行显示「某某单位 35m · 活跃」，点进去却是「某某商务中心 150m · 已关闭」）。
+            // （列表行显示「35m · 活跃」，点进去却是「150m · 已关闭」）。
             PlaceRuleEditorSheet(
                 stay: item.latestStay,
                 preMatchedStayIDs: item.stayIDs,
@@ -447,9 +447,9 @@ struct PlacesManagementView: View {
             }
             // 没有同名停留时才退回纯距离，且**只收还没有地点身份的停留**。
             //
-            // ⚠️ 原实现这一支不校验名称，于是「某某场馆」（离 150m 的「某某商务中心」只有 80m）
-            // 被整个装进某某商务中心的桶：地点页里邻居只显示一条，某某场馆却凭空消失，
-            // 而在邻居里编辑任何东西都会连带改到某某场馆。半径重叠是常态 ——
+            // ⚠️ 原实现这一支不校验名称，于是一条已命名的停留（离旁边 150m 的规则只有 80m）
+            // 被整个装进邻居的桶：地点页里邻居只显示一条，这条停留却凭空消失，
+            // 而在邻居里编辑任何东西都会连带改到它。半径重叠是常态 ——
             // 一个大圈本来就会盖住旁边一整片别的地点。
             //
             // 已经**有名字**的停留（用户手动命名过、或识别出了 POI）不属于这条规则，
@@ -507,8 +507,8 @@ struct PlacesManagementView: View {
                 guard let rule = b.rule else { return false }
                 let d = fastMeters(lat1: rule.latitude, lon1: rule.longitude, lat2: stay.latitude, lon2: stay.longitude)
                 // 与上面建桶同一口径：只有**无名**停留才按纯距离算「已被规则覆盖」，
-                // 已命名的异名停留必须自己成一条 —— 否则「某某场馆」会在这里被
-                // 当成已被「某某商务中心」覆盖而跳过，地点页里就再也找不到它。
+                // 已命名的异名停留必须自己成一条 —— 否则它会在这里被当成已被邻居规则
+                // 覆盖而跳过，地点页里就再也找不到它。
                 if PlaceMatch.sameName(stay: stay, ruleName: rule.name) {
                     return d <= max(rule.radius, PlaceMatch.displaySameNameRadius)
                 }
