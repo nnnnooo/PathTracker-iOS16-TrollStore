@@ -317,7 +317,13 @@ struct StayDetailSheet: View {
                         Haptics.success()
                     }
                 case .placeRule:
-                    PlaceRuleEditorSheet(stay: current)
+                    // ⚠️ 必须把本页已经算好的 `rule` 传进去。
+                    // 详情页的「活跃地点 / 已关闭自动吸附」状态条显示的就是 `rule`，
+                    // 而编辑器原先不收 explicitRuleID、会用 `store.placeRule(for:)` 再反查一次；
+                    // 反查在两条规则半径重叠、或停留被邻居规则认领时可能得到**另一条**规则，
+                    // 于是「页面上显示的是 A、点进去编辑的却是 B」，在 B 里保存还会改写 A 的名称与本停留的坐标。
+                    // 传 ID 后编辑器按 ID 加载，与本页显示的规则严格一致。
+                    PlaceRuleEditorSheet(stay: current, explicitRuleID: rule?.id)
                 case .splitStay:
                     StaySplitSheet(stay: current) { splitDate, first, second in
                         splitStay(current, at: splitDate, first: first, second: second)
